@@ -1008,7 +1008,7 @@ async def migrate_graph(
         )
         with open(os.path.join(local.folder, "migrated"), "w", encoding="utf-8") as marker:
             marker.write(source + "\n")
-        return {"from": source, "to": to, "namespaces": copied}
+        return {"from": source, "to": f"bolt://127.0.0.1:{local.port}", "namespaces": copied}
     target = os.path.abspath(os.path.expanduser(target))
     if os.path.exists(target):
         async with SelfGraph(store=open_target(target)) as existing:

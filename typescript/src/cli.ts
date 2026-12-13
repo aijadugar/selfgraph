@@ -781,7 +781,7 @@ async function migrateGraph(
       "drop each with selfgraph --store hydradb --namespace NAME drop-namespace --yes, or pass --to with a new SQLite file",
     );
     writeFileSync(join(local.folder, "migrated"), `${source}\n`);
-    return { from: source, to: uri, namespaces: copied };
+    return { from: source, to: `bolt://127.0.0.1:${local.port}`, namespaces: copied };
   }
   const target = databasePath(to);
   if (existsSync(target)) {
