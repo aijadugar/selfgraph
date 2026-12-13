@@ -121,6 +121,7 @@ from selfgraph.runtime import (
 )
 from selfgraph.schema import PropertySpec, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
+from selfgraph.stores._local import _write_node, node_port
 from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 from selfgraph.terms import expand_tokens, schema_forms
@@ -713,6 +714,26 @@ TOKEN_CHUNK_TEXTS = [
     "\x85",
     "\ufeff",
 ]
+
+
+def node_port_order(folder):
+    """The port a project's node uses, from its node.json, else from the hash of its folder.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (dict): the hashed port, the recorded port, the fallback once the file is gone, and node.json's bytes.
+    """
+    hashed = node_port(folder)
+    _write_node(folder, 27411)
+    with open(os.path.join(folder, "node.json"), encoding="utf-8") as saved:
+        written = saved.read()
+    recorded = node_port(folder)
+    os.remove(os.path.join(folder, "node.json"))
+    return {
+        "hashed": hashed,
+        "recorded": recorded,
+        "fallback": node_port(folder),
+        "bytes": re.sub(r'"started_at":\d+', '"started_at":0', written),
+    }
 
 
 def token_chunks():
@@ -6960,6 +6981,9 @@ async def main():
         return
     if cmd == "token_chunks":
         json.dump(token_chunks(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "node_port_order":
+        json.dump(node_port_order(sys.argv[2]), sys.stdout, sort_keys=True, ensure_ascii=False)
         return
     store_name, ns = sys.argv[2], sys.argv[3]
     kuzu_path = sys.argv[4] if len(sys.argv) > 4 else None

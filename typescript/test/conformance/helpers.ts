@@ -59,6 +59,7 @@ export function py(
     | "kuzu_read_only"
     | "stored_schema"
     | "token_chunks"
+    | "node_port_order"
     | "sqlite_files",
   store: string,
   ns: string,

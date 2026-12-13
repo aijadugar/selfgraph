@@ -152,6 +152,7 @@ import { asSchema, Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
+import { nodePort, writeNode } from "../../src/stores/localHydradb.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -3074,6 +3075,26 @@ const TOKEN_CHUNK_TEXTS = [
   "\x85",
   "\ufeff",
 ];
+
+/**
+ * The port a project's node uses, from its node.json, else from the hash of its folder.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (Record<string, unknown>): the hashed port, the recorded port, the fallback once the file is gone, and node.json's bytes.
+ */
+export function nodePortOrder(folder: string): Record<string, unknown> {
+  const hashed = nodePort(folder);
+  writeNode(folder, 27411);
+  const written = readFileSync(join(folder, "node.json"), "utf8");
+  const recorded = nodePort(folder);
+  rmSync(join(folder, "node.json"));
+  return {
+    hashed,
+    recorded,
+    fallback: nodePort(folder),
+    bytes: written.replace(/"started_at":\d+/, '"started_at":0'),
+  };
+}
 
 /**
  * Count tokens and split chunks of texts with a NEL or a byte order mark.

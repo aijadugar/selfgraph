@@ -22,6 +22,7 @@ import {
   kuzuValues,
   kuzuVersions,
   misspeltEnvCases,
+  nodePortOrder,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
@@ -74,6 +75,11 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = await determinism();
     expect(result).toEqual(py("determinism", "-", "-"));
     expect(result).toMatchObject({ revisions: [1, 2, 2, 3, 4, 4], embedding_seeds: [] });
+  });
+
+  it("reads the node port a project recorded and falls back to the folder's hash the same way", () => {
+    const folder = tempDir("selfgraph-conf-node-");
+    expect(nodePortOrder(folder)).toEqual(py("node_port_order", folder, "-"));
   });
 
   it("renders code hook blocks and merges them into hook scripts the same way in both languages", () => {
