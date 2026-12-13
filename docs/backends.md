@@ -177,8 +177,9 @@ node:
 
 - Its folder is the project's default store path with a `.hydradb` extension
   ([below](#from-settings)). It holds `auth-token`, the node's data in `store/`
-  and `cache/`, and `node.log`. SelfGraph writes a random 64-character token
-  there, readable only by you, the first time it opens the store.
+  and `cache/`, `node.log`, and `node.lock` while a process starts a node.
+  SelfGraph writes a random 64-character token there, readable only by you, the
+  first time it opens the store.
 - Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999 taken
   from the SHA-256 of the folder path, so separate projects use separate nodes
   and separate graphs.
@@ -197,9 +198,13 @@ node:
   instead: HydraDB's `graph-node` when it is on `PATH`, else the
   `ghcr.io/hydra-db/hydradb:0.5.0` image with Docker, as a container named
   `selfgraph-hydradb-<port>`. It waits up to 60 seconds for the node and raises
-  `store_not_started` when neither is on `PATH`, `docker run` fails, the node
-  does not answer, or another node on the port rejects the token. The node keeps
-  running after the process exits; stop it like any other process or container.
+  `store_not_started` when neither is on `PATH`, `docker run` fails for any
+  reason other than a container name already in use, the node does not answer,
+  or another node on the port rejects the token. Processes that start one
+  project's node at once take turns through `node.lock` and end up on one node,
+  and a `docker run` that finds the container name in use waits for the node the
+  other process started. The node keeps running after the process exits; stop it
+  like any other process or container.
 
 To use your own HydraDB server, pass its URI and token as below.
 
