@@ -1,4 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -25,10 +35,11 @@ setTimeout(() => process.exit(0), 30000).unref();
 `;
 
 let bin = "";
+let app = "";
 
 beforeEach(() => {
   const home = tempDir("selfgraph-local-");
-  const app = join(home, "app");
+  app = join(home, "app");
   bin = join(home, "bin");
   mkdirSync(join(app, ".git"), { recursive: true });
   mkdirSync(bin);
@@ -173,4 +184,178 @@ it.skipIf(process.platform === "win32")("fails at once with docker's error when 
       "to the Docker daemon. See docker run --help.",
   ]);
   expect(readFileSync(join(folder, "node.log"), "utf8")).toContain("Cannot connect to the Docker daemon.");
+});
+
+const DIST = join(import.meta.dirname, "../dist/index.js");
+
+/**
+ * A program that opens this project's node through the public API, as an MCP server or a CLI run does.
+ *
+ * @param start (boolean): start a missing node.
+ * @return (string): the program.
+ */
+function opensNode(start: boolean): string {
+  const extra = start ? ', start_local: "1"' : "";
+  return (
+    `const { buildGraph, DEFAULT_SETTINGS } = await import(${JSON.stringify(DIST)});\n` +
+    `const graph = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb"${extra} });\n` +
+    "await graph.initialize();\n" +
+    "await graph.close();\n"
+  );
+}
+
+/**
+ * Answer Bolt handshakes on a port, about a delay after the fake docker records its first run.
+ *
+ * @param port (number): the port to serve.
+ * @param tries (string): the file that holds a line per docker run.
+ * @param delay (number): the milliseconds between the run and the node listening.
+ * @return (Promise<() => void>): stops the node.
+ */
+async function serveNode(port: number, tries: string, delay: number): Promise<() => void> {
+  while (!existsSync(tries)) await new Promise((done) => setTimeout(done, 20));
+  await new Promise((done) => setTimeout(done, delay));
+  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
+  return () => server.close();
+}
+
+/**
+ * Install a docker that records each run and exits 125 once the container name is taken.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param port (number): the node's Bolt port.
+ * @return ({ tries: string; launches: string }): the file that holds a line per docker run, and the one per launch.
+ */
+function fakeDocker(folder: string, port: number): { tries: string; launches: string } {
+  const tries = join(folder, "tries");
+  const launches = join(folder, "launches");
+  vi.stubEnv("SG_TRIES", tries);
+  vi.stubEnv("SG_LAUNCHES", launches);
+  const conflict =
+    `docker: Error response from daemon: Conflict. The container name "/selfgraph-hydradb-${port}" ` +
+    'is already in use by container "0f0f".\\n';
+  writeFileSync(
+    join(bin, "docker"),
+    "#!/bin/sh\n" +
+      'echo tried >> "$SG_TRIES"\n' +
+      'if [ -e "$SG_LAUNCHES" ]; then\n' +
+      `  printf '${conflict}' >&2\n` +
+      "  exit 125\n" +
+      "fi\n" +
+      'echo launched >> "$SG_LAUNCHES"\n' +
+      "exit 0\n",
+  );
+  chmodSync(join(bin, "docker"), 0o755);
+  return { tries, launches };
+}
+
+/**
+ * The lines a file holds, empty when it does not exist.
+ *
+ * @param path (string): the file.
+ * @return (string[]): its lines.
+ */
+function lines(path: string): string[] {
+  return existsSync(path) ? readFileSync(path, "utf8").split(/\s+/).filter(Boolean) : [];
+}
+
+it.skipIf(process.platform === "win32")("launches one node when two callers start it at once", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const { tries, launches } = fakeDocker(folder, port);
+  const stop = await serveNode(port, tries, 1000);
+  try {
+    await Promise.all([ensureNode(folder, port, true), ensureNode(folder, port, true)]);
+  } finally {
+    stop();
+  }
+  expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
+  expect(existsSync(join(folder, "node.lock"))).toBe(false);
+});
+
+it.skipIf(process.platform === "win32" || !existsSync(DIST))(
+  "launches one node when two processes start it at once",
+  async () => {
+    const folder = defaultStorePath("hydradb");
+    const port = nodePort(folder);
+    nodeToken(folder);
+    const { tries, launches } = fakeDocker(folder, port);
+    const stop = await serveNode(port, tries, 1000);
+    const children = [0, 1].map(() =>
+      spawn(process.execPath, ["--input-type=module", "-e", opensNode(true)], {
+        cwd: app,
+        env: { ...process.env },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    );
+    try {
+      const done = children.map(
+        (child) =>
+          new Promise<[number | null, string]>((resolve) => {
+            let stderr = "";
+            child.stderr.on("data", (chunk: Buffer) => {
+              stderr += chunk.toString("utf8");
+            });
+            child.once("close", (code) => resolve([code, stderr]));
+          }),
+      );
+      expect(await Promise.all(done)).toEqual([
+        [0, ""],
+        [0, ""],
+      ]);
+    } finally {
+      stop();
+    }
+    expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
+  },
+);
+
+it("waits for the lock another process holds", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const lock = join(folder, "node.lock");
+  const held = `{"pid":${process.pid},"at":${Math.floor(Date.now() / 1000)}}`;
+  writeFileSync(lock, held);
+  let settled = false;
+  const started = ensureNode(folder, port, true).then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await new Promise((done) => setTimeout(done, 1000));
+  expect([settled, readFileSync(lock, "utf8")]).toEqual([false, held]);
+  unlinkSync(lock);
+  await started;
+  const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+  expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
+});
+
+it("takes over a lock past its age limit", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const lock = join(folder, "node.lock");
+  writeFileSync(lock, `{"pid":${process.pid},"at":${Math.floor(Date.now() / 1000) - 71}}`);
+  const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+  expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
+  expect(existsSync(lock)).toBe(false);
+});
+
+it.skipIf(process.platform === "win32")("takes over a lock whose pid is dead", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const dead = spawnSync(process.execPath, ["-e", ""]);
+  if (typeof dead.pid !== "number") throw new Error("the dead process has no pid");
+  const lock = join(folder, "node.lock");
+  writeFileSync(lock, `{"pid":${dead.pid},"at":${Math.floor(Date.now() / 1000)}}`);
+  const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
+  expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
+  expect(existsSync(lock)).toBe(false);
 });

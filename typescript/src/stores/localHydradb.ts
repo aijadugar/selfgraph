@@ -21,6 +21,8 @@ import { HydraDBStore } from "./hydradb.js";
 
 export const IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0";
 const START_SECONDS = 60;
+const LOCK_SECONDS = START_SECONDS + 10;
+const NAME_IN_USE = "is already in use";
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
   CLOUD_PROVIDER: "local",
@@ -118,6 +120,68 @@ function listening(port: number): Promise<boolean> {
   });
 }
 
+/**
+ * Create a lock file holding this process's pid and the time, unless another process holds it.
+ *
+ * @param path (string): the lock file.
+ * @return (boolean): false when the file already exists.
+ */
+function claim(path: string): boolean {
+  let opened: number;
+  try {
+    opened = openSync(path, "wx", 0o600);
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code !== "EEXIST") throw exc;
+    return false;
+  }
+  writeSync(opened, JSON.stringify({ pid: process.pid, at: Math.floor(Date.now() / 1000) }));
+  closeSync(opened);
+  return true;
+}
+
+/**
+ * Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+ *
+ * @param path (string): the lock file.
+ * @return (boolean): true when the lock may be taken over.
+ */
+function staleLock(path: string): boolean {
+  let at: number;
+  let pid: number;
+  try {
+    const lock = JSON.parse(readFileSync(path, "utf8")) as { at?: unknown; pid?: unknown };
+    at = Number(lock.at);
+    pid = Number(lock.pid);
+  } catch {
+    return true;
+  }
+  if (!Number.isFinite(at) || !Number.isFinite(pid)) return true;
+  if (Date.now() / 1000 - at > LOCK_SECONDS) return true;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(pid, 0);
+  } catch (exc) {
+    return (exc as NodeJS.ErrnoException).code === "ESRCH";
+  }
+  return false;
+}
+
+/**
+ * Take the project's start lock, taking over a lock whose holder is gone.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (boolean): true when this process holds the lock.
+ */
+function takeLock(folder: string): boolean {
+  const path = join(folder, "node.lock");
+  if (claim(path)) return true;
+  if (!staleLock(path)) return false;
+  try {
+    unlinkSync(path);
+  } catch {}
+  return claim(path);
+}
+
 function which(name: string): string | null {
   const suffixes = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE").split(";") : [""];
   for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
@@ -167,11 +231,14 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
       );
       const stderr = Buffer.concat(errors);
       writeSync(out, stderr);
-      if (status !== 0) {
-        const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
+      const reason = pySplit(stderr.toString("utf8")).join(" ") || `exit status ${status}`;
+      if (status !== 0 && !reason.includes(NAME_IN_USE)) {
         throw new StoreError(
           `docker could not start the HydraDB node for this project at bolt://${address}: ${reason}`,
-          { code: "store_not_started", field: "store" },
+          {
+            code: "store_not_started",
+            field: "store",
+          },
         );
       }
     }
@@ -201,18 +268,31 @@ export async function ensureNode(folder: string, port: number, start = false): P
       { code: "store_not_started", field: "store" },
     );
   }
-  if (!(await launch(folder, port, log))) {
-    throw new StoreError(
-      `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
-        `to start one; start it with: ${command}`,
-      { code: "store_not_started", field: "store" },
-    );
-  }
   const deadline = Date.now() + START_SECONDS * 1000;
-  while (Date.now() < deadline) {
-    if (await listening(port)) return;
+  let held = takeLock(folder);
+  while (!held && !(await listening(port)) && Date.now() < deadline) {
     await new Promise((done) => setTimeout(done, 250));
+    held = takeLock(folder);
   }
+  if (held) {
+    try {
+      if (await listening(port)) return;
+      if (!(await launch(folder, port, log))) {
+        throw new StoreError(
+          `no HydraDB node is running for this project at ${uri}, and neither graph-node nor docker is on PATH ` +
+            `to start one; start it with: ${command}`,
+          { code: "store_not_started", field: "store" },
+        );
+      }
+      while (Date.now() < deadline) {
+        if (await listening(port)) return;
+        await new Promise((done) => setTimeout(done, 250));
+      }
+    } finally {
+      unlinkSync(join(folder, "node.lock"));
+    }
+  }
+  if (await listening(port)) return;
   throw new StoreError(
     `the HydraDB node for this project did not listen at ${uri} within ${START_SECONDS} seconds; see ${pyRepr(log)}`,
     { code: "store_not_started", field: "store" },
