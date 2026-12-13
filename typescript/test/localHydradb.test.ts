@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildGraph } from "../src/client.js";
@@ -210,14 +210,25 @@ function opensNode(start: boolean): string {
  * @param port (number): the port to serve.
  * @param tries (string): the file that holds a line per docker run.
  * @param delay (number): the milliseconds between the run and the node listening.
- * @return (Promise<() => void>): stops the node.
+ * @return ({ ready: Promise<void>; stop: () => void }): when it listens, and how to stop it.
  */
-async function serveNode(port: number, tries: string, delay: number): Promise<() => void> {
-  while (!existsSync(tries)) await new Promise((done) => setTimeout(done, 20));
-  await new Promise((done) => setTimeout(done, delay));
-  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
-  await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
-  return () => server.close();
+function serveNode(port: number, tries: string, delay: number): { ready: Promise<void>; stop: () => void } {
+  let server: Server | null = null;
+  let stopped = false;
+  const ready = (async () => {
+    while (!existsSync(tries) && !stopped) await new Promise((done) => setTimeout(done, 20));
+    if (stopped) return;
+    await new Promise((done) => setTimeout(done, delay));
+    server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+    await new Promise<void>((done) => server!.listen(port, "127.0.0.1", done));
+  })();
+  return {
+    ready,
+    stop: () => {
+      stopped = true;
+      server?.close();
+    },
+  };
 }
 
 /**
@@ -265,11 +276,12 @@ it.skipIf(process.platform === "win32")("launches one node when two callers star
   const port = nodePort(folder);
   nodeToken(folder);
   const { tries, launches } = fakeDocker(folder, port);
-  const stop = await serveNode(port, tries, 1000);
+  const serving = serveNode(port, tries, 1000);
   try {
     await Promise.all([ensureNode(folder, port, true), ensureNode(folder, port, true)]);
   } finally {
-    stop();
+    serving.stop();
+    await serving.ready;
   }
   expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
   expect(existsSync(join(folder, "node.lock"))).toBe(false);
@@ -282,7 +294,7 @@ it.skipIf(process.platform === "win32" || !existsSync(DIST))(
     const port = nodePort(folder);
     nodeToken(folder);
     const { tries, launches } = fakeDocker(folder, port);
-    const stop = await serveNode(port, tries, 1000);
+    const serving = serveNode(port, tries, 1000);
     const children = [0, 1].map(() =>
       spawn(process.execPath, ["--input-type=module", "-e", opensNode(true)], {
         cwd: app,
@@ -306,7 +318,8 @@ it.skipIf(process.platform === "win32" || !existsSync(DIST))(
         [0, ""],
       ]);
     } finally {
-      stop();
+      serving.stop();
+      await serving.ready;
     }
     expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
   },
