@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import secrets
 import shlex
@@ -18,6 +19,8 @@ __all__ = ["LocalHydraDBStore", "node_port", "node_token"]
 
 IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
 _START_SECONDS = 60
+_LOCK_SECONDS = _START_SECONDS + 10
+_NAME_IN_USE = "is already in use"
 _HANDSHAKE = bytes.fromhex("6060b01700000405000000040000000000000000")
 _NODE_ENV = {
     "CLOUD_PROVIDER": "local",
@@ -98,6 +101,62 @@ def _listening(port: int) -> bool:
     return False
 
 
+def _claim(path: str) -> bool:
+    """Create a lock file holding this process's pid and the time, unless another process holds it.
+
+    @param path (str): the lock file.
+    @return (bool): False when the file already exists.
+    """
+    try:
+        opened = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(opened, "w", encoding="utf-8") as lock:
+        lock.write(json.dumps({"pid": os.getpid(), "at": int(time.time())}, separators=(",", ":")))
+    return True
+
+
+def _stale_lock(path: str) -> bool:
+    """Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+
+    @param path (str): the lock file.
+    @return (bool): True when the lock may be taken over.
+    """
+    try:
+        with open(path, encoding="utf-8") as held:
+            lock = json.load(held)
+        at, pid = int(lock["at"]), int(lock["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    if time.time() - at > _LOCK_SECONDS:
+        return True
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _take_lock(folder: str) -> bool:
+    """Take the project's start lock, taking over a lock whose holder is gone.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (bool): True when this process holds the lock.
+    """
+    path = os.path.join(folder, "node.lock")
+    if _claim(path):
+        return True
+    if not _stale_lock(path):
+        return False
+    with contextlib.suppress(OSError):
+        os.remove(path)
+    return _claim(path)
+
+
 def _launch(folder: str, port: int, log: str) -> bool:
     """Start the project's node in the background with graph-node from PATH, else with Docker.
 
@@ -134,8 +193,8 @@ def _launch(folder: str, port: int, log: str) -> bool:
             run = [docker, *start_command(folder, port)[1:]]
             done = subprocess.run(run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE)
             out.write(done.stderr)
-            if done.returncode:
-                reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+            reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+            if done.returncode and _NAME_IN_USE not in reason:
                 raise StoreError(
                     f"docker could not start the HydraDB node for this project at bolt://{address}: {reason}",
                     code="store_not_started",
@@ -163,18 +222,30 @@ def ensure_node(folder: str, port: int, start: bool = False) -> None:
             code="store_not_started",
             field="store",
         )
-    if not _launch(folder, port, log):
-        raise StoreError(
-            f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is on PATH "
-            f"to start one; start it with: {command}",
-            code="store_not_started",
-            field="store",
-        )
     deadline = time.monotonic() + _START_SECONDS
-    while time.monotonic() < deadline:
-        if _listening(port):
-            return
+    held = _take_lock(folder)
+    while not held and not _listening(port) and time.monotonic() < deadline:
         time.sleep(0.25)
+        held = _take_lock(folder)
+    if held:
+        try:
+            if _listening(port):
+                return
+            if not _launch(folder, port, log):
+                raise StoreError(
+                    f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is on "
+                    f"PATH to start one; start it with: {command}",
+                    code="store_not_started",
+                    field="store",
+                )
+            while time.monotonic() < deadline:
+                if _listening(port):
+                    return
+                time.sleep(0.25)
+        finally:
+            os.remove(os.path.join(folder, "node.lock"))
+    if _listening(port):
+        return
     raise StoreError(
         f"the HydraDB node for this project did not listen at {uri} within {_START_SECONDS} seconds; see {log!r}",
         code="store_not_started",
