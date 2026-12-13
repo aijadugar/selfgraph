@@ -16,7 +16,7 @@ import { buildGraph } from "../src/client.js";
 import { StoreError } from "../src/index.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, storeKind } from "../src/runtime.js";
 import { HydraDBStore } from "../src/stores/hydradb.js";
-import { ensureNode, LocalHydraDBStore, nodePort, nodeToken } from "../src/stores/localHydradb.js";
+import { ensureNode, freePort, LocalHydraDBStore, nodePort, nodeToken, writeNode } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
 
 const FAKE_NODE = `#!${process.execPath}
@@ -325,6 +325,25 @@ it.skipIf(process.platform === "win32" || !existsSync(DIST))(
   },
 );
 
+it.skipIf(process.platform === "win32")("waits for the node when docker reports the name in use", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const { tries, launches } = fakeDocker(folder, port);
+  writeFileSync(launches, "launched\n");
+  const serving = serveNode(port, tries, 1000);
+  try {
+    await ensureNode(folder, port, true);
+  } finally {
+    serving.stop();
+    await serving.ready;
+  }
+  expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
+  expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8"))).toMatchObject({
+    container: `selfgraph-hydradb-${port}`,
+  });
+});
+
 it("waits for the lock another process holds", async () => {
   const folder = defaultStorePath("hydradb");
   const port = nodePort(folder);
@@ -371,4 +390,123 @@ it.skipIf(process.platform === "win32")("takes over a lock whose pid is dead", a
   const raised = await ensureNode(folder, port, true).catch((exc: unknown) => exc);
   expect((raised as StoreError).message).toContain("neither graph-node nor docker is on PATH");
   expect(existsSync(lock)).toBe(false);
+});
+
+it("skips a port a non-Bolt service holds when it moves a project", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const foreign = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => foreign.listen(port, "127.0.0.1", done));
+  const held = createServer();
+  await new Promise<void>((done) => held.listen(port + 1, "127.0.0.1", done));
+  try {
+    expect(await freePort(folder, port)).toBe(port + 2);
+    expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8")).port).toBe(port + 2);
+  } finally {
+    foreign.close();
+    held.close();
+  }
+});
+
+it.skipIf(process.platform === "win32")("starts on the next free port when another node holds its port", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  nodeToken(folder);
+  const { tries, launches } = fakeDocker(folder, port);
+  const foreign = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => foreign.listen(port, "127.0.0.1", done));
+  const held = createServer();
+  await new Promise<void>((done) => held.listen(port + 1, "127.0.0.1", done));
+  const serving = serveNode(port + 2, tries, 0);
+  let rejections = 0;
+  vi.spyOn(HydraDBStore.prototype, "initialize").mockImplementation(() => {
+    rejections += 1;
+    return rejections === 1
+      ? Promise.reject(new StoreError("authentication failed", { code: "store_auth_failed" }))
+      : Promise.resolve();
+  });
+  const store = buildStore(
+    checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb", start_local: "1" }),
+  ) as LocalHydraDBStore;
+  try {
+    await store.initialize();
+    expect(store.port).toBe(port + 2);
+    expect(JSON.parse(readFileSync(join(folder, "node.json"), "utf8"))).toEqual({
+      port: port + 2,
+      pid: null,
+      container: `selfgraph-hydradb-${port + 2}`,
+      started_at: expect.any(Number),
+    });
+    if (existsSync(DIST)) {
+      const fresh = spawnSync(process.execPath, ["--input-type=module", "-e", opensNode(false)], {
+        cwd: app,
+        encoding: "utf8",
+        env: { ...process.env },
+      });
+      expect([fresh.status, fresh.stderr]).toEqual([0, ""]);
+    }
+  } finally {
+    serving.stop();
+    await serving.ready;
+    foreign.close();
+    held.close();
+    await store.close();
+  }
+  expect([lines(tries), lines(launches)]).toEqual([["tried"], ["launched"]]);
+});
+
+it.skipIf(process.platform === "win32")("records the container in node.json without the token", async () => {
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  const token = nodeToken(folder);
+  const { tries } = fakeDocker(folder, port);
+  const serving = serveNode(port, tries, 0);
+  try {
+    await ensureNode(folder, port, true);
+  } finally {
+    serving.stop();
+    await serving.ready;
+  }
+  const written = readFileSync(join(folder, "node.json"), "utf8");
+  expect(written).toMatch(
+    new RegExp(`^\\{"port":${port},"pid":null,"container":"selfgraph-hydradb-${port}","started_at":\\d+\\}$`),
+  );
+  expect(written).not.toContain(token);
+});
+
+it.skipIf(process.platform === "win32")("records the graph-node pid in node.json without the token", async () => {
+  writeFileSync(join(bin, "graph-node"), FAKE_NODE);
+  chmodSync(join(bin, "graph-node"), 0o755);
+  const folder = defaultStorePath("hydradb");
+  const port = nodePort(folder);
+  const token = nodeToken(folder);
+  await ensureNode(folder, port, true);
+  const written = readFileSync(join(folder, "node.json"), "utf8");
+  expect(written).toMatch(new RegExp(`^\\{"port":${port},"pid":\\d+,"container":null,"started_at":\\d+\\}$`));
+  expect(written).not.toContain(token);
+  expect(existsSync(join(folder, "node.lock"))).toBe(false);
+});
+
+it("names the started node in the error for a node that rejects the token", async () => {
+  vi.spyOn(HydraDBStore.prototype, "initialize").mockRejectedValue(
+    new StoreError("authentication failed", { code: "store_auth_failed" }),
+  );
+  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const port = (server.address() as { port: number }).port;
+  const store = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "hydradb" })) as LocalHydraDBStore;
+  store.port = port;
+  writeNode(store.folder, port, 4242);
+  const raised = await store.initialize().catch((exc: unknown) => exc);
+  expect((raised as StoreError).message).toBe(
+    `the node at bolt://127.0.0.1:${port} rejected this project's token, so another project's HydraDB node or ` +
+      `another Bolt service holds port ${port}; stop it (a node SelfGraph started for this project is the ` +
+      `graph-node process with pid 4242), then start this project's node with: ${startCommand(store.folder, port)}`,
+  );
+  writeNode(store.folder, port + 1, 4242);
+  const again = await store.initialize().catch((exc: unknown) => exc);
+  expect((again as StoreError).message).toContain("a node SelfGraph started with docker is the container ");
+  server.close();
+  await store.close();
 });

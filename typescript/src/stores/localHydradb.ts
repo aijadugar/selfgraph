@@ -9,19 +9,25 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { StoreError, settingHint } from "../errors.js";
 import { pyRepr, pySplit, pyStrip, shellQuote } from "../internal/py.js";
+import { SecretStr } from "../models.js";
+import { hiddenDriver } from "./bolt.js";
 import { HydraDBStore } from "./hydradb.js";
 
 export const IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0";
 const START_SECONDS = 60;
 const LOCK_SECONDS = START_SECONDS + 10;
+const PORT_MIN = 21000;
+const PORT_COUNT = 9000;
+const PORT_TRIES = 100;
 const NAME_IN_USE = "is already in use";
 const HANDSHAKE = Buffer.from("6060b01700000405000000040000000000000000", "hex");
 const NODE_ENV = {
@@ -32,13 +38,63 @@ const NODE_ENV = {
 };
 
 /**
- * The Bolt port of a project's local HydraDB node, derived from its folder so both SDKs find the same node.
+ * The Docker container name of a project's node on a port.
+ *
+ * @param port (number): the node's Bolt port.
+ * @return (string): the name.
+ */
+function containerName(port: number): string {
+  return `selfgraph-hydradb-${port}`;
+}
+
+/**
+ * The record of the node this project started, empty when it has none.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @return (Record<string, unknown>): the port, the pid or container, and started_at it holds, or nothing.
+ */
+function nodeRecord(folder: string): Record<string, unknown> {
+  try {
+    const record: unknown = JSON.parse(readFileSync(join(folder, "node.json"), "utf8"));
+    return typeof record === "object" && record !== null ? (record as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Write the port, the started pid or container, and the time, to the project's node.json.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param port (number): the node's Bolt port.
+ * @param pid (number | null): the pid of the graph-node process SelfGraph started, or null.
+ * @param container (string | null): the Docker container SelfGraph started, or null.
+ * @return (void): nothing.
+ */
+export function writeNode(
+  folder: string,
+  port: number,
+  pid: number | null = null,
+  container: string | null = null,
+): void {
+  const started_at = pid === null && container === null ? null : Math.floor(Date.now() / 1000);
+  const record = { port, pid, container, started_at };
+  const path = join(folder, "node.json");
+  const draft = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(draft, JSON.stringify(record));
+  renameSync(draft, path);
+}
+
+/**
+ * The Bolt port of a project's local HydraDB node: the one node.json holds, else derived from its folder.
  *
  * @param folder (string): the project's HydraDB folder.
  * @return (number): a port from 21000 to 29999.
  */
 export function nodePort(folder: string): number {
-  return 21000 + (Number.parseInt(createHash("sha256").update(folder).digest("hex").slice(0, 8), 16) % 9000);
+  const saved = nodeRecord(folder).port;
+  if (typeof saved === "number") return saved;
+  return PORT_MIN + (Number.parseInt(createHash("sha256").update(folder).digest("hex").slice(0, 8), 16) % PORT_COUNT);
 }
 
 /**
@@ -81,7 +137,7 @@ export function startCommand(folder: string, port: number): string[] {
   const flags = Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
   const mount = `type=bind,"src=${folder.replaceAll('"', '""')}",dst=/data`;
   const ports = ["-p", `127.0.0.1:${port}:7687`, "--mount", mount];
-  return ["docker", "run", "-d", "--rm", "--name", `selfgraph-hydradb-${port}`, ...user, ...ports, ...flags, IMAGE];
+  return ["docker", "run", "-d", "--rm", "--name", containerName(port), ...user, ...ports, ...flags, IMAGE];
 }
 
 /**
@@ -118,6 +174,39 @@ function listening(port: number): Promise<boolean> {
     socket.once("error", () => finish(false));
     socket.once("timeout", () => finish(false));
   });
+}
+
+/**
+ * Whether nothing holds a port: no Bolt server answers on it and it can be bound on 127.0.0.1.
+ *
+ * @param port (number): the port on 127.0.0.1.
+ * @return (Promise<boolean>): true when the port is free.
+ */
+async function free(port: number): Promise<boolean> {
+  if (await listening(port)) return false;
+  return new Promise((done) => {
+    const probe = createServer();
+    probe.once("error", () => done(false));
+    probe.listen(port, "127.0.0.1", () => probe.close(() => done(true)));
+  });
+}
+
+/**
+ * The next free port after a project's own, saved as the port its node uses.
+ *
+ * @param folder (string): the project's HydraDB folder.
+ * @param port (number): the port another node holds.
+ * @return (Promise<number | null>): the free port, or null when every port it tries is taken.
+ */
+export async function freePort(folder: string, port: number): Promise<number | null> {
+  for (let step = 1; step <= PORT_TRIES; step += 1) {
+    const candidate = PORT_MIN + ((port - PORT_MIN + step) % PORT_COUNT);
+    if (await free(candidate)) {
+      writeNode(folder, candidate);
+      return candidate;
+    }
+  }
+  return null;
 }
 
 /**
@@ -196,7 +285,7 @@ function which(name: string): string | null {
 }
 
 /**
- * Start the project's node in the background with graph-node from PATH, else with Docker.
+ * Start the project's node in the background with graph-node from PATH, else with Docker, and record it.
  *
  * @param folder (string): the project's HydraDB folder.
  * @param port (number): the node's Bolt port.
@@ -221,7 +310,9 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
   const out = openSync(log, "a");
   try {
     if (node !== null) {
-      spawn(node, [], { env: { ...process.env, ...env }, stdio: ["ignore", out, out], detached: true }).unref();
+      const started = spawn(node, [], { env: { ...process.env, ...env }, stdio: ["ignore", out, out], detached: true });
+      started.unref();
+      writeNode(folder, port, started.pid ?? null);
     } else {
       const run = spawn(docker!, startCommand(folder, port).slice(1), { stdio: ["ignore", out, "pipe"] });
       const errors: Buffer[] = [];
@@ -241,6 +332,7 @@ async function launch(folder: string, port: number, log: string): Promise<boolea
           },
         );
       }
+      writeNode(folder, port, null, containerName(port));
     }
   } finally {
     closeSync(out);
@@ -301,7 +393,7 @@ export async function ensureNode(folder: string, port: number, start = false): P
 
 export class LocalHydraDBStore extends HydraDBStore {
   readonly folder: string;
-  readonly port: number;
+  port: number;
   readonly start: boolean;
 
   /**
@@ -319,20 +411,58 @@ export class LocalHydraDBStore extends HydraDBStore {
     this.start = start;
   }
 
+  /**
+   * The error for a node on this project's port that rejects its token, naming the node SelfGraph started.
+   *
+   * @param exc (unknown): the store_auth_failed error the node raised.
+   * @return (StoreError): the store_not_started error to throw in its place.
+   */
+  private rejected(exc: unknown): StoreError {
+    const saved = nodeRecord(this.folder);
+    const pid = saved.port === this.port && typeof saved.pid === "number" ? saved.pid : null;
+    const node = pid
+      ? `a node SelfGraph started for this project is the graph-node process with pid ${pid}`
+      : `a node SelfGraph started with docker is the container ${containerName(this.port)}`;
+    return new StoreError(
+      `the node at bolt://127.0.0.1:${this.port} rejected this project's token, so another project's ` +
+        `HydraDB node or another Bolt service holds port ${this.port}; stop it (${node}), then start this ` +
+        `project's node with: ${startLine(this.folder, this.port)}`,
+      { cause: exc, code: "store_not_started", field: "store" },
+    );
+  }
+
+  /**
+   * Move to the next free port, record it, reconnect there, and start the node.
+   *
+   * @return (Promise<boolean>): false when every port it tries is taken.
+   */
+  private async move(): Promise<boolean> {
+    const port = await freePort(this.folder, this.port);
+    if (port === null) return false;
+    await this.driver.close();
+    const uri = `bolt://127.0.0.1:${port}`;
+    this.port = port;
+    this.uri = new SecretStr(uri);
+    this.driver = hiddenDriver(this, uri, nodeToken(this.folder), {});
+    await ensureNode(this.folder, port, true);
+    return true;
+  }
+
   /** Find or start the project's node, then check it as HydraDBStore does, and report a node that rejects the token. @return (Promise<void>): nothing. */
   override async initialize(): Promise<void> {
     await ensureNode(this.folder, this.port, this.start);
     try {
       await super.initialize();
+      return;
     } catch (exc) {
       if (!(exc instanceof StoreError) || exc.code !== "store_auth_failed") throw exc;
-      throw new StoreError(
-        `the node at bolt://127.0.0.1:${this.port} rejected this project's token, so another project's ` +
-          `HydraDB node or another Bolt service holds port ${this.port}; stop it (a node SelfGraph started ` +
-          `with docker is the container selfgraph-hydradb-${this.port}), then start this project's node ` +
-          `with: ${startLine(this.folder, this.port)}`,
-        { cause: exc, code: "store_not_started", field: "store" },
-      );
+      if (!this.start || !(await this.move())) throw this.rejected(exc);
+    }
+    try {
+      await super.initialize();
+    } catch (exc) {
+      if (!(exc instanceof StoreError) || exc.code !== "store_auth_failed") throw exc;
+      throw this.rejected(exc);
     }
   }
 }

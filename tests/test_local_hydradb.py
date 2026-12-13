@@ -383,3 +383,130 @@ def test_a_lock_with_a_dead_pid_is_taken_over(project):
         ensure_node(folder, port, start=True)
     assert "neither graph-node nor docker is on PATH" in str(raised.value)
     assert not os.path.exists(lock)
+
+
+def test_the_next_free_port_skips_a_port_a_non_bolt_service_holds(project):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    stop = threading.Event()
+    foreign = socket.create_server(("127.0.0.1", port))
+    threading.Thread(target=_answer, args=(foreign, stop), daemon=True).start()
+    held = socket.create_server(("127.0.0.1", port + 1))
+    try:
+        assert _local._free_port(folder, port) == port + 2
+        with open(os.path.join(folder, "node.json")) as saved:
+            assert json.load(saved)["port"] == port + 2
+    finally:
+        stop.set()
+        foreign.close()
+        held.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
+def test_a_project_whose_port_another_node_holds_starts_on_the_next_free_port(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    launches = _fake_docker(project, monkeypatch, folder, port)[1]
+    stop = threading.Event()
+    foreign = socket.create_server(("127.0.0.1", port))
+    threading.Thread(target=_answer, args=(foreign, stop), daemon=True).start()
+    held = socket.create_server(("127.0.0.1", port + 1))
+    serving = threading.Thread(target=_serve, args=(port + 2, os.path.join(folder, "tries"), stop, 0.0), daemon=True)
+    serving.start()
+    rejections = []
+
+    async def rejected(self):
+        rejections.append(self._uri)
+        if len(rejections) == 1:
+            raise StoreError("authentication failed", code="store_auth_failed")
+
+    monkeypatch.setattr(HydraDBStore, "initialize", rejected)
+    store = runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1")))
+    try:
+        run(store.initialize())
+        assert store.port == port + 2
+        with open(os.path.join(folder, "node.json")) as saved:
+            record = json.load(saved)
+        assert (record["port"], record["pid"], record["container"]) == (port + 2, None, f"selfgraph-hydradb-{port + 2}")
+        fresh = subprocess.run(
+            [sys.executable, "-c", f"from selfgraph.stores._local import node_port; print(node_port({folder!r}))"],
+            capture_output=True,
+            text=True,
+        )
+        assert fresh.stdout.strip() == str(port + 2)
+        with open(launches) as out:
+            assert out.read().split() == ["launched"]
+    finally:
+        stop.set()
+        serving.join(timeout=5)
+        foreign.close()
+        held.close()
+        run(store.close())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
+def test_a_started_container_is_recorded_in_node_json_without_its_token(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    token = node_token(folder)
+    tries = _fake_docker(project, monkeypatch, folder, port)[0]
+    stop = threading.Event()
+    serving = threading.Thread(target=_serve, args=(port, tries, stop, 0.0), daemon=True)
+    serving.start()
+    try:
+        ensure_node(folder, port, start=True)
+    finally:
+        stop.set()
+        serving.join(timeout=5)
+    with open(os.path.join(folder, "node.json")) as saved:
+        written = saved.read()
+    assert re.fullmatch(
+        rf'\{{"port":{port},"pid":null,"container":"selfgraph-hydradb-{port}","started_at":\d+\}}', written
+    )
+    assert token not in written
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake graph-node is a shebang script")
+def test_a_started_graph_node_is_recorded_in_node_json_without_its_token(project):
+    fake = project / "graph-node"
+    fake.write_text(FAKE_NODE.format(python=sys.executable))
+    fake.chmod(0o755)
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    token = node_token(folder)
+    ensure_node(folder, port, start=True)
+    with open(os.path.join(folder, "node.json")) as saved:
+        written = saved.read()
+    assert re.fullmatch(rf'\{{"port":{port},"pid":\d+,"container":null,"started_at":\d+\}}', written)
+    assert token not in written
+    assert not os.path.exists(os.path.join(folder, "node.lock"))
+
+
+def test_the_rejected_token_error_names_the_node_selfgraph_started(project, monkeypatch):
+    async def rejected(self):
+        raise StoreError("authentication failed", code="store_auth_failed")
+
+    monkeypatch.setattr(HydraDBStore, "initialize", rejected)
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+    threading.Thread(target=_answer, args=(server, stop), daemon=True).start()
+    folder = runtime._default_store_path("hydradb")
+    store = runtime._build_store(check_settings(GraphSettings(store="hydradb")))
+    store.port = port = server.getsockname()[1]
+    _local._write_node(folder, port, pid=4242)
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    assert str(raised.value) == (
+        f"the node at bolt://127.0.0.1:{port} rejected this project's token, so another project's HydraDB node or "
+        f"another Bolt service holds port {port}; stop it (a node SelfGraph started for this project is the "
+        f"graph-node process with pid 4242), then start this project's node with: {_start_command(folder, port)}"
+    )
+    _local._write_node(folder, port + 1, pid=4242)
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    assert str(raised.value).count("a node SelfGraph started with docker is the container ") == 1
+    stop.set()
+    server.close()
+    run(store.close())

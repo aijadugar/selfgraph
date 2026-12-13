@@ -427,8 +427,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   readonly parallelReads = 4;
   readonly queryLabels: readonly string[] = [EDGE];
   readonly relationEdge = EDGE;
-  private readonly driver: Driver;
-  private readonly uri: SecretStr;
+  protected driver: Driver;
+  protected uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
   private queued: QueuedWrite[] = [];
