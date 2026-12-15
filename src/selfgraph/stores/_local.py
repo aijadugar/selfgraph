@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import glob
 import hashlib
+import json
 import os
 import secrets
 import shlex
@@ -31,7 +32,12 @@ _NOT_WRITABLE_MARKERS = (
     "no write service available",
     "databaseunavailable",
 )
+<<<<<<< HEAD
 _LEFTOVER_LEASE = "internal query execution error"
+=======
+_LOCK_SECONDS = _START_SECONDS + 10
+_NAME_IN_USE = "is already in use"
+>>>>>>> 8cfe045d9 (Serialize local HydraDB node starts with a per-project lock)
 _HANDSHAKE = bytes.fromhex("6060b01700000405000000040000000000000000")
 _NODE_ENV = {
     "CLOUD_PROVIDER": "local",
@@ -256,6 +262,125 @@ def _listening(port: int, folder: str) -> bool:
     )
 
 
+def _read_lock(path: str) -> str | None:
+    """The text a start lock holds, or None when it cannot be read.
+
+    @param path (str): the lock file.
+    @return (str | None): the text, or None when the file is missing or unreadable.
+    """
+    with contextlib.suppress(OSError), open(path, encoding="utf-8") as held:
+        return held.read()
+    return None
+
+
+def _claim(path: str) -> str | None:
+    """Take the lock by linking a fully written file into place, unless another process holds it.
+
+    The text goes to a draft file first, so no process ever reads a lock that is still being written.
+
+    @param path (str): the lock file.
+    @return (str | None): the text this process wrote, or None when the lock is already held.
+    """
+    mine = json.dumps({"pid": os.getpid(), "at": int(time.time())}, separators=(",", ":"))
+    draft = f"{path}.{secrets.token_hex(8)}"
+    with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as lock:
+        lock.write(mine)
+    try:
+        os.link(draft, path)
+    except FileExistsError:
+        return None
+    finally:
+        os.remove(draft)
+    return mine
+
+
+def _aged(path: str) -> bool:
+    """Whether a lock file's mtime is past the lock age limit.
+
+    @param path (str): the lock file.
+    @return (bool): True when the file is older than the limit.
+    """
+    with contextlib.suppress(OSError):
+        return time.time() - os.stat(path).st_mtime > _LOCK_SECONDS
+    return False
+
+
+def _stale_lock(path: str) -> bool:
+    """Whether the holder of a start lock is gone: the lock is past its age limit, or on POSIX its pid is dead.
+
+    A lock that cannot be read or parsed is stale only once it is past the age limit, so a lock another
+    process has yet to finish writing is never taken over.
+
+    @param path (str): the lock file.
+    @return (bool): True when the lock may be taken over.
+    """
+    text = _read_lock(path)
+    if text is None:
+        return False
+    try:
+        lock = json.loads(text)
+        at, pid = int(lock["at"]), int(lock["pid"])
+    except (ValueError, KeyError, TypeError):
+        return _aged(path)
+    if time.time() - at > _LOCK_SECONDS:
+        return True
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _take_lock(folder: str) -> str | None:
+    """Take the project's start lock, taking over a lock whose holder is gone.
+
+    A takeover moves the lock it judged stale aside, checks that the moved file is still the one it
+    judged, and claims only then; a lock another process replaced in between goes back and stays held.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (str | None): the text this process holds, else None while another process holds the lock.
+    """
+    path = os.path.join(folder, "node.lock")
+    mine = _claim(path)
+    if mine is not None:
+        return mine
+    judged = _read_lock(path)
+    if judged is None or not _stale_lock(path):
+        return None
+    tomb = f"{path}.{secrets.token_hex(8)}.stale"
+    try:
+        os.rename(path, tomb)
+    except OSError:
+        return None
+    try:
+        if _read_lock(tomb) != judged:
+            with contextlib.suppress(OSError):
+                os.link(tomb, path)
+            return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tomb)
+    return _claim(path)
+
+
+def _release_lock(folder: str, mine: str) -> None:
+    """Remove the project's start lock while it still holds this process's own text, never raising.
+
+    @param folder (str): the project's HydraDB folder.
+    @param mine (str): the text this process wrote when it took the lock.
+    @return (None): nothing.
+    """
+    path = os.path.join(folder, "node.lock")
+    if _read_lock(path) != mine:
+        return
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
 def _clear_leases(folder: str) -> None:
     """Delete the write leases a node stopped without a clean shutdown left, which a new node cannot take over.
 
@@ -362,6 +487,7 @@ def _launch(folder: str, port: int, log: str) -> bool:
                 start_new_session=True,
             )
         elif docker is not None:
+<<<<<<< HEAD
             if _docker([docker, "image", "inspect", IMAGE], subprocess.DEVNULL, _DOCKER_SECONDS, address, False):
                 print("selfgraph: pulling HydraDB image (~180 MB), first run only", file=sys.stderr, flush=True)
                 _docker([docker, "pull", IMAGE], out, _PULL_SECONDS, address)
@@ -371,6 +497,18 @@ def _launch(folder: str, port: int, log: str) -> bool:
                 prepare = ["run", "--rm", "--user", "0:0", "--mount", mount, "--entrypoint", "sh", IMAGE]
                 _docker([docker, *prepare, "-c", _VOLUME_SCRIPT, owner], out, _DOCKER_SECONDS, address)
             _docker([docker, *start_command(folder, port)[1:]], out, _DOCKER_SECONDS, address)
+=======
+            run = [docker, *start_command(folder, port)[1:]]
+            done = subprocess.run(run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE)
+            out.write(done.stderr)
+            reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+            if done.returncode and _NAME_IN_USE not in reason:
+                raise StoreError(
+                    f"docker could not start the HydraDB node for this project at bolt://{address}: {reason}",
+                    code="store_not_started",
+                    field="store",
+                )
+>>>>>>> 8cfe045d9 (Serialize local HydraDB node starts with a per-project lock)
     return True
 
 
@@ -414,6 +552,7 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
             code="store_not_started",
             field="store",
         )
+<<<<<<< HEAD
     if not _launch(folder, port, log):
         raise StoreError(
             f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is on PATH "
@@ -426,7 +565,32 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
     while time.monotonic() < deadline:
         if _listening(port, folder):
             return True
+=======
+    deadline = time.monotonic() + _START_SECONDS
+    held = _take_lock(folder)
+    while held is None and not _listening(port) and time.monotonic() < deadline:
+>>>>>>> 8cfe045d9 (Serialize local HydraDB node starts with a per-project lock)
         time.sleep(_POLL_SECONDS)
+        held = _take_lock(folder)
+    if held is not None:
+        try:
+            if _listening(port):
+                return False
+            if not _launch(folder, port, log):
+                raise StoreError(
+                    f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is "
+                    f"on PATH to start one; start it with: {command}",
+                    code="store_not_started",
+                    field="store",
+                )
+            while time.monotonic() < deadline:
+                if _listening(port):
+                    return True
+                time.sleep(_POLL_SECONDS)
+        finally:
+            _release_lock(folder, held)
+    if _listening(port):
+        return False
     raise StoreError(
         f"the HydraDB node for this project did not listen at {uri} within {_START_SECONDS} seconds; see {log!r}",
         code="store_not_started",
