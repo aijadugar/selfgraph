@@ -310,6 +310,142 @@ def test_a_failed_docker_run_fails_at_once_with_dockers_error(project):
 
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+def _answer(server, stop, folder):
+    """Answer Bolt handshakes over TLS with the project's key on a listening socket until the stop event is set.
+
+    @param server (socket.socket): the listening socket.
+    @param stop (threading.Event): the event that ends the loop.
+    @param folder (str): the project's HydraDB folder whose certificate and key it presents.
+    @return (None): nothing.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(node_cert(folder), os.path.join(folder, "tls", "node.key"))
+    server.settimeout(0.2)
+    while not stop.is_set():
+        with contextlib.suppress(OSError):
+            conn, _ = server.accept()
+            with contextlib.suppress(OSError):
+                conn.settimeout(1)
+                with context.wrap_socket(conn, server_side=True) as tls:
+                    tls.recv(20)
+                    tls.sendall(bytes(4))
+            conn.close()
+
+
+def _serve(port, tries, stop, delay=1.0):
+    """Answer Bolt handshakes on a port, about a delay after the fake docker records its first run.
+
+    @param port (int): the port to serve.
+    @param tries (str): the file that holds a line per docker run, in the project's HydraDB folder.
+    @param stop (threading.Event): the event that ends the loop.
+    @param delay (float): the seconds between the run and the node listening.
+    @return (None): nothing.
+    """
+    while not os.path.exists(tries) and not stop.is_set():
+        time.sleep(0.02)
+    if stop.wait(delay):
+        return
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", port))
+        server.listen()
+        _answer(server, stop, os.path.dirname(tries))
+
+
+def _fake_docker(project, monkeypatch, folder, port):
+    """Install a docker that records each run and exits 125 once the container name is taken.
+
+    @param project (Path): the folder PATH names.
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param folder (str): the project's HydraDB folder.
+    @param port (int): the node's Bolt port.
+    @return (tuple[str, str]): the file that holds a line per docker run, and the one per launch.
+    """
+    tries, launches = os.path.join(folder, "tries"), os.path.join(folder, "launches")
+    monkeypatch.setenv("SG_TRIES", tries)
+    monkeypatch.setenv("SG_LAUNCHES", launches)
+    conflict = (
+        f'Error response from daemon: Conflict. The container name "/selfgraph-hydradb-{port}" is already in use '
+        'by container "0f0f".\\n'
+    )
+    fake = project / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = image ] && exit 0\n'
+        'echo tried >> "$SG_TRIES"\n'
+        'if [ -e "$SG_LAUNCHES" ]; then\n'
+        f"  printf 'docker: {conflict}' >&2\n"
+        "  exit 125\n"
+        "fi\n"
+        'echo launched >> "$SG_LAUNCHES"\n'
+        "exit 0\n"
+    )
+    fake.chmod(0o755)
+    return tries, launches
+
+
+RACER = (
+    "import os, sys, time\n"
+    "from selfgraph.stores._local import ensure_node\n"
+    "gate, folder, port = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+    "open(os.path.join(gate, str(os.getpid())), 'w').close()\n"
+    "while not os.path.exists(os.path.join(gate, 'go')):\n"
+    "    time.sleep(0.001)\n"
+    "ensure_node(folder, port, start=True)\n"
+)
+
+
+def _race(folder, port, count):
+    """Release count processes into ensure_node at the same moment, so all of them race for the lock.
+
+    @param folder (str): the project's HydraDB folder.
+    @param port (int): the node's Bolt port.
+    @param count (int): the number of processes to race.
+    @return (list[subprocess.Popen]): the running children.
+    """
+    gate = os.path.join(folder, "gate")
+    os.makedirs(gate)
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", RACER, gate, folder, str(port)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(count)
+    ]
+    deadline = time.monotonic() + 60
+    while len(os.listdir(gate)) < count and time.monotonic() < deadline:
+        time.sleep(0.001)
+    open(os.path.join(gate, "go"), "w").close()
+    return children
+
+
+@needs_openssl
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shebang script")
+def test_two_threads_starting_one_projects_node_launch_it_once(project, monkeypatch):
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    _project_cert(folder)
+    tries, launches = _fake_docker(project, monkeypatch, folder, port)
+    stop = threading.Event()
+    serving = threading.Thread(target=_serve, args=(port, tries, stop), daemon=True)
+    serving.start()
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(ensure_node, folder, port, True) for _ in range(2)]
+        assert sorted(call.result() for call in calls) == [False, True]
+    stop.set()
+    serving.join(timeout=5)
+    with open(tries) as out:
+        assert out.read().split() == ["tried"]
+    with open(launches) as out:
+        assert out.read().split() == ["launched"]
+    assert not os.path.exists(os.path.join(folder, "node.lock"))
+
+
+>>>>>>> 925f54852 (Leave the node.json check to part 2 and pin TLS 1.2 in the fake node)
 @pytest.mark.skipif(sys.platform == "win32", reason="the fakes are shell scripts")
 def test_an_empty_path_entry_never_runs_a_docker_or_graph_node_from_the_working_folder(project, monkeypatch, capfd):
     from selfgraph import _install
@@ -866,8 +1002,6 @@ def test_a_docker_name_conflict_waits_for_the_node_to_listen(project, monkeypatc
         assert out.read().split() == ["tried"]
     with open(launches) as out:
         assert out.read().split() == ["launched"]
-    with open(os.path.join(folder, "node.json")) as saved:
-        assert json.load(saved)["container"] == f"selfgraph-hydradb-{port}"
 
 
 def test_a_start_waits_for_the_lock_another_process_holds(project, monkeypatch):
