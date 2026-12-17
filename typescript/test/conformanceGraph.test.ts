@@ -7,16 +7,10 @@ import { bySource, live, mask, py, roundFloats, specs, ts } from "./conformance/
 import { dump, write } from "./conformance/ts_side.js";
 import { uniqueNs } from "./helpers.js";
 
-// Each attempt writes the same 40k-entity graph once in Python and once in TypeScript, and that work takes
-// 70-130s on CI runners against the suite-wide 120s limit. A timed-out attempt is not cancelled, so the retry
-// runs while the first attempt still holds the shared Kuzu file and fails on its lock instead of retrying.
-const GRAPH_TIMEOUT = 240_000;
-
 describe.skipIf(!specs.length)("cross-language conformance with the Python SDK", () => {
   for (const { name: store } of specs) {
     it.skipIf(!live.get(store))(
       `${store}: Python and TypeScript read, write, and agree on the same graph`,
-      { timeout: GRAPH_TIMEOUT },
       async () => {
         const nsPy = uniqueNs("conf_py");
         const nsTs = uniqueNs("conf_ts");
