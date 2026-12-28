@@ -63,7 +63,7 @@ def _filled():
     g = _graph("export")
     run(g.insert.facts(FIRST, source_id="hr", placeholders=True))
     run(g.relations.certify(ANN_ACME, by="alice"))
-    run(g.relations.certify(ANN_ACME, by="bob"))
+    run(g.relations.certify(ANN_ACME, by="bob", note="Read the contract."))
     run(g.insert.facts(LATER))
     return g
 
@@ -81,7 +81,7 @@ def test_export_lists_current_facts_by_id_and_inserts_back_to_the_same_json():
             "evidence": [QUOTE, hr],
             "certifications": [
                 {"by": "alice", "at": json_iso(alice.at), "until": json_iso(alice.until)},
-                {"by": "bob", "at": json_iso(bob.at)},
+                {"by": "bob", "at": json_iso(bob.at), "note": "Read the contract."},
             ],
         },
         ANN_GLOBEX: {**works_at("globex"), "event_time": "2021-01-01T00:00:00Z"},
@@ -106,11 +106,23 @@ def test_export_facts_is_a_typed_extraction_that_dumps_only_the_fields_each_reco
     assert isinstance(facts, ExportFacts) and isinstance(facts, Extraction)
     ann = next(r for r in facts.relations if r.id == ANN_ACME)
     assert isinstance(ann, RelationInput) and ann.event_time == utc(2020)
-    assert [c.by for c in ann.certifications] == ["alice", "bob"]
+    assert [(c.by, c.note) for c in ann.certifications] == [("alice", None), ("bob", "Read the contract.")]
     dumped = facts.model_dump(mode="json")
     assert dumped["entities"][0] == {"id": "company:acme", "type": "Company", "name": "Acme"}
     assert json.loads(facts.model_dump_json()) == dumped == to_jsonable(facts)
     assert ExportFacts.model_validate(dumped).model_dump(mode="json") == dumped
+
+
+def test_exported_facts_match_the_schema_the_mcp_insert_tools_advertise():
+    pytest.importorskip("mcp")
+    from jsonschema import Draft202012Validator
+
+    from selfgraph.mcp.server import FACTS_SCHEMA
+
+    facts = to_jsonable(run(_filled().export_facts()))
+    Draft202012Validator(FACTS_SCHEMA).validate(facts)
+    facts["relations"][0]["certifications"] = [{"by": "bob", "at": "2024-01-01", "reason": "Seen."}]
+    assert not Draft202012Validator(FACTS_SCHEMA).is_valid(facts)
 
 
 def test_inserted_certifications_start_a_new_relation_and_leave_a_stored_one_alone():

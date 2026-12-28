@@ -7,6 +7,7 @@ import { STANCES } from "./labels.js";
 import { Redactor } from "./redact.js";
 import {
   didYouMean,
+  hasControl,
   isBlank,
   isUnstorable,
   keyHint,
@@ -131,6 +132,11 @@ export interface Evidence {
   alignment: QuoteAlignment | null;
 }
 
+export interface EvidenceRecord extends Evidence {
+  /** False once the source was retired or its text replaced, so it no longer states the fact. */
+  is_current: boolean;
+}
+
 export const EvidenceSchema = z.object({
   source_id: z.string(),
   source_version: z.string(),
@@ -180,6 +186,8 @@ export interface Certification {
   at: Date;
   /** When the certification ended; null while it is in force. */
   until: Date | null;
+  /** Why the relation was certified, if a reason was given. */
+  note: string | null;
 }
 
 export interface Correction {
@@ -878,6 +886,15 @@ export const CertificationInput = z
     }),
     at: optDate,
     until: optDate,
+    note: nullable(z.string()).transform((value) => {
+      if (value !== null && !pyStrip(value)) {
+        throw new ValidationError("certification note must be a non-empty string");
+      }
+      if (value !== null && hasControl(value, true)) {
+        throw new ValidationError("certification note cannot contain control or surrogate characters");
+      }
+      return value;
+    }),
   })
   .transform((value) => {
     if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");

@@ -225,8 +225,9 @@ confidence, reason }`, or `{ target_id: null }` for no merge.
 - `result.entities` lists each stored entity once, at its first input's
   position.
 
-Each merge adds a record to `result.merges` and an `entity_merged` warning with
-the id in its `merge_id`:
+Each merge adds a record to `result.merges`. A new merge also adds an
+`entity_merged` warning with the id in its `merge_id`; an insert that repeats a
+stored merge does not:
 
 ```text
 entity person:jd merged into person:jane-doe (alias, confidence 0.95, merge id entitymerge:...); undo with unmerge
@@ -283,8 +284,8 @@ absorbed id would fold them, so unmerging restores them too.
 - Never brings back a fact a [replaced source](inserting.md#replacing-a-source) withdrew
   or [`relations.end`](resources.md#ending-a-relation) ended.
   One stated by hand after that stays current.
-- Makes current again what the merge retired on the survivor: relations retired by a
-  `max_count` cap, a contradiction, or the [LLM judge](schema.md#llm-judged-contradictions),
+- Makes current again what the merge retired: relations retired by a `max_count` cap
+  that their endpoint is no longer over, by a contradiction, or the [LLM judge](schema.md#llm-judged-contradictions),
   and preferences superseded by a moved opposite stance.
 - Retires again a preference that only `entities.merge` had made current, unless it was
   stated again after the merge.

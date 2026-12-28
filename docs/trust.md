@@ -216,7 +216,8 @@ or a generic `Person`. Two entities linked only through a hub are weakly related
 
 ```python
 rid = (await graph.relations.list(type="WORKS_AT")).items[0].id
-await graph.relations.certify(rid, by="ops-team")
+await graph.relations.certify(rid, by="ops-team", note="Checked against the signed contract.")
+await graph.relations.list(certified=True)   # what was certified; certified=False lists the rest
 await graph.relations.uncertify(rid)
 ```
 
@@ -236,6 +237,8 @@ person reviewed. A certified relation:
   which lists the group in `certified` and leaves it alone;
 - blocks an [unmerge](resolution.md) that would move it to other endpoints
   until it is uncertified;
+- blocks an [`entities.merge`](resolution.md#merging-stored-entities-by-hand) that
+  would absorb one of its endpoints, with an error that names who certified it;
 - blocks an `entities.update` or `update_many` that renames one of its
   endpoints, with `relation_certified`, until it is uncertified, since the mark
   verified the fact under the old name. A change of case or spacing only, or a
@@ -247,9 +250,10 @@ Marks in source passages or after the first ` | ` are stored data, not trust
 metadata. Saved copies of an old certified context therefore do not certify the
 new source passage. See the [context format](retrieval.md#context-format).
 
-Certifying again by the same person changes nothing; certifying by someone else
-replaces the mark. Each mark is kept in the version's `certifications`, as
-`{by, at, until}`, where `until` is when it was replaced or removed, so a
+Certifying again by the same person changes nothing, unless it gives another
+`note`; that, or certifying by someone else, replaces the mark. Each mark is kept
+in the version's `certifications`, as `{by, at, until, note}`, where `until` is
+when it was replaced or removed and `note` is the reason given, so a
 [`known_at`](retrieval.md#as-the-graph-knew-it) read shows the mark in force then.
 
 The mark belongs to the version: a change to its properties or event time
@@ -261,6 +265,11 @@ relation, directly or with one of its endpoint entities, warns
 mark had kept current is retired when newer facts fill the endpoint. Restating
 the same fact, or adding evidence, keeps the mark. Only a current relation can
 be certified.
+
+Under `contradiction="supersede"` or `"llm"`, `uncertify` ranks the relation at
+its `max_count` endpoints at once. When newer facts already fill one, it retires
+the relation in the same call. Correct or end the newer fact first if the
+certified one still holds.
 
 ## Cypher notes
 

@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 
 import pytest
-from helpers import AUTO_COMMIT, HYDRADB, FakeLLM, fresh_graph, run
+from helpers import AUTO_COMMIT, PARALLEL_WRITES, FakeLLM, fresh_graph, run
 
 from selfgraph import ConflictError
 from selfgraph._serde import L_WRITE_GENERATION
@@ -110,7 +110,7 @@ def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeyp
         g = _graph()
         with monkeypatch.context() as m:
             cut = _cut_at(g, m, k)
-            if not HYDRADB:
+            if not PARALLEL_WRITES:
                 with pytest.raises(RuntimeError, match="connection lost"):
                     run(OPS[op](g))
             else:
@@ -127,7 +127,9 @@ def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeyp
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.skipif(HYDRADB, reason="HydraDB runs independent writes concurrently, so a cut has no fixed place")
+@pytest.mark.skipif(
+    PARALLEL_WRITES, reason="the store runs independent writes concurrently, so a cut has no fixed place"
+)
 @pytest.mark.parametrize("ended", [False, True])
 def test_a_merge_run_again_does_not_count_a_relation_it_already_moved(monkeypatch, ended):
     def merged(k):
@@ -170,7 +172,7 @@ def test_a_cut_off_retype_finishes_while_an_identical_entity_it_did_not_write_co
     g = _people()
     with monkeypatch.context() as m:
         cut = _cut_at(g, m, 3)
-        if not HYDRADB:
+        if not PARALLEL_WRITES:
             with pytest.raises(RuntimeError, match="connection lost"):
                 run(g.entities.retype("person:bo", "Employee"))
         else:

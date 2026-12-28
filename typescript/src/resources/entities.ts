@@ -8,7 +8,7 @@ import type {
   DeleteResult,
   Entity,
   EntityMatch,
-  Evidence,
+  EvidenceRecord,
   InsertResult,
   JsonObject,
   MergeRecord,
@@ -191,9 +191,9 @@ export class Entities extends Resource {
    *
    * @param id (string): the entity id.
    * @param options (PageOptions): the cursor and page size.
-   * @return (Page<Evidence>): evidence ordered by evidence id; throws NotFoundError for an unknown entity.
+   * @return (Page<EvidenceRecord>): evidence ordered by evidence id; throws NotFoundError for an unknown entity.
    */
-  async evidence(id: string, options: PageOptions = {}): Promise<Page<Evidence>> {
+  async evidence(id: string, options: PageOptions = {}): Promise<Page<EvidenceRecord>> {
     checkOptions("entities.evidence", options, PAGE_KEYS);
     return this.page(options, (store, ns, window) =>
       ops.listEvidence(store, ns, id, "entity", window.skip, window.limit),

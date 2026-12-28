@@ -174,7 +174,9 @@ print(result.source_diff)  # kept, added, and retired relation ids
   a `fact_retired_by_source` warning. A preference stops being current, and a decision is
   marked `reversed`.
   - One backed by another current source stays.
-  - One written without a source is never touched, even after a source states it too.
+  - One written without a source is never touched, even after a source states it too. Such
+    a decision also keeps its values when a source states others
+    ([decisions](resources.md#decisions)).
   - A hand edit, such as `preferences.update`, records no evidence, so it does not keep one
     a source stated.
   - When a stance is retired this way, the opposite one it had superseded is current again
@@ -743,7 +745,7 @@ type.
 For example, `{"from_entity": {"type": "Person", "name": "Jane Doe"}, "type":
 "WORKS_AT", "to_entity": "company:acme"}` links `person:jane-doe`.
 
-A relation can list `certifications`, each `{by, at, until}`, as an
+A relation can list `certifications`, each `{by, at, until, note}`, as an
 [export](retrieval.md#export-as-facts) writes them. They are stored only on a
 relation the insert creates, and the last one is the [mark](trust.md#certification)
 in force when it has no `until`. An `at` or

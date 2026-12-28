@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from helpers import as_read, cli, fresh_graph, make_store, mcp_session, run
 
@@ -110,3 +112,19 @@ def test_migrate_attributes_cli_and_mcp_default_to_dry_run(capsys):
         assert run(srv.get_entity("person:a"))["properties"] == {"old": 0}
         assert run(srv.maintenance_migrate_attributes("Person", "drop", key="old", dry_run=False))["entities"] == 1
         assert run(srv.get_entity("person:a"))["properties"] == {}
+
+
+def test_decay_and_migrate_attributes_log_what_they_wrote(caplog):
+    g = fresh_graph("maintenance-log")
+    run(g.entities.create("Ann", "Person", properties={"old": 1}))
+    run(g.entities.create("Bob", "Person"))
+    run(g.relations.create("person:ann", "KNOWS", "person:bob"))
+    with caplog.at_level(logging.INFO, logger="selfgraph"):
+        for dry_run in (True, False):
+            run(g.maintenance.decay(dry_run=dry_run))
+            run(g.maintenance.migrate_attributes("Person", "rename", from_key="old", to_key="new", dry_run=dry_run))
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.INFO] == [
+        f"scored relevance on 2 entities and 1 relations in namespace {g.namespace!r}",
+        f"migrated attributes of 1 entities of type 'person' in namespace {g.namespace!r} "
+        "(action='rename', from_key='old', to_key='new', key=None)",
+    ]

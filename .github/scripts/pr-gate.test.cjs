@@ -15,7 +15,8 @@ const FILLED = template
     SUMMARY,
   )
   .replace("### Validation\n", "### Validation\n\nID regressions and conformance pass.\n")
-  .replace("Closes #\n", "Closes #323\n");
+  .replace("Closes #\n", "Closes #323\n")
+  .replace("### Checklist", "| Model | Effort |\n|-------|--------|\n| GPT-6 Astra | High |\n\n### Checklist");
 
 const LEGACY = [
   "## Summary",
@@ -48,6 +49,12 @@ const FOOTER = "\n\n<!-- codesmith:footer -->\n---\n<sup>Open in codesmith</sup>
 test("accepts the template once its blanks are filled", () => assert.deepEqual(validate(FILLED), []));
 
 test("rejects the template as it ships", () => assert.ok(validate(template).length > 0));
+
+test("rejects an AI Assistance section left as the template ships it", () => {
+  const untouched = template.match(/### AI Assistance\n[\s\S]*?(?=### Checklist)/)[0];
+  const body = FILLED.replace(/### AI Assistance\n[\s\S]*?(?=### Checklist)/, untouched);
+  assert.deepEqual(validate(body), ["Fill in AI Assistance; write None. where a section does not apply."]);
+});
 
 test("rejects the description format that predates the template", () => assert.ok(validate(LEGACY).length > 0));
 
@@ -144,6 +151,8 @@ const run = async ({
   approved = true,
   createdAt = "2026-11-21T00:00:00Z",
   files = [],
+  posted = [],
+  readOnly = false,
 } = {}) => {
   const seen = { failures: [], comments: [], closed: [], labels: [] };
   const github = {
@@ -161,7 +170,12 @@ const run = async ({
         get: async () => ({
           data: { labels: approved ? [{ name: "approved-for-pr" }] : [], user: { login }, assignees: [] },
         }),
+        listComments: async () => ({ data: posted }),
         createComment: async ({ body: text }) => seen.comments.push(text),
+        updateComment: async ({ comment_id, body: text }) => {
+          if (readOnly) throw new Error("Resource not accessible by integration");
+          posted.find((c) => c.id === comment_id).body = text;
+        },
         addLabels: async ({ labels: added }) => seen.labels.push(...added),
       },
       pulls: {
@@ -195,6 +209,24 @@ test("the gate fails an external contributor on the old format and says what to 
   assert.equal(seen.comments.length, 1);
   assert.match(seen.comments[0], /collapsed/);
   assert.deepEqual(seen.closed, []);
+});
+
+test("the gate updates its own comment instead of posting it again", async () => {
+  const posted = [
+    { id: 1, user: { type: "User" }, body: "<!-- pr-gate -->\nquoted by a person" },
+    { id: 2, user: { type: "Bot" }, body: "<!-- pr-gate -->\nold problems" },
+  ];
+  const seen = await run({ body: LEGACY, posted });
+  assert.deepEqual(seen.comments, []);
+  assert.equal(posted[0].body, "<!-- pr-gate -->\nquoted by a person");
+  assert.match(posted[1].body, /collapsed/);
+});
+
+test("the gate still reports the problems when it may not edit its comment", async () => {
+  const posted = [{ id: 2, user: { type: "Bot" }, body: "<!-- pr-gate -->\nold problems" }];
+  const seen = await run({ body: LEGACY, posted, readOnly: true });
+  assert.match(seen.comments[0], /collapsed/);
+  assert.deepEqual(seen.failures, ["PR template requirements not met."]);
 });
 
 test("the gate still requires the AI assistance section", async () => {

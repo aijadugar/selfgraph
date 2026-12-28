@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { LANGUAGES as TABLE } from "../src/code/languages.js";
 import { available, parseFile } from "../src/code/parse.js";
 import { KuzuStore, type Relation, type SelfGraph } from "../src/index.js";
 import { freshGraphs, KUZU_SPEC, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
@@ -222,6 +223,22 @@ describe.skipIf(!available("go"))("Go call resolution", () => {
 
 describe.skipIf(!available("rust"))("Rust call resolution", () => {
   const open = freshGraphs(ownKuzu(), "code_rust");
+
+  it("joins module paths with a slash for a language with anchors and no separator", async () => {
+    const modules = TABLE.get("rust")!.resolve!.modules!;
+    const separator = modules.separator;
+    delete modules.separator;
+    try {
+      const text = "use crate::{inner::{helper}};\n";
+      const model = await parseFile({ root: 0, path: "src/lib.rs", source_id: "src/lib.rs", language: "rust", text });
+      expect(model.bindings.map((b) => b.value)).toEqual(["crate/inner#helper"]);
+      const g = open();
+      await g.code.index(RUST);
+      expect(await resolved(g)).toContain("CALLS function:src/lib.rs:small.add function:src/lib.rs:helper import");
+    } finally {
+      modules.separator = separator;
+    }
+  });
 
   it("resolves calls through the crate name, modules, and trait bounds", async () => {
     const g = open();

@@ -3,10 +3,28 @@ import { main } from "../src/cli.js";
 import { ConflictError, SelfGraph, ValidationError } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
-import { asRead, forEachStore, freshGraphs, tempKuzu } from "./helpers.js";
+import { asRead, captureLog, forEachStore, freshGraphs, tempKuzu } from "./helpers.js";
 
 await forEachStore("maintenance.migrateAttributes", (spec) => {
   const open = freshGraphs(spec, "attr");
+  it("logs what decay and migrateAttributes wrote", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person", { properties: { old: 1 } });
+    await g.entities.create("Bob", "Person");
+    await g.relations.create("person:ann", "KNOWS", "person:bob");
+    const { logged } = await captureLog(async () => {
+      for (const dry_run of [true, false]) {
+        await g.maintenance.decay({ dry_run });
+        await g.maintenance.migrateAttributes("Person", "rename", { from_key: "old", to_key: "new", dry_run });
+      }
+    });
+    expect(logged).toEqual([
+      `info: scored relevance on 2 entities and 1 relations in namespace '${g.namespace}'`,
+      `info: migrated attributes of 1 entities of type 'person' in namespace '${g.namespace}' ` +
+        "(action='rename', from_key='old', to_key='new', key=None)",
+    ]);
+  });
+
   it("preserves values, clashes, scope and idempotence", async () => {
     const g = open();
     const value = { nested: [null, false, 0, "", { x: 2 }] };

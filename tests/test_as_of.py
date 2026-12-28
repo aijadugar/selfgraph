@@ -4,7 +4,7 @@ from functools import partial
 import pytest
 from helpers import (
     AUTO_COMMIT,
-    SQLITE,
+    CONCURRENT_TRANSACTIONS,
     as_read,
     cli,
     create_entities,
@@ -1076,7 +1076,7 @@ def test_unmerge_keeps_the_end_of_a_relation_the_merge_moved():
     assert (back.from_entity, back.invalidated_at, back.invalidated_by) == ("person:annie", utc(2099), None)
 
 
-@pytest.mark.skipif(not (AUTO_COMMIT or SQLITE), reason="a Neo4j or Memgraph transaction writes through its own writer")
+@pytest.mark.skipif(CONCURRENT_TRANSACTIONS, reason="a Neo4j or Memgraph transaction writes through its own writer")
 def test_correct_again_with_the_same_time_finishes_one_cut_off_before_settling(monkeypatch):
     g = employment_graph("correct-cut", contradiction="supersede")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))

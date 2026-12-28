@@ -185,7 +185,7 @@ describe("CLI text output", () => {
     expect((cli(["search", "Ann"]).out as { hits: { id: string }[] }).hits[0]!.id).toBe("person:ann");
     expect(cli(["entity", "list"], { SELFGRAPH_OUTPUT: "text" }).out).toBe("person:ann  Ann  (Person)\n");
     const bad = cli(["search", "Ann"], { SELFGRAPH_OUTPUT: "pretty" });
-    const message = "output must be one of auto, json, text, got 'pretty'";
+    const message = "output must be one of auto, json, text, got 'pretty' (from SELFGRAPH_OUTPUT)";
     expect([bad.code, bad.err]).toEqual([2, cliError("invalid_setting", message, "selfgraph search", "output")]);
     expect(() => outputMode(undefined, "pretty", true)).toThrow(ValidationError);
     const colored = cli(["entity", "get", "nope", "--color", "always"]);

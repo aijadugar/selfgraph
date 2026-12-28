@@ -45,7 +45,7 @@ body:
       label: Version or commit
       description: The release, or the commit SHA you ran against.
     validations:
-      required: false
+      required: true
   - type: textarea
     id: notes
     attributes:

@@ -642,6 +642,46 @@ function suite(spec: StoreSpec): void {
     expect(opened()).toBe(0);
   });
 
+  it.each(["Postgres", "Kafka", null])("keeps the stored decision of a dropped actor, outcome %s", async (outcome) => {
+    let reply = { actor_entity: "Ann", outcome_entity: "Postgres" as string | null };
+    let owned: Record<string, unknown[]> | null = null;
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (owned !== null) return { [field!]: owned[field!] ?? [] } as never;
+        const names = [
+          ["Person", "Ann"],
+          ["Technology", "Postgres"],
+          ["Technology", "Kafka"],
+        ];
+        if (field === "entities") return { entities: names.map(([type, name]) => ({ type, name })) } as never;
+        if (field === "decisions")
+          return { decisions: [{ title: "Use a queue", status: "active", steps: [], ...reply }] } as never;
+        return { [field as string]: [] } as never;
+      },
+    };
+    const g = open({ llm });
+    const first = await g.insert.sync({ "notes.md": "Ann chose Postgres." });
+    const stored = first.sources[0]!.result!.decisions[0]!;
+    const actor = "the platform and infrastructure reliability team lead";
+    reply = { actor_entity: actor, outcome_entity: outcome };
+    const edited = await g.insert.sync({ "notes.md": "Ann chose Postgres, says the lead." });
+    expect(edited.warnings.map((w) => [w.code, w.message])).toEqual([
+      ["extraction_partial_failure", `dropped an extracted entity: name '${actor}' has more than 6 words`],
+    ]);
+    const kept = (await g.decisions.list()).items;
+    expect(kept.map((d) => [d.id, d.actor_entity, d.status])).toEqual([[stored.id, "person:ann", "active"]]);
+    owned = {
+      entities: [
+        { type: "Project", name: "Use a queue" },
+        { type: "Person", name: actor },
+      ],
+      relations: [{ from_entity: actor, type: "OWNS", to_entity: "Use a queue" }],
+    };
+    await g.insert.sync({ "notes.md": "The lead owns the project." });
+    expect((await g.decisions.list()).items.map((d) => [d.id, d.status])).toEqual([[stored.id, "reversed"]]);
+  });
+
   const longName = "University of Texas MD Anderson Cancer Center";
   it.each([
     [

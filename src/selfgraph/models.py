@@ -26,6 +26,7 @@ from .errors import ValidationError
 from .ids import (
     _PROTO_KEY_ERROR,
     MAX_SAFE_INTEGER,
+    _has_control,
     _is_blank,
     _reject_proto_keys,
     _require_clean_json,
@@ -42,6 +43,7 @@ from .ids import (
 __all__ = [
     "JsonValue",
     "Evidence",
+    "EvidenceRecord",
     "Entity",
     "Certification",
     "Correction",
@@ -541,6 +543,12 @@ class Evidence(BaseModel):
     )
 
 
+class EvidenceRecord(Evidence):
+    is_current: bool = Field(
+        description="False once the source was retired or its text replaced, so it no longer states the fact."
+    )
+
+
 class InsertWarning(BaseModel):
     code: str = Field(description="The warning code; docs/errors.md has a section for each.")
     message: str = Field(description="What happened, naming the ids involved.")
@@ -576,6 +584,7 @@ class Certification(BaseModel):
     by: str = Field(description="Who certified the relation.")
     at: datetime = Field(description="When the certification took effect.")
     until: datetime | None = Field(default=None, description="When the certification ended; null while it is in force.")
+    note: str | None = Field(default=None, description="Why the relation was certified, if a reason was given.")
 
 
 class Correction(BaseModel):
@@ -1299,6 +1308,16 @@ class CertificationInput(InputModel):
     by: str
     at: FactsTime = None
     until: FactsTime = None
+    note: str | None = None
+
+    @field_validator("note")
+    @classmethod
+    def _require_note(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValidationError("certification note must be a non-empty string")
+        if value is not None and _has_control(value, lines=True):
+            raise ValidationError("certification note cannot contain control or surrogate characters")
+        return value
 
     @field_validator("by")
     @classmethod

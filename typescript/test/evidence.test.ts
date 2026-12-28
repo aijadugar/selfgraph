@@ -64,6 +64,19 @@ function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "ev");
   const records = (g: SelfGraph) => g.store.matchNodes(g.namespace, "Evidence");
 
+  it.each(["retired", "replaced"])("marks the evidence of a %s source", async (how) => {
+    const g = open();
+    await g.insert.facts(FACTS, { source_id: "wiki" });
+    await g.insert.text("Ada works at Acme.", { source_id: "note", facts: FACTS });
+    await g.relations.update(REL, { evidence: [{ source_id: "hand", quote: "Ada is at Acme" }] });
+    if (how === "retired") await g.sources.retire("note");
+    else await g.insert.text("Ada left.", { source_id: "note", facts: {}, replace_source: true });
+    for (const page of [await g.relations.evidence(REL), await g.entities.evidence("person:ada")]) {
+      const marks = Object.fromEntries(page.items.map((e) => [e.source_id, e.is_current]));
+      expect({ hand: true, ...marks }).toEqual({ hand: true, wiki: true, note: false });
+    }
+  });
+
   it("records the evidence of a created relation, rejects bad offsets, and needs a known object", async () => {
     const g = open();
     await expect(g.entities.evidence("person:nobody")).rejects.toBeInstanceOf(NotFoundError);
@@ -89,6 +102,7 @@ function suite(spec: StoreSpec) {
         end_offset: 2,
         confidence: 0.5,
         alignment: null,
+        is_current: true,
       },
     ]);
     for (const [bad, message] of [

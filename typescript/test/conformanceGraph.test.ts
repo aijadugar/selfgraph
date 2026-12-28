@@ -72,6 +72,7 @@ function expectSharedResults(ops: unknown, store: string): void {
     nested: 1,
     evidence_only: 0,
     explicit_id: 0,
+    outcome_in_alternatives: 1,
   });
   const { extracted, ...located } = (
     ops as { quotes_located: Record<string, { warnings: unknown[]; evidence: unknown[]; held?: unknown[] }> }

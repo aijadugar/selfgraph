@@ -127,6 +127,7 @@ describe("explicit entity alias references", () => {
           alternative_entities: ["business:42"],
           steps: [relationId("business:42", "PARTNERS", "org:42")],
         },
+        { title: "Weigh", alternative_entities: ["business:42"] },
       ],
     });
     expect(result.entities.map((e) => e.id)).toEqual(["company:42"]);
@@ -140,7 +141,8 @@ describe("explicit entity alias references", () => {
     ]);
     const decision = (await graph.decisions.get(result.decisions[0]!.id))!;
     expect([decision.actor_entity, decision.outcome_entity]).toEqual(["company:42", "company:42"]);
-    expect(decision.alternative_entities).toEqual(["company:42"]);
+    expect(decision.alternative_entities).toEqual([]);
+    expect(result.decisions[1]!.alternative_entities).toEqual(["company:42"]);
     expect(decision.steps.map((s) => s.relation_id)).toEqual([relation.id]);
   });
 

@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 from helpers import fresh_graph, run
 
+from selfgraph.code._languages import LANGUAGES as TABLE
+
 pytest.importorskip("tree_sitter_python")
 pytest.importorskip("tree_sitter_typescript")
 
@@ -846,6 +848,14 @@ def test_rust_calls_resolve_through_the_crate_name_modules_and_trait_bounds():
         "CALLS function:src/nested.rs:run function:src/units/deep.rs:four import",
         "CALLS function:src/nested.rs:run method:src/parse.rs:parser.new import",
     }
+
+
+def test_a_language_with_anchors_and_no_separator_joins_module_paths_with_a_slash(monkeypatch):
+    pytest.importorskip("tree_sitter_rust")
+    monkeypatch.delitem(TABLE["rust"]["resolve"]["modules"], "separator")
+    g = fresh_graph("code-rust-slash")
+    run(g.code.index(str(RUST)))
+    assert "CALLS function:src/lib.rs:small.add function:src/lib.rs:helper import" in resolved(g)
 
 
 def test_kotlin_calls_resolve_through_extension_functions_and_local_functions():

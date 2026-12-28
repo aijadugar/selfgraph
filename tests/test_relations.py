@@ -5,9 +5,9 @@ from collections.abc import Awaitable
 import pytest
 from helpers import (
     AUTO_COMMIT,
+    EDGE_ID_INDEX,
     HYDRADB,
     KUZU,
-    SQLITE,
     EmbeddedStore,
     as_read,
     create_entities,
@@ -55,7 +55,7 @@ def test_relation_updates_fit_in_the_kuzu_buffer_pool(tmp_path):
     asyncio.run(check())
 
 
-@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+@pytest.mark.skipif(EDGE_ID_INDEX, reason="the store seeks a relation id through its own edge index")
 def test_relation_by_id_reads_seek_the_source_node(monkeypatch):
     g = fresh_graph("relation_by_id")
     seed(g)
@@ -97,7 +97,7 @@ def _edge_ids_and_keys(store, ns: str) -> tuple[set[str], set[str]]:
     return {r["id"] for r in edges.rows}, {r["id"] for r in keys.rows}
 
 
-@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+@pytest.mark.skipif(EDGE_ID_INDEX, reason="the store seeks a relation id through its own edge index")
 def test_deleting_an_entity_drops_the_edge_keys_of_its_relations():
     g = fresh_graph("relation_key_delete")
     create_entities(g, "Person:A Lee", "Person:Al Lee", "Company:HydraDB")
@@ -123,7 +123,7 @@ def _drop_edge_keys(store, ns: str | None = None, id: str | None = None) -> None
         run(store._run("MATCH (k:EdgeKey {id: $id, ns: $ns}) DELETE k", {"id": id, "ns": ns}))
 
 
-@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+@pytest.mark.skipif(EDGE_ID_INDEX, reason="the store seeks a relation id through its own edge index")
 def test_reopening_a_store_backfills_the_edge_keys_of_older_relations_once():
     g = fresh_graph("relation_key_backfill")
     create_entities(g, "Person:Soham", "Company:HydraDB", "Company:Acme")
@@ -143,7 +143,7 @@ def test_reopening_a_store_backfills_the_edge_keys_of_older_relations_once():
     assert run(new_graph(namespace=g.namespace).relations.get(kept.id)) is None
 
 
-@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+@pytest.mark.skipif(EDGE_ID_INDEX, reason="the store seeks a relation id through its own edge index")
 def test_deleting_edges_touching_a_node_by_type_drops_their_edge_keys():
     g = fresh_graph("relation_key_touching")
     seed(g)

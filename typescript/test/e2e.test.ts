@@ -93,6 +93,7 @@ describe.skipIf(!neo4jUp)("built MCP server over stdio", () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [CLI, ...GLOBAL, "mcp", "--tools", "all"],
+      env: { ...process.env } as Record<string, string>,
     });
     const client = new Client({ name: "e2e", version: "0" });
     await client.connect(transport);

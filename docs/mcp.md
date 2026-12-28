@@ -278,32 +278,36 @@ selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
 | `--host` | Address to bind, default `127.0.0.1`. |
 | `--port` | Port, default `8765`, from 1 to 65535. |
 | `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`, else a random token made at startup. |
+| `--token-file` | Read the token from this file instead, dropping one trailing newline. Cannot be combined with `--token`. |
 | `--allowed-host` | On a loopback host, also accept this name in `Host` and `Origin`, such as a reverse proxy's public name. Repeatable. Default `SELFGRAPH_MCP_ALLOWED_HOSTS`, a comma-separated list. |
+| `--access-log` | Log each served request on stderr. Off by default. |
 
 The command serves until it gets SIGINT or SIGTERM, then closes the graph and
 exits with status 130 (SIGINT) or 143 (SIGTERM).
 
 - **Token.** Every request needs `Authorization: Bearer <token>`, compared in
   constant time, else `401`. The scheme may be in any case (`bearer` works).
-  Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which other users can see in `ps`
-  ([secrets](cli.md#secrets)). A token with leading or trailing whitespace or a
-  control character, such as a `\r` from a file with Windows line endings,
-  fails at startup with `invalid_setting` on `token`, since no HTTP client can
-  send it. So does one with a character outside ASCII, which clients refuse or
-  encode differently.
+  Prefer `SELFGRAPH_MCP_TOKEN` or `--token-file` to `--token`, which other users
+  can see in `ps` ([secrets](cli.md#secrets)). An empty token file fails at
+  startup with `invalid_setting` on `token`, and one that cannot be read fails
+  naming the file. A token with leading or trailing whitespace or a control
+  character, such as a `\r` from a file with Windows line endings, fails at
+  startup with `invalid_setting` on `token`, since no HTTP client can send it.
+  So does one with a character outside ASCII, which clients refuse or encode
+  differently.
 - **Startup line.** The server prints one line on stderr with its URL and how
   requests authenticate:
 
   ```text
-  selfgraph mcp: serving http://127.0.0.1:8765/mcp; every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; every request must send the bearer token that was set
   ```
 
-- **A token is always set.** On a loopback host with neither `--token` nor
-  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and the
-  startup line prints it once:
+- **A token is always set.** On a loopback host with no `--token`,
+  `--token-file`, or `SELFGRAPH_MCP_TOKEN`, the server makes a random token at
+  startup and the startup line prints it once:
 
   ```text
-  selfgraph mcp: serving http://127.0.0.1:8765/mcp; no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with SELFGRAPH_MCP_TOKEN or --token-file
   ```
 
   The token changes on each start, so set a fixed one for a client config you
@@ -311,6 +315,18 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
 - **Refused requests are logged.** Each `401` or `403` prints
   `selfgraph mcp: refused a request from <address> with <status>: <reason>` on
   stderr.
+- **Access log.** With `--access-log`, each served request prints
+  `selfgraph mcp: served <method> <path> from <address> with <status>` on stderr
+  when its response ends. The path has no query string, and no header is
+  printed, so the token never shows.
+- **Health check.** `/healthz` answers `200` with `{"status":"ok"}` to any
+  request, with no token and no Host check, for a load balancer or container
+  probe. It reads no graph data and is never logged.
+- **Port in use.** When another process holds the port, the server prints no
+  startup line and fails with `invalid_setting` on `port`:
+  `port 8765 on 127.0.0.1 is already in use; stop what listens there or pass another --port`.
+  A host this machine does not have, or a port you may not open, fails with
+  `invalid_setting` on `host`.
 - **Non-loopback hosts need a token you set.** A host other than `localhost`, an address
   in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
   `invalid_setting` unless a token of at least 16 characters is set. Make one
@@ -332,6 +348,20 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   without regard to case against both headers; anything else fails at startup
   with `invalid_setting` on `allowed_hosts`. Only the names you list are added,
   and the option has no effect on a non-loopback host, which skips the check.
+- **No browser clients.** The server sends no CORS headers and needs the token
+  on every request, so a browser's CORS preflight, which carries no
+  `Authorization` header, gets `401` and the page cannot call the server.
+  Use an MCP client that is not a web page, or a server-side proxy.
+- **Several people.** One server has one token, and anyone who holds it can
+  use every tool the server serves. To keep people apart, run one server per
+  person, each on its own port with its own token and its own `--namespace`,
+  and add `--pin-namespace` so a session cannot switch to another namespace.
+  Kuzu lets one process open a database, so give each server its own file:
+
+  ```bash
+  SELFGRAPH_MCP_TOKEN="$(openssl rand -hex 32)" selfgraph --store kuzu --uri ann.kuzu --namespace ann \
+    mcp --transport http --port 8801 --pin-namespace
+  ```
 - **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
   stdio session does, and keeps its own [citation](#citations) numbering and
   evidence. All sessions share one store connection, but each keeps its own
@@ -470,10 +500,10 @@ default 50) and `[cursor]`.
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
 | `correct_relation` | `id`, `event_time`, `[revision]` ([correcting a start time](resources.md#correcting-a-start-time)) |
 | `end_relation` | `id`, `[at]`, `[evidence]` ([ending a relation](resources.md#ending-a-relation)) |
-| `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[include_invalidated]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
+| `list_relations` | `[from_entity]`, `[type]`, `[to_entity]`, `[certified]`, `[include_invalidated]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([event-time range](retrieval.md#over-a-range-of-event-time)) |
 | `get_relation` | `id`, `[as_of]`, `[known_at]` |
 | `delete_relation`, `relation_evidence`, `uncertify_relation` | `id` |
-| `certify_relation` | `id`, `by` |
+| `certify_relation` | `id`, `by`, `[note]` |
 | `relation_versions`, `preference_versions` | `id`, `[newest_first]` (default true) |
 | `create_preference` | `subject_entity`, `key`, `value_entity`, `[stance]`, `[id]`, `[about_entity]`, `[strength]`, `[properties]`, `[event_time]` |
 | `update_preference` | `id`, `[strength]`, `[properties]`, `[remove_properties]`, `[event_time]`, `[clear]` |
@@ -832,7 +862,7 @@ process can exit, and the next call reopens it.
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None, *, maintenance_every=None, maintenance_prune=None)`: configures and serves over stdio, with [background maintenance](#background-maintenance) when `maintenance_every` or `SELFGRAPH_MAINTENANCE_EVERY` is set | `await runStdio(settings?, { maintenanceEvery?, maintenancePrune? })` |
-| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, allowed_hosts=None, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one; `allowed_hosts=None` reads `SELFGRAPH_MCP_ALLOWED_HOSTS` | `await runHttp(settings?, { host?, port?, token?, allowedHosts?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, token_file=None, allowed_hosts=None, access_log=False, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `token_file`, else `SELFGRAPH_MCP_TOKEN`, else makes and prints one; `allowed_hosts=None` reads `SELFGRAPH_MCP_ALLOWED_HOSTS` | `await runHttp(settings?, { host?, port?, token?, tokenFile?, allowedHosts?, accessLog?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 

@@ -363,7 +363,9 @@ def facts_document(
                     event_time=_utc(r.event_time),
                     evidence=cited(r.id),
                     certifications=[
-                        CertificationInput.model_construct(**_set(by=c.by, at=_utc(c.at), until=_utc(c.until)))
+                        CertificationInput.model_construct(
+                            **_set(by=c.by, at=_utc(c.at), until=_utc(c.until), note=c.note)
+                        )
                         for c in r.certifications
                     ],
                 ),

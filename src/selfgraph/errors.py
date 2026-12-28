@@ -398,6 +398,10 @@ WARNING_HINTS: dict[str, str] = {
     "merge_self_loop": (
         "A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it."
     ),
+    "stored_kept": (
+        "A source states other values for a decision that was written by hand, so the stored ones stayed. Ask the user "
+        "which hold, and update the decision if the source is right."
+    ),
     "certified_kept": (
         "A certified relation stayed current where a contradiction or a replaced source would have retired "
         "it. Ask the user whether the certification still holds."
@@ -413,6 +417,10 @@ WARNING_HINTS: dict[str, str] = {
     "fact_retired_by_source": (
         "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked "
         "reversed for a decision. Nothing to fix if the source changed on purpose."
+    ),
+    "outcome_in_alternatives": (
+        "A decision listed its outcome among its alternatives, so that alternative was dropped. List only the "
+        "entities not chosen in `alternative_entities`."
     ),
     "placeholder_created": (
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
@@ -941,7 +949,7 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
+        for key in ("uri", "auth", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
     ),
 )
 _MCP_HINTS = (

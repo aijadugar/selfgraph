@@ -8,6 +8,7 @@ from helpers import (
     HYDRADB,
     KUZU,
     RAW_CYPHER,
+    RELATION_EDGE,
     cli,
     employment_graph,
     fresh_graph,
@@ -30,6 +31,7 @@ from selfgraph import (
     StoreError,
     ValidationError,
     _maintenance,
+    _ops,
 )
 from selfgraph._export import obsidian_vault
 from selfgraph.retrieval import HUB_DEGREE, _ppr_rank, answerability
@@ -402,8 +404,10 @@ def test_certified_relations_survive_supersede_and_lead_retrieval():
         assert (bumped.is_current, bumped.invalidated_by, bumped.invalidated_at) == (False, newer.id, newer.event_time)
         assert [r.id for r in run(g.relations.list(from_entity="person:ann")).items] == [newer.id]
         assert "[conflict]" not in run(g.retrieve("Ann")).context
-        with pytest.raises(ValidationError, match="certified_by must be a non-empty string"):
-            run(g.relations.certify(old.id, by=" "))
+        for given, field in (({"by": " "}, "by"), ({"by": None}, "by"), ({"by": "hr", "note": " "}, "note")):
+            with pytest.raises(ValidationError, match=f"^{field} must be a non-empty string") as err:
+                run(g.relations.certify(old.id, **given))
+            assert err.value.field == field
         with pytest.raises(NotFoundError):
             run(g.relations.certify("relation:missing", by="hr"))
 
@@ -414,6 +418,53 @@ def test_certify_rejects_a_retired_relation():
     run(g.insert.facts({"relations": [works_at("globex", 2025)]}))
     with pytest.raises(ValidationError, match="only a current relation can be certified"):
         run(g.relations.certify(old.id, by="hr"))
+
+
+def test_relations_list_filters_by_certified_and_a_note_is_kept_with_the_mark(monkeypatch):
+    monkeypatch.setattr(_ops, "_PAGE", 1)
+    g = employment_graph("cert-list")
+    facts = [{**works_at("acme", 2024), "type": t} for t in ("ADVISES", "FOUNDED", "OWNS", "WORKS_AT")]
+    ids = sorted(r.id for r in run(g.insert.facts({"relations": facts})).relations)
+    for rid in (ids[1], ids[3]):
+        run(g.relations.certify(rid, by="hr", note="Signed contract.\nPage 2."))
+    before = datetime.now(timezone.utc)
+    same = run(g.relations.certify(ids[1], by="hr"))
+    assert (len(same.certifications), same.certifications[0].note) == (1, "Signed contract.\nPage 2.")
+    renewed = run(g.relations.certify(ids[1], by="hr", note="Checked again."))
+    assert [c.note for c in renewed.certifications] == ["Signed contract.\nPage 2.", "Checked again."]
+    run(g.relations.uncertify(ids[3]))
+
+    def listed(**options):
+        first = run(g.relations.list(limit=1, **options))
+        rest = run(g.relations.list(limit=5, cursor=first.next_cursor, **options)).items if first.next_cursor else []
+        return [r.id for r in [*first.items, *rest]]
+
+    assert listed(certified=True) == [ids[1]]
+    assert listed(certified=False) == [ids[0], ids[2], ids[3]]
+    assert listed(certified=True, include_invalidated=True) == [ids[1]]
+    assert listed(certified=True, known_at=before) == [ids[1], ids[3]]
+
+    async def every():
+        return [r.id async for r in g.relations.iterate(certified=True)]
+
+    assert run(every()) == [ids[1]]
+    cursor = run(g.relations.list(certified=False, limit=1)).next_cursor
+    with pytest.raises(ValidationError, match="was returned for other filters"):
+        run(g.relations.list(certified=True, cursor=cursor))
+    with pytest.raises(ValidationError, match="certified must be a boolean"):
+        run(g.relations.list(certified="yes"))
+
+
+def test_a_merge_that_would_change_a_certified_relation_names_who_certified_it():
+    g = employment_graph("cert-merge")
+    rel = run(g.insert.facts({"relations": [works_at("acme", 2024)]})).relations[0]
+    run(g.relations.certify(rel.id, by="ops"))
+    run(g.entities.create("Ann Lee", "Person"))
+    with pytest.raises(ValidationError) as err:
+        run(g.entities.merge("person:ann-lee", "person:ann"))
+    assert str(err.value).splitlines()[0] == (
+        f"relation {rel.id} is certified by 'ops', and merging 'person:ann' into 'person:ann-lee' would change it"
+    )
 
 
 def test_replace_source_retires_what_only_older_versions_stated():
@@ -724,7 +775,7 @@ def test_cypher_etypes_reads_the_strings_an_etype_filter_compares():
 
 
 def test_checked_cypher_explains_an_etype_filter_on_a_relation_the_namespace_never_stored():
-    edge = "R" if KUZU else "RELATES" if HYDRADB else None
+    edge = RELATION_EDGE
     if edge is None:
         pytest.skip("the store keeps each relation type as its own edge type")
     g = employment_graph("etype-notes")
@@ -812,7 +863,7 @@ def test_checked_cypher_notes_do_not_read_every_entity():
 
 
 def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
-    edge = "R" if KUZU else "RELATES" if HYDRADB else None
+    edge = RELATION_EDGE
     if edge is None:
         pytest.skip("the store keeps each relation type as its own edge type")
     g = employment_graph("edge-notes")
@@ -861,7 +912,10 @@ def test_cli_surfaces(tmp_path, capsys):
     report = cli(g, ["check-answerable", "where", "does", "Ann", "work"], capsys)
     assert report["verdict"] == "answerable"
     assert cli(g, ["check-answerable", "x", "--term", "Ann", "--term", "churn"], capsys)["missing"] == ["churn"]
-    assert cli(g, ["relation", "certify", rel.id, "--by", "hr"], capsys)["certified_by"] == "hr"
+    marked = cli(g, ["relation", "certify", rel.id, "--by", "hr", "--note", "Seen."], capsys)
+    assert (marked["certified_by"], marked["certifications"][0]["note"]) == ("hr", "Seen.")
+    for flag, count in ((["--certified"], 1), (["--no-certified"], 0), ([], 1)):
+        assert len(cli(g, ["relation", "list", *flag], capsys)["items"]) == count
     assert cli(g, ["relation", "uncertify", rel.id], capsys)["certified_by"] is None
     assert cli(g, ["schema", "export", "--to", "ossie"], capsys)["concepts"][0]["name"] == "Person"
     assert cli(g, ["retrieve", "Ann", "--skip-hubs"], capsys)["hubs"] == []
@@ -950,7 +1004,7 @@ def test_renaming_an_endpoint_of_a_certified_relation_is_refused():
     assert (err.value.code, err.value.field, str(err.value).splitlines()[0]) == (
         "relation_certified",
         "name",
-        f"relation {rel.id} is certified, and renaming 'company:acme' to 'Globex Holdings' would change it",
+        f"relation {rel.id} is certified by 'hr', and renaming 'company:acme' to 'Globex Holdings' would change it",
     )
     with pytest.raises(ValidationError, match="renaming 'person:ann'"):
         run(g.entities.update_many([{"id": "company:globex", "name": "Initech"}, {"id": "person:ann", "name": "Bo"}]))
@@ -993,7 +1047,7 @@ def test_unmerge_refuses_a_certified_move_and_keeps_a_source_retirement():
     [merge] = merged.merges
     rid = merged.relations[0].id
     run(g.relations.certify(rid, by="hr"))
-    with pytest.raises(ValidationError, match=f"relation {rid} is certified"):
+    with pytest.raises(ValidationError, match=f"relation {rid} is certified by 'hr', and unmerging"):
         run(g.entities.unmerge(merge.id))
     run(g.relations.uncertify(rid))
     gone = run(g.insert.text("ann KNOWS bob", source_id="hr", event_time=utc(2025), replace_source=True))

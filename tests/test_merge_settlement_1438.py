@@ -1,7 +1,7 @@
 import pytest
 from helpers import FakeLLM, fresh_graph, run
 
-from selfgraph import SelfGraph, _ops, preference_id, relation_id
+from selfgraph import NotFoundError, SelfGraph, _ops, preference_id, relation_id
 
 
 @pytest.mark.parametrize("survivor", ["person:ann", "person:annie"])
@@ -307,3 +307,102 @@ def test_merge_does_not_count_the_relations_it_removes(ends, stated, kept):
     assert {w.code for w in merged.warnings} <= {"entity_merged", "merge_self_loop"}
     run(g.entities.unmerge(merged.merges[0].id))
     assert current() == before
+
+
+def _state_again_after_merge(properties):
+    """State a retired relation again on the survivor, which an unmerge leaves there.
+
+    @param properties (dict): the properties of the new statement.
+    """
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}]}
+    g = fresh_graph("unmerge-stated", schema=schema, contradiction="supersede")
+    for name, kind in (("Ann", "Person"), ("Annie", "Person"), ("Acme", "Company"), ("Globex", "Company")):
+        run(g.entities.create(name, kind))
+    job = ("person:annie", "WORKS_AT", "company:acme")
+    first = run(g.relations.create(*job, properties={"title": "Engineer"}, event_time="2010-01-01"))
+    run(g.relations.create("person:annie", "WORKS_AT", "company:globex", event_time="2020-01-01"))
+    before = run(g.relations.versions(first.id))
+    merged = run(g.entities.merge("person:ann", "person:annie"))
+    again = run(g.relations.create("person:ann", *job[1:], properties=properties, event_time="2010-01-01"))
+    assert not again.is_current
+    run(g.entities.unmerge(merged.merges[0].id))
+    assert [r.properties for r in run(g.relations.versions(again.id))] == [properties]
+    assert run(g.relations.versions(first.id)) == before
+
+
+def _retire_untimed_after_merge():
+    """Retire a moved relation without a time again after a merge, which an unmerge still moves back."""
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}]}
+    g = fresh_graph("unmerge-untimed", schema=schema, contradiction="supersede")
+    for name, kind in (("Ann", "Person"), ("Annie", "Person"), ("Acme", "Company"), ("Globex", "Company")):
+        run(g.entities.create(name, kind))
+    first = run(g.relations.create("person:annie", "WORKS_AT", "company:acme"))
+    run(g.relations.create("person:annie", "WORKS_AT", "company:globex", event_time="2990-01-01"))
+    merged = run(g.entities.merge("person:ann", "person:annie"))
+    run(g.entities.create("Hooli", "Company"))
+    run(g.relations.create("person:ann", "WORKS_AT", "company:hooli", event_time="2980-01-01"))
+    run(g.entities.unmerge(merged.merges[0].id))
+    with pytest.raises(NotFoundError):
+        run(g.relations.versions(relation_id("person:ann", "WORKS_AT", "company:acme")))
+    assert run(g.relations.versions(first.id))
+
+
+@pytest.mark.parametrize(
+    ("ends", "stated"),
+    [
+        ({"from": 2}, [("annie", "dan", 2000), ("ann", "bob", 2003), ("annie", "carl", 2015)]),
+        ({"from": 1}, [("ann", "bob", 2000), ("dan", "annie", 2006), ("annie", "dan", 2010), ("annie", "carl", 2015)]),
+        ({"to": 1}, [("carl", "annie", 2001), ("bob", "ann", 2004), ("annie", "carl", 2008), ("carl", "ann", 2013)]),
+        ({"from": 1}, [("ann", "dan", 2004), ("annie", "carl", 2014), ("annie", "dan", 2015), ("carl", "ann", 2017)]),
+    ],
+    ids=["under_the_limit", "by_moved_history", "joined_a_retired_one", "joined_by_a_retired_one"],
+)
+def test_unmerge_leaves_current_what_was_current_before_the_merge(ends, stated):
+    ends = {side: {"types": ["Person"], "max_count": limit} for side, limit in ends.items()}
+    schema = {"relations": [{"type": "KNOWS", **ends}]}
+    g = fresh_graph("unmerge-current", schema=schema, contradiction="supersede")
+    people = [{"name": name, "type": "Person"} for name in ("Ann", "Annie", "Bob", "Carl", "Dan")]
+    facts = [
+        {"from_entity": f"person:{a}", "type": "KNOWS", "to_entity": f"person:{b}", "event_time": f"{year}-01-01"}
+        for a, b, year in stated
+    ]
+    run(g.insert.facts({"entities": people, "relations": facts}))
+
+    def current():
+        return sorted((r.from_entity, r.to_entity) for r in run(g.relations.list()).items)
+
+    before = current()
+    merged = run(g.entities.merge("person:ann", "person:annie"))
+    assert current() != before
+    run(g.entities.unmerge(merged.merges[0].id))
+    assert current() == before
+    for title in ("CTO", "Engineer"):
+        _state_again_after_merge({"title": title})
+    _retire_untimed_after_merge()
+
+
+def test_unmerge_keeps_a_judged_retirement_written_since_the_merge():
+    class Judge:
+        async def generate(self, *, system, user, output):
+            return output(retired=[1])
+
+    capped = {"type": "ADVISES", "from": {"types": ["Person"], "max_count": 2}}
+    schema = {"relations": [capped, {"type": "WORKS_AT"}]}
+    g = fresh_graph("unmerge-judged", schema=schema, contradiction="llm", llm=Judge(), extraction="regex")
+    for name in ("Ann", "Annie"):
+        run(g.entities.create(name, "Person"))
+    for name in ("Acme", "Globex", "Hooli", "Initech"):
+        run(g.entities.create(name, "Company"))
+    run(g.relations.create("person:annie", "ADVISES", "company:globex", event_time="2019-01-01"))
+    run(g.relations.create("person:ann", "ADVISES", "company:acme", event_time="2020-01-01"))
+    run(g.relations.create("person:annie", "ADVISES", "company:initech", event_time="2021-01-01"))
+    judged = run(g.relations.create("person:ann", "ADVISES", "company:hooli", event_time="2022-01-01")).id
+    settling = SelfGraph(store=g.store, namespace=g.namespace, schema=schema, contradiction="supersede")
+    merged = run(settling.entities.merge("person:ann", "person:annie"))
+    fact = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:hooli", "event_time": "2023-01-01"}
+    run(g.insert.facts({"relations": [fact]}))
+    assert not run(g.relations.versions(judged))[0].is_current
+    run(g.entities.unmerge(merged.merges[0].id))
+    assert not run(g.relations.versions(judged))[0].is_current
+    advised = [r.to_entity for r in run(g.relations.list(type="ADVISES")).items]
+    assert sorted(advised) == ["company:acme", "company:globex", "company:initech"]

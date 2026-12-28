@@ -1354,7 +1354,7 @@ class Resolver {
     const kind = Object.hasOwn(anchors, head!) ? anchors[head!] : undefined;
     if (!inline || (kind !== "module" && kind !== "parent")) return module;
     const lead = Object.keys(anchors).filter((k) => anchors[k] === "module");
-    return kind === "parent" && inline === 1 ? [lead[0]!, ...rest].join(f.m.separator!) : null;
+    return kind === "parent" && inline === 1 ? [lead[0]!, ...rest].join(f.m.separator ?? "/") : null;
   }
 
   /**
@@ -1810,7 +1810,7 @@ class Resolver {
     const anchors = sym.file.m.anchors ?? {};
     const held = Object.keys(anchors).filter((k) => anchors[k] === "module");
     if (sym.kind === "namespace" && held.length && sym.parent === null)
-      return this.member(this.module(sym.file, held[0]! + sym.file.m.separator! + sym.name), seg, types);
+      return this.member(this.module(sym.file, held[0]! + (sym.file.m.separator ?? "/") + sym.name), seg, types);
     return null;
   }
 

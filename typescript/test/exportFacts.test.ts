@@ -1,10 +1,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { beforeAll, expect, it } from "vitest";
 
 import { decisionId, type Extraction, relationId, type SelfGraph, ValidationError } from "../src/index.js";
 import { jsonIso } from "../src/internal/time.js";
+import { FACTS_SCHEMA } from "../src/mcp.js";
 import { dumps } from "../src/output.js";
 import {
   buildCli,
@@ -75,7 +77,7 @@ const ends = (from: string, type: string, to: string) => ({ from_entity: from, t
 async function fill(g: SelfGraph): Promise<SelfGraph> {
   await g.insert.facts(FIRST, { source_id: "hr", placeholders: true });
   await g.relations.certify(ANN_ACME, { by: "alice" });
-  await g.relations.certify(ANN_ACME, { by: "bob" });
+  await g.relations.certify(ANN_ACME, { by: "bob", note: "Read the contract." });
   await g.insert.facts(LATER);
   return g;
 }
@@ -96,7 +98,7 @@ function suite(spec: StoreSpec) {
         evidence: [QUOTE, hr],
         certifications: [
           { by: "alice", at: jsonIso(alice!.at), until: jsonIso(alice!.until!) },
-          { by: "bob", at: jsonIso(bob!.at) },
+          { by: "bob", at: jsonIso(bob!.at), note: "Read the contract." },
         ],
       },
       [ANN_GLOBEX]: { ...ends("person:ann", "WORKS_AT", "company:globex"), event_time: "2021-01-01T00:00:00Z" },
@@ -117,6 +119,14 @@ function suite(spec: StoreSpec) {
     const empty = employer();
     await empty.insert.facts(out, { placeholders: true });
     expect(dumps(await empty.exportFacts())).toBe(dumps(out));
+  });
+
+  it("exports facts that match the schema the MCP insert tools advertise", async () => {
+    const valid = new AjvJsonSchemaValidator().getValidator(FACTS_SCHEMA as object);
+    const facts = JSON.parse(dumps(await (await fill(open())).exportFacts()));
+    expect(valid(facts).errorMessage).toBeUndefined();
+    facts.relations[0].certifications = [{ by: "bob", at: "2024-01-01", reason: "Seen." }];
+    expect(valid(facts).valid).toBe(false);
   });
 
   it("starts a new relation with its inserted certifications and leaves a stored one alone", async () => {

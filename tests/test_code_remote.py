@@ -330,6 +330,8 @@ def test_cli_mcp_allow_remote_code_flag_and_bad_variable(capsys, monkeypatch):
     monkeypatch.setenv("SELFGRAPH_ALLOW_REMOTE_CODE", "yes")
     assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 0
     assert seen[-1].allow_remote_code is True
+    assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp", "--no-allow-remote-code"]) == 0
+    assert seen[-1].allow_remote_code is False
     monkeypatch.setenv("SELFGRAPH_ALLOW_REMOTE_CODE", "maybe")
     assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 2
     assert "error[invalid_setting]: allow_remote_code must be true or false" in capsys.readouterr().err

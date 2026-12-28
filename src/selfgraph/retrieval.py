@@ -1707,7 +1707,6 @@ async def _degree_as_of(graph: SelfGraph, ns: str, node: str, as_of: AsOf) -> bo
                     from_label=L_ENTITY,
                     to_label=L_ENTITY,
                     from_id=node,
-                    order_by="id",
                     skip=skip,
                     limit=HUB_DEGREE,
                 )
@@ -1717,7 +1716,6 @@ async def _degree_as_of(graph: SelfGraph, ns: str, node: str, as_of: AsOf) -> bo
                     from_label=L_ENTITY,
                     to_label=L_ENTITY,
                     to_id=node,
-                    order_by="id",
                     skip=skip,
                     limit=HUB_DEGREE,
                 )
@@ -2700,8 +2698,8 @@ async def _assemble(
             parts.append(f"summary {d.summary}")
         if d.outcome_entity:
             parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
-        if d.alternative_entities:
-            parts.append("alternatives " + ", ".join(names.get(a, a) for a in d.alternative_entities))
+        if passed := [names.get(a, a) for a in d.alternative_entities if a != d.outcome_entity]:
+            parts.append("alternatives " + ", ".join(passed))
         if d.rationale:
             parts.append(f"rationale {d.rationale}")
         labels = ["reversed"] if d.status == "reversed" else []

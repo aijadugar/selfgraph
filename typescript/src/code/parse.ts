@@ -1371,7 +1371,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
       const local = one("local.definition.import") ?? one("import.default");
       const name = one("import.name");
       const member = one("import.default") !== null ? "default" : name !== null ? text.node(name) : "";
-      const sep = t.resolve!.modules!.separator!;
+      const sep = t.resolve!.modules!.separator ?? "/";
       const head = groupPaths(module)
         .map((path) => text.node(path) + sep)
         .join("");

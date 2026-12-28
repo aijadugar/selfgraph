@@ -714,6 +714,7 @@ it.skipIf(sqlite === undefined)("copies into the store the settings name and onl
   expect(err).toContain(
     `cannot migrate into '${join(dir, "server.sqlite")}': it already holds data in 'b'; drop each there`,
   );
+  expect(err).toContain("or copy one into a new namespace with selfgraph export snapshot and import snapshot");
   expect(err).toContain("the graph to migrate has no namespace 'zz'; it holds 'a', 'b', 'c'");
   expect(err).toMatch(
     /^error\[invalid_argument\]: cannot pass both --store and --to to migrate; --store copies into the store it names and --to into a file, so drop one$/m,

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Socket } from "node:net";
 
 import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -118,6 +118,85 @@ it("a host that accepts the connection but never answers fails initialize at the
   } finally {
     vi.useRealTimers();
     silent.close();
+  }
+});
+
+it("a connect timeout option sets how long initialize waits and the error says so", async () => {
+  const silent = createServer(() => {});
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const port = (silent.address() as { port: number }).port;
+  await loadOptional("pg", "pg is a dev dependency", StoreError);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const where = `postgresql://reader:pw@127.0.0.1:${port}/db`;
+    const store = new PgHydraDBStore(where, { graph: "work", connectTimeout: 2.5 });
+    const started = store.initialize().catch((exc: StoreError) => exc);
+    await vi.advanceTimersByTimeAsync(3_000);
+    const failed = (await started) as StoreError;
+    expect([failed.code, failed.message]).toEqual([
+      "store_unreachable",
+      `cannot reach Postgres at 'postgresql://***@127.0.0.1:${port}/db': no answer in 2.5 seconds`,
+    ]);
+  } finally {
+    vi.useRealTimers();
+    silent.close();
+  }
+  expect(() => new PgHydraDBStore("postgresql://reader:pw@h/db", { graph: "work", connectTimeout: 0 })).toThrow(
+    expect.objectContaining({ field: "connect_timeout" }),
+  );
+});
+
+it("a connect timeout past the timer limit keeps waiting", async () => {
+  const silent = createServer(() => {});
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const port = (silent.address() as { port: number }).port;
+  await loadOptional("pg", "pg is a dev dependency", StoreError);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const where = `postgresql://reader:pw@127.0.0.1:${port}/db`;
+    const started = new PgHydraDBStore(where, { graph: "work", connectTimeout: 3e6 }).initialize().catch((exc) => exc);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await Promise.race([started, "waiting"])).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(2 ** 31);
+    expect(((await started) as StoreError).code).toBe("store_unreachable");
+  } finally {
+    vi.useRealTimers();
+    silent.close();
+  }
+});
+
+it("a connect timeout does not bound the wait for a busy connection", async () => {
+  const sockets: Socket[] = [];
+  let queried = () => {};
+  const busy = new Promise<void>((resolve) => {
+    queried = resolve;
+  });
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    socket.once("data", () => {
+      socket.write(Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0, 0x5a, 0, 0, 0, 5, 0x49]));
+      socket.once("data", queried);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  await loadOptional("pg", "pg is a dev dependency", StoreError);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const options = { graph: "work", poolSize: 1, connectTimeout: 2.5 };
+    const store = new PgHydraDBStore(`postgresql://reader:pw@127.0.0.1:${port}/db`, options);
+    const started = store.initialize().catch((exc) => exc);
+    await busy;
+    const read = (store as unknown as { query(sql: string): Promise<unknown> }).query("SELECT 1").catch((exc) => exc);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await Promise.race([read, "waiting"])).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await read).toBeInstanceOf(StoreError);
+    for (const socket of sockets) socket.destroy();
+    expect(await started).toBeInstanceOf(StoreError);
+  } finally {
+    vi.useRealTimers();
+    server.close();
   }
 });
 

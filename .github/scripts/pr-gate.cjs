@@ -2,6 +2,7 @@ const validatePrDescription = require("./pr-description.cjs");
 const { breakingChanges } = validatePrDescription;
 
 const OVERRIDE = "gate-override";
+const MARKER = "<!-- pr-gate -->";
 const GATE_START = new Date("2026-10-08T11:57:53Z");
 const CLOSING_REFERENCE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s+#(\d+)/gi;
 
@@ -16,11 +17,22 @@ module.exports = async ({ github, context, core }) => {
   const body = pr.body || "";
   const { owner, repo } = context.repo;
 
-  /** Comment on the pull request.
+  /** Comment on the pull request, or update the comment the gate already left there.
    * @param message (string): the comment text.
    * @return (Promise<unknown>): the API response.
    */
-  const reply = (message) => github.rest.issues.createComment({ owner, repo, issue_number: number, body: message });
+  const reply = async (message) => {
+    const body = `${MARKER}\n${message}`;
+    const comments = await github.paginate(github.rest.issues.listComments, {
+      owner,
+      repo,
+      issue_number: number,
+      per_page: 100,
+    });
+    const own = comments.find((c) => c.user?.type === "Bot" && c.body?.startsWith(MARKER));
+    const create = () => github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+    return own ? github.rest.issues.updateComment({ owner, repo, comment_id: own.id, body }).catch(create) : create();
+  };
 
   let roster = { maintainers: [] };
   try {

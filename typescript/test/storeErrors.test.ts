@@ -138,7 +138,7 @@ await forEachStore("store errors", (spec) => {
     await expect(g.relations.certify(rel.id, { by: "a\ud83dlonely" })).rejects.toMatchObject({
       code: "invalid_argument",
       field: "by",
-      message: "certified_by cannot contain unpaired surrogate characters",
+      message: "by cannot contain unpaired surrogate characters",
     });
     expect((await g.relations.get(rel.id))!.certified_by).toBeNull();
     expect((await g.relations.certify(rel.id, { by: "Ada 😀" })).certified_by).toBe("Ada 😀");

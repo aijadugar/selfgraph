@@ -727,6 +727,58 @@ function suite(spec: StoreSpec): void {
       expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode !== "retire");
     }
   });
+  it.each(["create", "insert"])("changes only a decision that a source stated first (%s)", async (by) => {
+    const g = open();
+    await g.insert.facts({ entities: PEOPLE, relations: [WORKS] });
+    const hand = { actor_entity: "person:ann", rationale: "Reviewed.", status: "active" as const };
+    const title = "Use Postgres";
+    if (by === "create") await g.decisions.create(title, hand);
+    else await g.insert.facts({ decisions: [{ title, ...hand }] });
+    const did = decisionId("person:ann", title);
+    const before = await g.decisions.get(did);
+    const note = {
+      title,
+      actor_entity: "person:ann",
+      summary: "Dropped it.",
+      rationale: "Heard.",
+      status: "reversed" as const,
+      steps: [relationId("person:ann", "WORKS_AT", "company:acme")],
+      outcome_entity: "company:acme",
+    };
+    const texts = ["Ann dropped Postgres.", "Ann dropped Postgres again."];
+    for (const text of texts) {
+      const options = { source_id: "chat", event_time: "2024-01-01", replace_source: true };
+      const result = await g.insert.text(text, { ...options, facts: { decisions: [note] } });
+      expect(result.warnings.map((w) => [w.code, w.message])).toEqual([
+        [
+          "stored_kept",
+          `decision ${did} was written by hand, so it keeps its stored steps, summary, rationale, outcome_entity, status over what source chat states`,
+        ],
+      ]);
+      expect(await g.decisions.get(did)).toEqual(before);
+    }
+    const same = await g.insert.text(texts[1]!, { source_id: "wiki", facts: { decisions: [{ title, ...hand }] } });
+    expect(same.warnings).toEqual([]);
+    expect((await g.sources.get("chat"))!.decisions).toBe(1);
+    for (const source of ["chat", "wiki"]) {
+      expect((await g.sources.retire(source)).warnings).toEqual([]);
+      expect(await g.decisions.get(did)).toEqual(before);
+    }
+    expect((await g.decisions.update(did, { status: "reversed" })).status).toBe("reversed");
+
+    const stated = { title: "Use Kafka", status: "active" as const };
+    const twice = [stated, { ...stated, summary: "For billing." }];
+    const first = await g.insert.facts({ decisions: twice }, { source_id: "chat" });
+    expect([first.warnings, first.decisions[0]!.summary]).toEqual([[], "For billing."]);
+    for (const [source_id, status] of [
+      ["chat", "completed"],
+      ["wiki", "reversed"],
+    ] as const) {
+      const result = await g.insert.facts({ decisions: [{ ...stated, status }] }, { source_id });
+      expect([result.warnings, result.decisions[0]!.status]).toEqual([[], status]);
+    }
+  });
+
   it.runIf(!spec.transactional)(
     "keeps the retirement time when preference stance restore is retried later",
     async () => {

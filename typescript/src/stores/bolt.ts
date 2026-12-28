@@ -12,6 +12,7 @@ import {
   redactUri,
   requireEncodedUserinfo,
   StoreError,
+  settingHint,
   splitScheme,
   TransientError,
   ValidationError,
@@ -207,10 +208,17 @@ export function boltFailure(exc: unknown): "auth" | "database" | "lost" | "unrea
  * @param exc (unknown): the driver error.
  * @param uri (string): the Bolt URI, for the message.
  * @param database (string | null): the database name, for the message.
+ * @param hasAuth (boolean): whether the store was given credentials, so a failed login without them says so.
  * @return (StoreError | null): the error to throw, or null when the error is something else.
  */
-export function boltError(exc: unknown, uri: string, database: string | null): StoreError | null {
+export function boltError(exc: unknown, uri: string, database: string | null, hasAuth = true): StoreError | null {
   const failure = boltFailure(exc);
+  if (failure === "auth" && !hasAuth) {
+    return new StoreError(
+      `authentication failed for ${maskUri(uri)}: no credentials were given; pass ${settingHint("auth")}`,
+      { cause: exc, code: "store_auth_failed" },
+    );
+  }
   if (failure === "auth") {
     return new StoreError(`authentication failed for ${maskUri(uri)}: check the token/password`, {
       cause: exc,
@@ -294,6 +302,7 @@ export function syntaxDetail(exc: unknown): string | null {
  * @param database (string | null): the database name, for a missing-database error.
  * @param engine (string): the engine name for the message.
  * @param transient ((lowered: string) => boolean): whether the lowercased error code and message is a retryable race.
+ * @param hasAuth (boolean): whether the store was given credentials.
  * @return (StoreError): the library error.
  */
 export function queryError(
@@ -302,8 +311,9 @@ export function queryError(
   database: string | null,
   engine: string,
   transient: (lowered: string) => boolean,
+  hasAuth = true,
 ): StoreError {
-  const connection = boltError(exc, uri, database);
+  const connection = boltError(exc, uri, database, hasAuth);
   if (connection !== null) return connection;
   const message = errorMessage(exc);
   if (transient(`${errorCode(exc)} ${message}`.toLowerCase())) {

@@ -2,7 +2,7 @@ import asyncio
 import time
 
 import pytest
-from helpers import HYDRADB, fresh_graph, make_store, rows_cypher, run, skip_without_cypher
+from helpers import FULL_CYPHER, fresh_graph, make_store, rows_cypher, run, skip_without_cypher
 
 from selfgraph import SelfGraph, StoreError, ValidationError
 
@@ -12,7 +12,7 @@ SLOW = "UNWIND range(1,1000) AS a UNWIND range(1,1000) AS b UNWIND range(1,1000)
 MEDIUM = "UNWIND range(1,1000) AS a UNWIND range(1,1000) AS b RETURN sum(a*b) AS n"
 
 
-@pytest.mark.skipif(HYDRADB, reason="HydraDB has no per-query timeout")
+@pytest.mark.skipif(not FULL_CYPHER, reason="needs a slow query and a per-query timeout")
 def test_slow_query_hits_timeout_and_frees_the_store():
     g = fresh_graph("cypher-timeout")
 

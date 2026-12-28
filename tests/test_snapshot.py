@@ -522,7 +522,10 @@ def test_migrate_copies_into_the_store_the_settings_name_and_only_the_given_name
     copied = json.loads(capsys.readouterr().out)
     assert (copied["to"], [n["namespace"] for n in copied["namespaces"]]) == (server, ["b"])
     assert main([*store, "--namespace", "b", "migrate", "--from", source]) == 2
-    assert f"cannot migrate into {server!r}: it already holds data in 'b'; drop each there" in capsys.readouterr().err
+    assert f"cannot migrate into {server!r}: it already holds data in 'b'; drop each there" in (
+        err := capsys.readouterr().err
+    )
+    assert "or copy one into a new namespace with selfgraph export snapshot and import snapshot" in err
     monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
     monkeypatch.setenv("SELFGRAPH_NAMESPACE", "zz")
     assert main(["--uri", server, "migrate", "--from", source]) == 2

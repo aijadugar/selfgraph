@@ -671,6 +671,35 @@ def test_a_dropped_extracted_decision_keeps_the_facts_of_its_steps():
     assert [r.id for r in run(g.relations.list()).items] == [uses]
 
 
+@pytest.mark.parametrize("outcome", ["Postgres", "Kafka", None])
+def test_a_decision_with_a_dropped_actor_is_dropped_and_the_stored_one_stays_while_stated(outcome):
+    from selfgraph.extraction.extractor import _DecisionsOut, _DecOut
+
+    entities = [("Person", "Ann"), ("Technology", "Postgres"), ("Technology", "Kafka")]
+
+    def decide(actor, outcome):
+        dec = _DecOut(title="Use a queue", actor_name=actor, outcome_name=outcome, status="active")
+        return {**extracting_llm(entities).responses, "_DecisionsOut": _DecisionsOut(decisions=[dec])}
+
+    llm = extracting_llm([])
+    llm.responses = decide("Ann", "Postgres")
+    g = fresh_graph("sync-dropped-actor", llm=llm)
+    [stored] = run(g.insert.sync({"notes.md": "Ann chose Postgres."})).sources[0].result.decisions
+    actor = "the platform and infrastructure reliability team lead"
+    llm.responses = decide(actor, outcome)
+    edited = run(g.insert.sync({"notes.md": "Ann chose Postgres, says the lead."}))
+    assert [(w.code, w.message) for w in edited.warnings] == [
+        ("extraction_partial_failure", f"dropped an extracted entity: name {actor!r} has more than 6 words")
+    ]
+    [kept] = run(g.decisions.list()).items
+    assert (kept.id, kept.actor_entity, kept.status) == (stored.id, "person:ann", "active")
+    named = [("Project", "Use a queue"), ("Person", actor)]
+    llm.responses = extracting_llm(named, [(actor, "OWNS", "Use a queue")]).responses
+    run(g.insert.sync({"notes.md": "The lead owns the project."}))
+    [gone] = run(g.decisions.list()).items
+    assert (gone.id, gone.status) == (stored.id, "reversed")
+
+
 def test_line_endings_and_a_bom_keep_one_source_version():
     counter = CountingExtractor()
     g = fresh_graph("sync-crlf", extractor=counter)

@@ -166,6 +166,53 @@ def test_sources_retire_shortens_a_scheduled_preference_end():
         assert run(g.sources.retire("crm")).warnings == []
 
 
+@pytest.mark.parametrize("by", ["create", "insert"])
+def test_a_source_changes_only_a_decision_that_a_source_stated_first(by):
+    g = fresh_graph("hand-decision")
+    run(g.insert.facts({"entities": PEOPLE, "relations": [WORKS]}))
+    hand = {"title": "Use Postgres", "actor_entity": "person:ann", "rationale": "Reviewed.", "status": "active"}
+    if by == "create":
+        run(g.decisions.create(**hand))
+    else:
+        run(g.insert.facts({"decisions": [hand]}))
+    did = decision_id("person:ann", "Use Postgres")
+    before = run(g.decisions.get(did))
+    note = {
+        **{"title": "Use Postgres", "actor_entity": "person:ann", "summary": "Dropped it.", "rationale": "Heard."},
+        **{"status": "reversed", "steps": [relation_id(**WORKS)], "outcome_entity": "company:acme"},
+    }
+    texts = ["Ann dropped Postgres.", "Ann dropped Postgres again."]
+    for text in texts:
+        result = run(
+            g.insert.text(
+                text, source_id="chat", event_time="2024-01-01", facts={"decisions": [note]}, replace_source=True
+            )
+        )
+        assert [(w.code, w.message) for w in result.warnings] == [
+            (
+                "stored_kept",
+                f"decision {did} was written by hand, so it keeps its stored steps, summary, rationale, "
+                "outcome_entity, status over what source chat states",
+            )
+        ]
+        assert run(g.decisions.get(did)) == before
+    same = run(g.insert.text(texts[1], source_id="wiki", facts={"decisions": [hand]}))
+    assert same.warnings == []
+    assert run(g.sources.get("chat")).decisions == 1
+    for source in ("chat", "wiki"):
+        assert run(g.sources.retire(source)).warnings == []
+        assert run(g.decisions.get(did)) == before
+    assert run(g.decisions.update(did, status="reversed")).status == "reversed"
+
+    stated = {"title": "Use Kafka", "status": "active"}
+    twice = [stated, {**stated, "summary": "For billing."}]
+    first = run(g.insert.facts({"decisions": twice}, source_id="chat"))
+    assert (first.warnings, first.decisions[0].summary) == ([], "For billing.")
+    for source, status in (("chat", "completed"), ("wiki", "reversed")):
+        result = run(g.insert.facts({"decisions": [{**stated, "status": status}]}, source_id=source))
+        assert (result.warnings, result.decisions[0].status) == ([], status)
+
+
 def test_sources_reject_an_unknown_source_and_a_future_time():
     g = fresh_graph("sources-bad")
     run(g.insert.facts({"entities": PEOPLE[:1]}, source_id="crm"))

@@ -154,6 +154,19 @@ function suite(spec: StoreSpec): void {
     expect(defaultModel).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses LLM extraction with every pass disabled", () => {
+    const passes = ["entities", "relations", "preferences", "decisions"];
+    const llm_tasks = Object.fromEntries(passes.map((name) => [name, { enabled: false }]));
+    expect(() => open({ llm: new Judge(), llm_tasks })).toThrow(
+      expect.objectContaining({
+        message: expect.stringContaining("disables every extraction pass"),
+        code: "invalid_setting",
+        field: "llm_tasks",
+      }),
+    );
+    expect(open({ llm: new Judge(), llm_tasks, extraction: "regex" }).tiers.extraction).toBe("regex");
+  });
+
   it("routes separate judge and resolution overrides", async () => {
     const judge = new Judge();
     const same: LLMClient["generate"] = async ({ output }) => output.parse({ same: true });

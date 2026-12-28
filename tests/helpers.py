@@ -50,8 +50,15 @@ LADYBUG = TEST_STORE == "ladybug"
 KUZU = TEST_STORE == "kuzu" or LADYBUG
 EmbeddedStore = LadybugStore if LADYBUG else KuzuStore
 SQLITE = TEST_STORE == "sqlite"
+RUNS_CYPHER = not SQLITE
 RAW_CYPHER = not (HYDRADB or KUZU or SQLITE)
 AUTO_COMMIT = HYDRADB or KUZU or FALKORDB
+FULL_CYPHER = not (HYDRADB or SQLITE)
+ONE_PROCESS = KUZU
+CONCURRENT_TRANSACTIONS = not (AUTO_COMMIT or SQLITE)
+PARALLEL_WRITES = HYDRADB
+EDGE_ID_INDEX = HYDRADB or SQLITE
+RELATION_EDGE = "R" if KUZU else "RELATES" if HYDRADB else None
 NEO4J_URI = _env("SG_NEO4J_URI", "NEO4J_URI", default="bolt://127.0.0.1:7687")
 CYPHER_URI = _env("SG_MEMGRAPH_URI", "CYPHER_URI", default="bolt://127.0.0.1:7688")
 FALKOR_HOST = _env("FALKOR_HOST", default="localhost")
@@ -62,7 +69,7 @@ HYDRADB_URI = _env("SG_HYDRADB_URI", "HYDRADB_URI", default="bolt://127.0.0.1:17
 HYDRADB_TOKEN = _env("SG_HYDRADB_TOKEN", "HYDRADB_TOKEN", default="local-dev-auth-token-32-characters-long")
 skip_on_falkordb = pytest.mark.skipif(FALKORDB, reason="raw Cypher delete semantics are Neo4j dialect")
 skip_on_generic = pytest.mark.skipif(not RAW_CYPHER, reason="raw Cypher is the Neo4j dialect, not a generic backend")
-skip_without_cypher = pytest.mark.skipif(SQLITE, reason="the sqlite store has no Cypher engine")
+skip_without_cypher = pytest.mark.skipif(not RUNS_CYPHER, reason="the store has no Cypher engine")
 WORKS_AT_SPEC = {
     "entities": [{"name": "Person"}, {"name": "Company"}],
     "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
@@ -201,7 +208,7 @@ def rows_cypher(graph: SelfGraph, count: int, column: str = "i") -> tuple[str, d
     @param column (str): the name of the one column each row has.
     @return (tuple[str, dict[str, Any]]): the statement and its params.
     """
-    if not HYDRADB:
+    if FULL_CYPHER:
         return f"UNWIND range(1, {count}) AS {column} RETURN {column}", {}
     rows = SelfGraph(store=graph.store, namespace=unique_ns("rows"))
     try:

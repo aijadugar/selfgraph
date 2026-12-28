@@ -12,6 +12,7 @@ import type {
   DeleteResult,
   Evidence,
   EvidenceInput,
+  EvidenceRecord,
   InsertWarning,
   JsonObject,
   Page,
@@ -49,6 +50,7 @@ export interface RelationListOptions {
   to_entity?: string | null;
   cursor?: string | null;
   limit?: number;
+  certified?: boolean | null;
   include_invalidated?: boolean;
   as_of?: DateTimeInput | null;
   known_at?: DateTimeInput | null;
@@ -79,6 +81,7 @@ const LIST_KEYS = keysOf<RelationListOptions>({
   to_entity: true,
   cursor: true,
   limit: true,
+  certified: true,
   include_invalidated: true,
   as_of: true,
   known_at: true,
@@ -93,7 +96,14 @@ const UPDATE_KEYS = keysOf<RelationUpdateOptions>({
   event_time: true,
   evidence: true,
 });
-const CERTIFY_KEYS = keysOf<{ by: string }>({ by: true });
+
+export interface CertifyOptions {
+  /** Who verified it. */
+  by: string;
+  /** Why, kept with the mark in certifications. */
+  note?: string | null;
+}
+const CERTIFY_KEYS = keysOf<CertifyOptions>({ by: true, note: true });
 
 export interface EndOptions {
   /** When the relation stopped being true; defaults to now. */
@@ -194,12 +204,14 @@ export class Relations extends Resource {
   /**
    * List current relations, optionally filtered by endpoints and type.
    *
-   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. as_of lists instead the versions valid at that time, and known_at only what the graph held then. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
+   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; certified lists only certified relations, or with false only those not certified; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. as_of lists instead the versions valid at that time, and known_at only what the graph held then. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
    * @return (Page<Relation>): relations ordered by id.
    */
   async list(options: RelationListOptions = {}): Promise<Page<Relation>> {
     checkOptions("relations.list", options, LIST_KEYS);
     requireBool("include_invalidated", options.include_invalidated ?? false);
+    const certified = options.certified ?? null;
+    if (certified !== null) requireBool("certified", certified);
     const given = ops.parseAsOf(
       options.as_of,
       options.known_at,
@@ -221,9 +233,10 @@ export class Relations extends Resource {
       ...((options.as_of ?? options.known_at ?? null) === null
         ? []
         : [options.as_of, options.known_at].map((v) => (typeof v === "string" ? v : toIso(v)))),
+      ...(certified === null ? [] : [certified]),
     ];
     return this.pageById("relation", options, scope, async (store, ns, window) =>
-      ops.listRelations(store, ns, {
+      ops.listCertified(store, ns, certified, {
         from_entity: options.from_entity,
         type: rtype,
         aliases: forms,
@@ -318,9 +331,9 @@ export class Relations extends Resource {
    *
    * @param id (string): the relation id.
    * @param options (PageOptions): the cursor and page size.
-   * @return (Page<Evidence>): evidence ordered by evidence id; throws NotFoundError for an unknown relation.
+   * @return (Page<EvidenceRecord>): evidence ordered by evidence id; throws NotFoundError for an unknown relation.
    */
-  async evidence(id: string, options: PageOptions = {}): Promise<Page<Evidence>> {
+  async evidence(id: string, options: PageOptions = {}): Promise<Page<EvidenceRecord>> {
     checkOptions("relations.evidence", options, PAGE_KEYS);
     ops.validateOwnId("relation", id);
     return this.page(options, (store, ns, window) =>
@@ -369,17 +382,21 @@ export class Relations extends Resource {
    * A certified relation stays current when a supersede contradiction or insert.text with replace_source would retire it, and retrieval puts it first among equally close facts, marked "[certified]". A later version of the relation starts uncertified.
    *
    * @param id (string): the relation id.
-   * @param options ({ by: string }): who verified it.
+   * @param options (CertifyOptions): by, who verified it, and note, why, kept with the mark in certifications.
    * @return (Relation): the current version with certified_at and certified_by set.
    */
-  async certify(id: string, options: { by: string }): Promise<Relation> {
+  async certify(id: string, options: CertifyOptions): Promise<Relation> {
     checkOptions("relations.certify", options, CERTIFY_KEYS);
     ops.validateOwnId("relation", id);
-    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, options.by, now()));
+    return this.graph.write((tx, ns) =>
+      ops.certifyRelation(tx, ns, id, options.by ?? "", now(), "off", null, options.note ?? null),
+    );
   }
 
   /**
    * Remove certification and settle endpoint limits, including retries after a failed settlement.
+   *
+   * In supersede or llm contradiction mode this retires the relation at once when newer facts fill its max_count endpoint.
    *
    * @param id (string): the relation id.
    * @return (Relation): the stored version after removing certification and settling endpoint limits.

@@ -51,6 +51,71 @@ def test_settings_from_env_and_overrides(monkeypatch):
     assert settings_from_env(store="hydradb").store == "hydradb"
 
 
+def test_an_empty_variable_counts_as_unset_except_uri_and_namespace(monkeypatch):
+    for key in ("contradiction", "resolver", "schema", "instructions", "prompts"):
+        monkeypatch.setenv(f"SELFGRAPH_{key.upper()}", "")
+    checked = check_settings(settings_from_env(store="sqlite", uri=":memory:"))
+    assert [getattr(checked, key) for key in ("contradiction", "resolver", "schema", "instructions", "prompts")] == [
+        None
+    ] * 5
+    for key in ("uri", "namespace"):
+        monkeypatch.setenv(f"SELFGRAPH_{key.upper()}", "")
+        with pytest.raises(ValidationError) as caught:
+            check_settings(settings_from_env(store="sqlite"))
+        assert caught.value.field == key
+        monkeypatch.delenv(f"SELFGRAPH_{key.upper()}")
+
+
+def test_a_bad_setting_names_its_field_and_the_variable_it_came_from(monkeypatch):
+    bad = {"level": "huge", "max_tier": "huge", "schema_mode": "loose", "contradiction": "x", "resolver": "x"}
+    for key, value in {**bad, "namespace": " team"}.items():
+        monkeypatch.setenv(f"SELFGRAPH_{key.upper()}", value)
+        with pytest.raises(ValidationError) as caught:
+            check_settings(settings_from_env(store="sqlite", uri=":memory:"))
+        assert caught.value.field == key and str(caught.value).endswith(f" (from SELFGRAPH_{key.upper()})"), key
+        monkeypatch.delenv(f"SELFGRAPH_{key.upper()}")
+    with pytest.raises(ValidationError) as caught:
+        check_settings(GraphSettings(store="sqlite", uri=":memory:", level="huge"))
+    assert (caught.value.field, str(caught.value)) == ("level", "level must be one of light, balanced, max, got 'huge'")
+
+
+def test_a_setting_read_from_json_or_used_later_names_its_variable(monkeypatch, tmp_path, capsys):
+    from selfgraph.cli import main
+
+    missing = str(tmp_path / "missing.json")
+    cases = [
+        (key, value, key) for key in ("schema", "instructions", "prompts", "llm_tasks") for value in (missing, "{")
+    ]
+    cases += [("schema", '{"x": 1}', "x"), ("llm_model", "bogus/x", "llm_model")]
+    for key, value, field in cases:
+        monkeypatch.setenv(name := f"SELFGRAPH_{key.upper()}", value)
+        with pytest.raises(ValidationError) as caught:
+            check_settings(settings_from_env(store="sqlite", uri=":memory:"))
+        assert (caught.value.field, str(caught.value).count(f" (from {name})")) == (field, 1), (key, value)
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("SELFGRAPH_LLM_PROVIDER", "bogus")
+    with pytest.raises(ValidationError, match=r" \(from SELFGRAPH_LLM_PROVIDER\)$") as caught:
+        check_settings(settings_from_env(store="sqlite", uri=":memory:", llm_model="x"))
+    assert caught.value.field == "llm_provider"
+    monkeypatch.delenv("SELFGRAPH_LLM_PROVIDER")
+    monkeypatch.setenv("SELFGRAPH_URI", "nonsense")
+    with pytest.raises(StoreError, match=r" \(from SELFGRAPH_URI\)$"):
+        build_graph(settings_from_env(store="neo4j"))
+    monkeypatch.setenv("SELFGRAPH_OUTPUT", "yaml")
+    assert main(["--store", "sqlite", "--uri", ":memory:", "version"]) == 2
+    assert "output must be one of auto, json, text, got 'yaml' (from SELFGRAPH_OUTPUT)\n" in capsys.readouterr().err
+
+
+def test_from_env_warns_about_a_misspelt_variable(monkeypatch, caplog):
+    monkeypatch.setenv("SELFGRAPH_NAMESPCE", "team")
+    with caplog.at_level("WARNING", logger="selfgraph"):
+        graph = SelfGraph.from_env(store="sqlite", uri=":memory:")
+    assert graph.namespace == "default"
+    assert "SELFGRAPH_NAMESPCE is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_NAMESPACE'?" in (
+        caplog.messages
+    )
+
+
 def test_a_given_llm_key_ignores_both_key_variables(monkeypatch):
     monkeypatch.setenv("SELFGRAPH_LLM_API_KEY", "sk-fake-env")
     monkeypatch.setenv("SELFGRAPH_LLM_API_KEY_ENV", "NOPE_UNSET")
@@ -462,6 +527,27 @@ def test_store_errors_hide_uri_credentials():
     down = DriverError("", "Couldn't connect to bolt://u:hunter2@h:1")
     assert str(bolt_error(down, "bolt://u:hunter2@h:1", None)).startswith("could not connect to bolt://***@h:1: ")
     assert "hunter2" not in str(bolt_error(down, "bolt://u:hunter2@h:1", None))
+
+
+def test_a_bolt_login_without_credentials_says_none_were_given():
+    async def refused(query, params):
+        raise DriverError("Neo.ClientError.Security.Unauthorized", "invalid credentials")
+
+    messages = []
+    for auth in (None, "neo4j:pw"):
+        store = CypherStore("bolt://h:1", auth=auth)
+        store._fetch = refused
+        with pytest.raises(StoreError) as caught:
+            run(store._run("RETURN 1"))
+        run(store.close())
+        messages.append((caught.value.code, str(caught.value)))
+    assert messages == [
+        (
+            "store_auth_failed",
+            "authentication failed for bolt://h:1: no credentials were given; pass the auth option (or SELFGRAPH_AUTH)",
+        ),
+        ("store_auth_failed", "authentication failed for bolt://h:1: check the token/password"),
+    ]
 
 
 def test_store_uris_with_unencoded_userinfo_are_rejected():
@@ -1090,4 +1176,7 @@ def test_namespace_from_keeps_one_graph_per_branch_or_worktree(monkeypatch, caps
     code, message, field = cli("init")
     assert (code, field) == (2, True) and "branch's name is not valid UTF-8" in message
     monkeypatch.setenv("SELFGRAPH_NAMESPACE_FROM", "tag")
-    assert cli("version")[1] == "error[invalid_setting]: namespace_from must be one of branch, worktree, off, got 'tag'"
+    assert cli("version")[1] == (
+        "error[invalid_setting]: namespace_from must be one of branch, worktree, off, got 'tag' "
+        "(from SELFGRAPH_NAMESPACE_FROM)"
+    )

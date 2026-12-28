@@ -86,8 +86,8 @@
     "generate:unicode": "node scripts/generateUnicodeData.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepack": "rm -rf skill && cp -R ../skill skill && cp ../docs/errors.md .",
-    "prepublishOnly": "npm run lint && npm run typecheck && npm run build"
+    "prepack": "npm run build && node scripts/prepack.mjs",
+    "prepublishOnly": "npm run lint && npm run typecheck"
   },
   "dependencies": {
     "commander": "^14.0.0",

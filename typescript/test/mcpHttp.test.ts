@@ -1,11 +1,15 @@
 import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { DEFAULT_SETTINGS } from "../src/index.js";
+import { pyRepr } from "../src/internal/py.js";
 import { allowedHosts, type HttpOptions, httpOptions, httpRefusal, runHttp } from "../src/mcp.js";
 import { CLI, tempKuzu } from "./helpers.js";
 
@@ -241,12 +245,12 @@ describe("MCP over HTTP", () => {
         try {
           const shown = lines.join("");
           const banner = shown.match(
-            /^selfgraph mcp: serving (\S+); no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n$/,
+            /^selfgraph mcp: serving (\S+); no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with SELFGRAPH_MCP_TOKEN or --token-file\n$/,
           );
           if (fixed === null) expect(banner?.[1]).toBe(server.url);
           else
             expect(shown).toBe(
-              `selfgraph mcp: serving ${server.url}; every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN\n`,
+              `selfgraph mcp: serving ${server.url}; every request must send the bearer token that was set\n`,
             );
           const token = fixed ?? banner![2]!;
           lines.length = 0;
@@ -261,6 +265,107 @@ describe("MCP over HTTP", () => {
       }
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("answers /healthz without a token and logs served requests only when asked", async () => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    try {
+      for (const accessLog of [false, true]) {
+        const server = await runHttp(settings, { port: await freePort(), token: "fake-token-0123456789", accessLog });
+        try {
+          lines.length = 0;
+          const base = server.url.replace(/\/mcp$/, "");
+          const health = await fetch(`${base}/healthz`);
+          expect([health.status, await health.text()]).toEqual([200, '{"status":"ok"}']);
+          const [status] = await post(`${server.url}?x=1`, { Authorization: "Bearer fake-token-0123456789" });
+          expect(status).not.toBe(401);
+          await pause(50);
+          expect(lines).toEqual(accessLog ? [`selfgraph mcp: served POST /mcp from 127.0.0.1 with ${status}\n`] : []);
+        } finally {
+          await server.close();
+        }
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("checks the token of a request whose path is not a valid URL", async () => {
+    const server = await runHttp(settings, { port: await freePort(), token: "fake-token-0123456789" });
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const { hostname, port } = new URL(server.url);
+      const statusOf = (path: string, headers: Record<string, string> = {}) =>
+        new Promise<number | undefined>((resolve, reject) => {
+          request({ hostname, port, path, headers }, (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          })
+            .once("error", reject)
+            .end();
+        });
+      for (const path of ["//", "//[", "/healthz/", "/%68ealthz", "/x/../healthz"]) {
+        expect([path, await statusOf(path)]).toEqual([path, 401]);
+        expect([path, await statusOf(path, { Authorization: "Bearer fake-token-0123456789" })]).toEqual([path, 404]);
+      }
+    } finally {
+      spy.mockRestore();
+      await server.close();
+    }
+  });
+
+  it("names a port in use before announcing itself", async () => {
+    const held = createServer();
+    await new Promise<void>((resolve) => held.listen(0, "127.0.0.1", resolve));
+    const { port } = held.address() as { port: number };
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const error = await runHttp(settings, { port, token: "fake-token" }).catch((exc: unknown) => exc);
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(error).toMatchObject({
+        code: "invalid_setting",
+        field: "port",
+        message: `port ${port} on 127.0.0.1 is already in use; stop what listens there or pass another --port`,
+      });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      await new Promise((resolve) => held.close(resolve));
+    }
+  });
+
+  it("names a host this machine does not have", async () => {
+    const options = { host: "192.0.2.1", port: 8765, token: "fake-token-0123456789" };
+    await expect(runHttp(settings, options)).rejects.toMatchObject({
+      name: "ValidationError",
+      code: "invalid_setting",
+      field: "host",
+      message: "cannot listen on port 8765 of 192.0.2.1; pass a --host this machine has and a --port you may open",
+    });
+  });
+
+  it("reads the token file", () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "from-the-env-0123456789");
+    const path = join(mkdtempSync(join(tmpdir(), "selfgraph-token-")), "token");
+    writeFileSync(path, "fake-token-0123456789\n");
+    expect(httpOptions({ host: "0.0.0.0", tokenFile: path })).toEqual({
+      host: "0.0.0.0",
+      port: 8765,
+      token: "fake-token-0123456789",
+    });
+    for (const [token, text, message] of [
+      ["fake-token-0123456789", "x", "pass --token or --token-file, not both"],
+      [undefined, "\n", `the token file ${pyRepr(path)} is empty`],
+    ] as const) {
+      writeFileSync(path, text);
+      expect(() => httpOptions({ host: "127.0.0.1", token, tokenFile: path })).toThrow(
+        expect.objectContaining({ code: "invalid_setting", field: "token", message }),
+      );
     }
   });
 
@@ -318,6 +423,25 @@ describe("MCP over HTTP", () => {
       });
     },
   );
+
+  it("names the variable a bad token or allowed host came from", async () => {
+    for (const [name, value, field] of [
+      ["SELFGRAPH_MCP_TOKEN", "fake token ", "token"],
+      ["SELFGRAPH_MCP_ALLOWED_HOSTS", "a.example,b/c", "allowed_hosts"],
+    ] as const) {
+      vi.stubEnv(name, value);
+      const failed = (await runHttp(settings, {}).catch((exc) => exc)) as ValidationError;
+      expect(failed).toMatchObject({ field, message: expect.stringMatching(new RegExp(` \\(from ${name}\\)$`)) });
+      expect(failed.message).not.toContain("fake token");
+      vi.stubEnv(name, "");
+    }
+    const path = join(mkdtempSync(join(tmpdir(), "selfgraph-token-")), "token");
+    writeFileSync(path, "fake token \n");
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "fake token ");
+    const failed = (await runHttp(settings, { tokenFile: path }).catch((exc) => exc)) as ValidationError;
+    expect(failed.message).toContain("the token has leading or trailing whitespace");
+    expect(failed.message).not.toContain("from SELFGRAPH_MCP_TOKEN");
+  });
 
   it("refuses a token outside ASCII", () => {
     expect(() => httpOptions({ host: "127.0.0.1", token: "fake-t\u00f6ken-0123456789" })).toThrow(
@@ -410,7 +534,7 @@ describe("MCP over HTTP", () => {
     [
       { host: "0.0.0.0" },
       "token",
-      "host '0.0.0.0' is not a loopback address, so the server needs a token; pass --token (or SELFGRAPH_MCP_TOKEN)",
+      "host '0.0.0.0' is not a loopback address, so the server needs a token; set SELFGRAPH_MCP_TOKEN (or pass --token-file or --token)",
     ],
     ...["https://graph.example.com", "graph.example.com:443", "*", ""].map((name): [HttpOptions, string, string] => [
       { allowedHosts: [name] },

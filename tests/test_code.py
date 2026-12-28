@@ -1,13 +1,15 @@
+import importlib
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from helpers import fresh_graph, run
 
 from selfgraph import CodeLimits, ValidationError
-from selfgraph.code._languages import LANGUAGES
+from selfgraph.code._parse import available
 
 FIXTURE = Path(__file__).parent / "fixtures" / "code"
 EXPECTED = {
@@ -43,8 +45,28 @@ BY_LANGUAGE = {
     "solidity": ["class:solidity/sample.sol:sample", "method:solidity/sample.sol:sample.total"],
     "julia": ["namespace:julia/sample.jl:fixture", "struct:julia/sample.jl:fixture.counter"],
 }
-for language in ("python", "typescript", "javascript", *BY_LANGUAGE):
-    pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
+INSTALLED = [
+    language for language in ("python", "typescript", "tsx", "javascript", *BY_LANGUAGE) if available(language)
+]
+
+
+def needs(*languages: str):
+    """Skip a test when the grammar of one of its languages is missing.
+
+    @param languages (str): the language ids the test reads.
+    @return (MarkDecorator): the skip mark.
+    """
+    missing = [language for language in languages if language not in INSTALLED]
+    return pytest.mark.skipif(bool(missing), reason=f"no grammar for {', '.join(missing)}")
+
+
+def installed(**ids) -> set[str]:
+    """Keep the expected ids of the languages whose grammar is installed.
+
+    @param ids (str): an expected id per language id.
+    @return (set[str]): the ids of installed languages.
+    """
+    return {value for language, value in ids.items() if language in INSTALLED}
 
 
 def entity_ids(g) -> set[str]:
@@ -74,6 +96,7 @@ def relations(g, **filters) -> list:
     return run(collect())
 
 
+@needs("julia")
 def test_julia_definitions_macros_and_includes_are_read_and_resolved():
     g = fresh_graph("code-julia")
     run(g.code.index(str(FIXTURE)))
@@ -103,33 +126,42 @@ def test_elixir_defs_php_members_and_ruby_scala_shell_imports_are_read():
     g = fresh_graph("code-languages-more")
     run(g.code.index(str(FIXTURE)))
     calls = {r.to_entity for r in relations(g, type="CALL_SITE")}
-    assert {"callsite:php/sample.php:$this.format", "callsite:php/sample.php:bar.name"} <= calls
-    assert not {"callsite:elixir/sample.ex:defmodule", "callsite:elixir/sample.ex:alias"} & calls
-    (greet,) = relations(g, to_entity="callsite:elixir/sample.ex:greet", type="CALL_SITE")
-    assert greet.properties["lines"] == [7]
+    if "php" in INSTALLED:
+        assert {"callsite:php/sample.php:$this.format", "callsite:php/sample.php:bar.name"} <= calls
+    if "elixir" in INSTALLED:
+        assert not {"callsite:elixir/sample.ex:defmodule", "callsite:elixir/sample.ex:alias"} & calls
+        (greet,) = relations(g, to_entity="callsite:elixir/sample.ex:greet", type="CALL_SITE")
+        assert greet.properties["lines"] == [7]
     modules = {r.to_entity for r in relations(g, type="USES_MODULE")}
-    assert {
-        "module:ruby:ruby/helpers",
-        "module:scala:scala.collection.mutable",
-        "module:bash:shell/env.sh",
-        "module:elixir:fixture.helpers",
-    } <= modules
+    assert (
+        installed(
+            ruby="module:ruby:ruby/helpers",
+            scala="module:scala:scala.collection.mutable",
+            bash="module:bash:shell/env.sh",
+            elixir="module:elixir:fixture.helpers",
+        )
+        <= modules
+    )
 
 
 def test_java_go_rust_c_cpp_csharp_and_kotlin_yield_their_declarations():
     g = fresh_graph("code-languages")
     result = run(g.code.index(str(FIXTURE)))
     ids = entity_ids(g)
-    assert {language: sorted(set(expected) - ids) for language, expected in BY_LANGUAGE.items()} == {
-        language: [] for language in BY_LANGUAGE
-    }
-    assert {f.language for f in result.files} == {"python", "typescript", "tsx", "javascript", *BY_LANGUAGE}
-    go = run(g.entities.get("method:go/sample.go:store.read"))
-    assert go.name == "Store.Read" and go.properties["signature"] == "func (s *Store) Read() string {"
+    assert {
+        language: sorted(set(expected) - ids) for language, expected in BY_LANGUAGE.items() if language in INSTALLED
+    } == {language: [] for language in BY_LANGUAGE if language in INSTALLED}
+    assert {f.language for f in result.files} == set(INSTALLED)
+    if "go" in INSTALLED:
+        go = run(g.entities.get("method:go/sample.go:store.read"))
+        assert go.name == "Store.Read" and go.properties["signature"] == "func (s *Store) Read() string {"
     calls = {r.to_entity for r in relations(g, type="CALL_SITE")}
-    assert {"callsite:java/sample.java:names.size", "callsite:go/sample.go:store"} <= calls
+    assert installed(java="callsite:java/sample.java:names.size", go="callsite:go/sample.go:store") <= calls
     modules = {r.to_entity for r in relations(g, type="USES_MODULE")}
-    assert {"module:go:strings", "module:c_sharp:system.collections.generic", "module:c:c/sample.h"} <= modules
+    assert (
+        installed(go="module:go:strings", c_sharp="module:c_sharp:system.collections.generic", c="module:c:c/sample.h")
+        <= modules
+    )
 
 
 def test_the_core_imports_without_the_code_extra():
@@ -137,6 +169,7 @@ def test_the_core_imports_without_the_code_extra():
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
+@needs("python", "typescript", "javascript")
 def test_python_typescript_tsx_and_javascript_yield_their_declarations():
     g = fresh_graph("code")
     result = run(g.code.index(str(FIXTURE)))
@@ -150,6 +183,7 @@ def test_python_typescript_tsx_and_javascript_yield_their_declarations():
     assert all(f.source_diff is None for f in again.files)
 
 
+@needs("python")
 def test_ids_are_the_same_in_two_namespaces():
     first, second = fresh_graph("code-a"), fresh_graph("code-b")
     run(first.code.index(str(FIXTURE)))
@@ -158,6 +192,7 @@ def test_ids_are_the_same_in_two_namespaces():
     assert {r.id for r in relations(first)} == {r.id for r in relations(second)}
 
 
+@needs("python", "typescript")
 def test_evidence_quotes_the_lines_it_cites():
     g = fresh_graph("code-evidence")
     run(g.code.index(str(FIXTURE)))
@@ -177,21 +212,27 @@ def test_evidence_quotes_the_lines_it_cites():
     assert call.from_entity == "function:app/unicode.py:after" and call.properties["lines"] == [7]
 
 
+@needs("python", "javascript")
 def test_bad_files_are_skipped_or_noticed_with_reasons():
     g = fresh_graph("code-notices")
     result = run(g.code.index(str(FIXTURE)))
-    assert {s.path: s.reason for s in result.skipped} == {
+    assert {s.path: s.reason for s in result.skipped if s.reason != "grammar_missing"} == {
         "README.md": "unsupported",
-        "data/blob.c": "binary",
+        **({"data/blob.c": "binary"} if "c" in INSTALLED else {}),
         "data/latin1.py": "not_utf8",
         "swift/Sample.swift": "no_grammar",
         "web/app.min.js": "generated",
     }
     assert [(n.path, n.line, n.code) for n in result.notices] == [("broken/bad.py", 5, "syntax_error")]
-    assert {"function:broken/bad.py:ok", "function:broken/bad.py:broken", "function:c/sample.c:add"} <= entity_ids(g)
+    assert {
+        "function:broken/bad.py:ok",
+        "function:broken/bad.py:broken",
+        *installed(c="function:c/sample.c:add"),
+    } <= entity_ids(g)
     assert "app/keep.tmp.py" in {f.path for f in result.files} and result.ignored == 4
 
 
+@needs("python")
 def test_bounds_are_enforced_before_any_write():
     g = fresh_graph("code-bounds")
     for limits, message in (
@@ -204,6 +245,7 @@ def test_bounds_are_enforced_before_any_write():
     assert entity_ids(g) == set()
 
 
+@needs("python")
 def test_several_roots_form_one_graph_with_prefixed_paths(tmp_path):
     first, second = tmp_path / "a" / "app", tmp_path / "b" / "tools"
     for root, name in ((first, "main"), (second, "cli")):
@@ -220,6 +262,7 @@ def test_several_roots_form_one_graph_with_prefixed_paths(tmp_path):
         run(g.code.index(first, languages="python"))
 
 
+@needs("python", "typescript")
 def test_neighbors_and_find_path_walk_the_code_graph():
     g = fresh_graph("code-walk")
     run(g.code.index(str(FIXTURE)))
@@ -231,3 +274,22 @@ def test_neighbors_and_find_path_walk_the_code_graph():
     assert [step.relation.type for step in path.steps] == ["CONTAINS", "CONTAINS", "CALL_SITE"]
     modules = run(g.neighbors("file:web/index.ts", direction="out", types=["USES_MODULE"]))
     assert {n.entity.id for n in modules.neighbors} == {"module:javascript:web/view", "module:javascript:node:path"}
+
+
+def test_code_parity_probe_fails_with_the_typescript_run_and_closes_a_graph_that_cannot_start(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts" / "probes"))
+    probe = importlib.import_module("code_parity")
+
+    def failed(command, env, **_):
+        Path(env["CODE_PARITY_OUT"]).write_text('{"entities": [], "relations": []}')
+        return subprocess.CompletedProcess(command, 1, "", "close failed")
+
+    monkeypatch.setattr(probe.subprocess, "run", failed)
+    with pytest.raises(SystemExit, match="the TypeScript side failed"):
+        probe.run_typescript("folder")
+    graph = AsyncMock()
+    graph.initialize.side_effect = RuntimeError("no schema")
+    monkeypatch.setattr(probe, "fresh_graph", lambda: graph)
+    with pytest.raises(RuntimeError, match="no schema"):
+        run(probe.run_python("folder"))
+    graph.close.assert_awaited_once()

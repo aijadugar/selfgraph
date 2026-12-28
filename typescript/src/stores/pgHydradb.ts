@@ -1,7 +1,8 @@
-import type { Pool, PoolConfig } from "pg";
+import type { Client, ClientConfig, Pool, PoolConfig } from "pg";
 
 import {
   connectionReason,
+  errorMessage,
   errorReason,
   escapeControls,
   graphUnavailable,
@@ -45,7 +46,6 @@ const MAX_EDGES = 5000;
 const SEED_TERMS = 16;
 const CACHED_PAGES = 8;
 const CACHED_HUBS = 4096;
-const CONNECT_TIMEOUT_MS = 60_000;
 const ID_SAFE = /^[a-z0-9._~-]$/;
 const CHANGED = ["3F000", "42P01", "42703", "42883"];
 const UTF8 = new TextEncoder();
@@ -88,7 +88,11 @@ export interface PgHydraDBStoreOptions {
   seedLimit?: number;
   poolSize?: number;
   namespace?: string;
+  connectTimeout?: number;
 }
+
+const POOL_WAIT_MS = 60_000;
+const CONNECT_TIMEOUT = /^timeout expired$|due to connection timeout/;
 
 const OPTION_KEYS = keysOf<PgHydraDBStoreOptions>({
   graph: true,
@@ -97,6 +101,7 @@ const OPTION_KEYS = keysOf<PgHydraDBStoreOptions>({
   seedLimit: true,
   poolSize: true,
   namespace: true,
+  connectTimeout: true,
 });
 
 type Row = Record<string, unknown>;
@@ -310,6 +315,7 @@ export class PgHydraDBStore implements GraphStore {
   private readonly graph: string;
   private readonly names: Record<string, string>;
   private readonly timeoutMs: number;
+  private readonly connectTimeout: number;
   private readonly seedLimit: number;
   private readonly poolSize: number;
   private readonly namespace: string;
@@ -329,7 +335,7 @@ export class PgHydraDBStore implements GraphStore {
   /**
    * A read-only store over tables a pg_hydradb graph registers: rows are entities, edge rows relations.
    * @param uri (string): the postgresql URI of a login with SELECT on the graph's tables.
-   * @param options (PgHydraDBStoreOptions): graph, the pg_hydradb graph name; names, the display-name column per vertex label (a label left out uses its first text column called name, full_name, display_name, title, label, login, or username, else its first text column); statementTimeout, seconds each statement may run (default 10, at most Postgres's cap of 2**31 - 1 milliseconds); seedLimit, the most rows one name lookup returns per table and query word (default 200); poolSize, the most connections (default 4); namespace, the one namespace the rows are read under (default "default").
+   * @param options (PgHydraDBStoreOptions): graph, the pg_hydradb graph name; names, the display-name column per vertex label (a label left out uses its first text column called name, full_name, display_name, title, label, login, or username, else its first text column); statementTimeout, seconds each statement may run (default 10, at most Postgres's cap of 2**31 - 1 milliseconds); seedLimit, the most rows one name lookup returns per table and query word (default 200); poolSize, the most connections (default 4); namespace, the one namespace the rows are read under (default "default"); connectTimeout, seconds a connection attempt waits for the server (default 60).
    */
   constructor(uri: string, options: PgHydraDBStoreOptions) {
     checkOptions("PgHydraDBStore", options, OPTION_KEYS);
@@ -352,10 +358,16 @@ export class PgHydraDBStore implements GraphStore {
       });
     }
     const timeout = options.statementTimeout ?? 10;
-    if (typeof timeout !== "number" || !(timeout > 0) || !Number.isFinite(timeout)) {
-      throw new ValidationError(`statement_timeout must be a positive number of seconds, got ${pyRepr(timeout)}`, {
-        field: "statement_timeout",
-      });
+    this.connectTimeout = options.connectTimeout ?? 60;
+    for (const [name, seconds] of [
+      ["statement_timeout", timeout],
+      ["connect_timeout", this.connectTimeout],
+    ] as const) {
+      if (typeof seconds !== "number" || !(seconds > 0) || !Number.isFinite(seconds)) {
+        throw new ValidationError(`${name} must be a positive number of seconds, got ${pyRepr(seconds)}`, {
+          field: name,
+        });
+      }
     }
     this.timeoutMs = Math.max(1, Math.trunc(Math.min(timeout * 1000, MAX_TIMEOUT_MS)));
     this.namespace = options.namespace ?? "default";
@@ -373,19 +385,30 @@ export class PgHydraDBStore implements GraphStore {
 
   /** Open the pool and read the registry, releasing the pool when that fails so a later call can retry. */
   private async start(): Promise<void> {
-    const pg = await loadOptional<{ default?: { Pool: typeof Pool }; Pool?: typeof Pool }>(
+    type Driver = { Client: typeof Client; Pool: typeof Pool };
+    const pg = await loadOptional<Partial<Driver> & { default?: Driver }>(
       "pg",
       "the postgres store needs pg: npm install pg, or rerun selfgraph install",
       SetupError,
     );
     if (this.closed) throw new StoreError(STORE_CLOSED_MESSAGE, { code: "store_closed" });
-    const PoolClass = (pg.Pool ?? pg.default?.Pool) as typeof Pool;
+    const driver = pg.default ?? (pg as Driver);
+    const connectionTimeoutMillis = Math.min(this.connectTimeout * 1000, MAX_TIMEOUT_MS);
+    class Connection extends driver.Client {
+      constructor(config?: ClientConfig) {
+        super({ ...config, connectionTimeoutMillis });
+      }
+    }
     const session = sessionConfig(
       this.uri.getSecretValue(),
       `-c default_transaction_read_only=on -c statement_timeout=${this.timeoutMs}`,
     );
-    const config = { ...session, max: this.poolSize, connectionTimeoutMillis: CONNECT_TIMEOUT_MS };
-    const pool = new PoolClass(config as PoolConfig);
+    const pool = new driver.Pool({
+      ...session,
+      max: this.poolSize,
+      connectionTimeoutMillis: Math.max(connectionTimeoutMillis, POOL_WAIT_MS),
+      Client: Connection,
+    } as PoolConfig);
     pool.on("error", () => {});
     this.pool = pool;
     try {
@@ -589,7 +612,9 @@ export class PgHydraDBStore implements GraphStore {
     const state = err?.severity === undefined ? null : (err.code ?? null);
     const reason = this.redact(errorReason(exc));
     if (state === null) {
-      const failure = this.redact(connectionReason(exc));
+      const failure = CONNECT_TIMEOUT.test(errorMessage(exc))
+        ? `no answer in ${this.connectTimeout} seconds`
+        : this.redact(connectionReason(exc));
       const where = maskUri(this.uri.getSecretValue().split("?")[0]!);
       return new StoreError(`cannot reach Postgres at ${pyRepr(where)}: ${failure}`, { code: "store_unreachable" });
     }

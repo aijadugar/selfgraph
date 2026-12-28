@@ -18,6 +18,7 @@ from ._cypher import (
     LOOKUP_INDEXES,
     READ_TIMEOUT,
     CypherPrimitives,
+    bolt_auth,
     bolt_driver,
     bolt_error,
     check_read_timeout,
@@ -223,6 +224,7 @@ class CypherStore(CypherPrimitives):
             kwargs.pop("notifications_min_severity", None)
             self._driver = bolt_driver(uri, auth, store=type(self).__name__, **kwargs)
         self._uri = uri
+        self._has_auth = bolt_auth(auth) is not None
         self._database = database
         self._read_only = read_only
 
@@ -245,7 +247,7 @@ class CypherStore(CypherPrimitives):
         except SelfGraphError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise _translate_cypher_error(exc, self._uri, self._database) from exc
+            raise _translate_cypher_error(exc, self._uri, self._database, has_auth=self._has_auth) from exc
 
     async def _fetch(self, query: str | Query, params: Mapping[str, Any] | None) -> CypherResult:
         async with self._session() as session:
@@ -342,7 +344,7 @@ class CypherStore(CypherPrimitives):
                         await session.run(query)
                     break
                 except Exception as exc:  # noqa: BLE001
-                    err = _translate_cypher_error(exc, self._uri, self._database)
+                    err = _translate_cypher_error(exc, self._uri, self._database, has_auth=self._has_auth)
                     if isinstance(err, TransientError) and attempt < _INIT_RETRIES - 1:
                         await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
                         continue
@@ -440,7 +442,7 @@ class CypherStore(CypherPrimitives):
             except SelfGraphError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                raise _translate_cypher_error(exc, self._uri, self._database) from exc
+                raise _translate_cypher_error(exc, self._uri, self._database, has_auth=self._has_auth) from exc
             try:
                 writer = _CypherWriter(tx, self._uri, self._database, deadline)
                 yield writer
@@ -455,7 +457,7 @@ class CypherStore(CypherPrimitives):
                 except SelfGraphError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    raise _translate_cypher_error(exc, self._uri, self._database) from exc
+                    raise _translate_cypher_error(exc, self._uri, self._database, has_auth=self._has_auth) from exc
 
     async def close(self) -> None:
         """Close the driver and its connection pool; later calls fail with StoreError."""

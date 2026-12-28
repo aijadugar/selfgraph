@@ -11,8 +11,8 @@ import re
 import stat
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -229,7 +229,8 @@ _KEY_SETTINGS = ("llm_api_key", "llm_api_key_env")
 
 
 def settings_from_env(**overrides: object) -> GraphSettings:
-    """Read GraphSettings from SELFGRAPH_* env vars; overrides win when set, and a given LLM key skips both key vars.
+    """Read GraphSettings from SELFGRAPH_* env vars; overrides win when set, a given LLM key skips both key vars, and an
+    empty variable other than SELFGRAPH_URI and SELFGRAPH_NAMESPACE counts as unset.
 
     @param overrides (object): field values that take precedence over the environment.
     @return (GraphSettings): the resolved settings.
@@ -241,6 +242,8 @@ def settings_from_env(**overrides: object) -> GraphSettings:
         value = overrides.get(key)
         if value is None and not (keyed and key in _KEY_SETTINGS):
             value = os.environ.get(f"SELFGRAPH_{key.upper()}")
+            if value == "" and key not in ("uri", "namespace"):
+                value = None
         values[key] = value
     if values["namespace"] is None:
         values["namespace"] = "default"
@@ -274,6 +277,25 @@ def misspelt_env_text(name: str, meant: str) -> str:
     return f"{name} is not a selfgraph setting and is ignored{did_you_mean(meant)}"
 
 
+@contextmanager
+def naming_variable(given: Mapping[str, object], key: str | None = None, prefix: str = "") -> Iterator[None]:
+    """Name the SELFGRAPH_* variable a setting came from in an error about it, once.
+
+    @param given (Mapping[str, object]): the settings in use, by key.
+    @param key (str | None): the setting every error is about, or None for the one the error's field names.
+    @param prefix (str): what the variable has between SELFGRAPH_ and the setting.
+    @return (Iterator[None]): the context to check or use the settings in.
+    """
+    try:
+        yield
+    except SelfGraphError as exc:
+        exc.field = exc.field or key
+        name, value = f"SELFGRAPH_{prefix}{(key or exc.field or '').upper()}", given.get(key or exc.field or "")
+        if isinstance(value, str) and os.environ.get(name) == value and name not in str(exc):
+            exc.args = (f"{exc} (from {name})",)
+        raise
+
+
 def _stdin_utf8() -> str:
     """Read stdin as strict UTF-8, dropping a leading byte order mark, whatever error handler the locale chose.
 
@@ -289,10 +311,11 @@ def _stdin_utf8() -> str:
     return buffer.read().decode("utf-8-sig")
 
 
-def read_text(path: str) -> str:
+def read_text(path: str, field: str | None = None) -> str:
     """Read a UTF-8 text file, or stdin when the path is '-'. A leading byte order mark is dropped.
 
     @param path (str): the file path, or '-'.
+    @param field (str | None): the setting that names the file, when one does.
     @return (str): the text.
     """
     try:
@@ -302,10 +325,10 @@ def read_text(path: str) -> str:
     except UnicodeDecodeError as exc:
         raise ValidationError(
             f"cannot read {path!r}: not valid UTF-8; save the file as UTF-8 and try again",
-            field="path",
+            field=field or "path",
         ) from exc
     except OSError as exc:
-        raise ValidationError(f"cannot read {path!r}: {exc.strerror or exc}") from exc
+        raise ValidationError(f"cannot read {path!r}: {exc.strerror or exc}", field=field) from exc
 
 
 def _reject_constant(name: str) -> object:
@@ -365,7 +388,7 @@ def _json_setting(value: object, what: str) -> object:
         return value
     if value.lstrip().startswith("{"):
         return parse_json(value, f" in the inline {what}", what)
-    return read_json(value, what)
+    return parse_json(read_text(value, what), f" in {value!r}", what)
 
 
 _PATTERN_NAMES = re.compile(
@@ -1279,12 +1302,12 @@ async def migrate_graph(
                 field="uri",
             )
         reader: GraphStore | str = SQLiteStore(source) if sqlite else source if kind == "ladybug" else KuzuStore(source)
-        store = _build_store(into)
+        store = _open_store(into)
         uri = into.uri or getattr(store, "uri", None)
         to = to or (mask_uri(uri) if uri else f"bolt://127.0.0.1:{getattr(store, 'port', '')}")
         hint = (
-            "drop each there with selfgraph drop-namespace --yes and the same --store and --namespace, or copy into "
-            "another store"
+            "drop each there with selfgraph drop-namespace --yes and the same --store and --namespace, copy into "
+            "another store, or copy one into a new namespace with selfgraph export snapshot and import snapshot"
         )
         copied = await _copy_graph(reader, store, to, hint, only, shared=True, options=options)
         return {"from": source, "to": to, "namespaces": copied}
@@ -1554,15 +1577,23 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
             code="invalid_setting",
             field="llm_provider",
         )
-    return LLMConfig(
-        provider=provider,
-        model=settings.llm_model,
-        api_key=os.environ.get(settings.llm_api_key_env) if settings.llm_api_key_env else settings.llm_api_key,
-        base_url=settings.llm_base_url,
-        timeout=_llm_timeout(settings.llm_timeout),
-        concurrency=_llm_concurrency(settings.llm_concurrency),
-        max_tokens=_llm_max_tokens(settings.llm_max_tokens),
-    )
+    timeout = _llm_timeout(settings.llm_timeout)
+    concurrency = _llm_concurrency(settings.llm_concurrency)
+    max_tokens = _llm_max_tokens(settings.llm_max_tokens)
+    try:
+        return LLMConfig(
+            provider=provider,
+            model=settings.llm_model,
+            api_key=os.environ.get(settings.llm_api_key_env) if settings.llm_api_key_env else settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            timeout=timeout,
+            concurrency=concurrency,
+            max_tokens=max_tokens,
+        )
+    except ValidationError as exc:
+        named = "model" if exc.field == "provider" and not settings.llm_provider else exc.field
+        exc.field = f"llm_{named}" if named else None
+        raise
 
 
 def _keyed_llm(settings: GraphSettings) -> LLMConfig | None:
@@ -1590,6 +1621,16 @@ def _reporting(settings: GraphSettings) -> dict[str, Any]:
 
 
 def check_settings(settings: GraphSettings) -> GraphSettings:
+    """Validate every setting, naming the SELFGRAPH_* variable a bad value came from.
+
+    @param settings (GraphSettings): the resolved settings.
+    @return (GraphSettings): the settings with the schema, instructions, and prompts parsed.
+    """
+    with naming_variable(vars(settings)):
+        return _check_settings(settings)
+
+
+def _check_settings(settings: GraphSettings) -> GraphSettings:
     """Validate every setting without a store or LLM call, so a bad one fails before any command runs.
 
     The schema, instructions, and prompts are read (inline JSON, a file, or '-' for stdin) and validated here,
@@ -1654,7 +1695,9 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     redact = _redact_setting(settings.redact)
     telemetry = _reporting(settings)["telemetry"]
     telemetry_url(telemetry_enabled(telemetry), settings.telemetry_url)
-    tasks = check_llm_tasks(cast(LLMTasks | None, _json_setting(settings.llm_tasks, "llm_tasks")))
+    given = vars(settings)
+    with naming_variable(given, "llm_tasks"):
+        tasks = check_llm_tasks(cast(LLMTasks | None, _json_setting(settings.llm_tasks, "llm_tasks")))
     llm = _build_llm(settings)
     if llm is None and not tasks:
         level = settings.level or "balanced"
@@ -1666,12 +1709,15 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
             raise needs_llm("resolver 'llm'")
         if clamp("contradiction", settings.contradiction or preset["contradiction"], cap) == "llm":
             raise needs_llm("contradiction 'llm'")
-    schema = as_schema(cast(Schema | None, _json_setting(settings.schema, "schema")))
-    instructions = as_input(
-        ExtractionInstructions, _json_setting(settings.instructions, "instructions"), "instructions"
-    )
-    prompts = as_input(ExtractionPrompts, _json_setting(settings.prompts, "prompts"), "prompts")
-    check_prompts(prompts)
+    with naming_variable(given, "schema"):
+        schema = as_schema(cast(Schema | None, _json_setting(settings.schema, "schema")))
+    with naming_variable(given, "instructions"):
+        instructions = as_input(
+            ExtractionInstructions, _json_setting(settings.instructions, "instructions"), "instructions"
+        )
+    with naming_variable(given, "prompts"):
+        prompts = as_input(ExtractionPrompts, _json_setting(settings.prompts, "prompts"), "prompts")
+        check_prompts(prompts)
     return replace(
         settings,
         schema=schema,
@@ -1688,6 +1734,12 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     )
 
 
+def _open_store(settings: GraphSettings) -> GraphStore:
+    """Build the store the settings name. @return (GraphStore): the store; an error names the bad variable."""
+    with naming_variable(vars(settings)):
+        return _build_store(settings)
+
+
 def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> SelfGraph:
     """Construct a SelfGraph from settings, closing a store it opened when a later step fails; does not call initialize.
 
@@ -1698,7 +1750,7 @@ def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> Sel
     settings = check_settings(settings)
     settings = replace(settings, namespace=_active_namespace(settings), namespace_from=None)
     owned = store is None
-    store = _build_store(settings) if store is None else store
+    store = _open_store(settings) if store is None else store
     try:
         return SelfGraph(
             store=store,

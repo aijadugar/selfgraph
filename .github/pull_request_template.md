@@ -50,11 +50,13 @@ Closes #
 
 ### AI Assistance
 
-<!-- List any AI tools used to prepare this PR (model and reasoning effort), or write "None". Keep this section. -->
+<!--
+List any AI tools used to prepare this PR (model and reasoning effort), or write "None". Keep this section.
 
 | Model | Effort |
 |-------|--------|
 | GPT-6 Astra | High |
+-->
 
 ### Checklist
 

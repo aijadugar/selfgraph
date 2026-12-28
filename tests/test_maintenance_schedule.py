@@ -115,6 +115,12 @@ def test_server_schedule_reads_flags_then_environment(monkeypatch):
             srv._schedule(settings, "1h", prune)
     with pytest.raises(ValidationError, match="invalid maintenance_every: '0m'"):
         srv._schedule(settings, "0m", None)
+    monkeypatch.setenv("SELFGRAPH_MAINTENANCE_PRUNE", '{"orphan": true}')
+    with pytest.raises(ValidationError, match=r" \(from SELFGRAPH_MAINTENANCE_PRUNE\)$"):
+        srv._schedule(settings, None, None)
+    monkeypatch.setenv("SELFGRAPH_MAINTENANCE_EVERY", "0m")
+    with pytest.raises(ValidationError, match=r" \(from SELFGRAPH_MAINTENANCE_EVERY\)$"):
+        srv._schedule(settings, None, None)
 
 
 def test_server_maintenance_survives_a_failed_run_and_stops_on_shutdown(capsys, monkeypatch):

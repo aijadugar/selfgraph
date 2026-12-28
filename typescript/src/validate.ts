@@ -162,11 +162,14 @@ export function requireCleanJson(name: string, value: unknown, depth = 0, safeIn
  *
  * @param label (string): the field name for the error message.
  * @param value (unknown): the value to check.
+ * @param field (string | undefined): the argument at fault, for the error's field.
  */
-export function requireStr(label: string, value: unknown): asserts value is string {
-  if (typeof value !== "string") throw new ValidationError(`${label} must be a string, got ${typeName(value)}`);
-  if (isBlank(value)) throw new ValidationError(`${label} cannot be empty`);
-  requireNoControl(label, value);
+export function requireStr(label: string, value: unknown, field?: string): asserts value is string {
+  if (typeof value !== "string") {
+    throw new ValidationError(`${label} must be a string, got ${typeName(value)}`, { field });
+  }
+  if (isBlank(value)) throw new ValidationError(`${label} cannot be empty`, { field });
+  requireNoControl(label, value, field);
 }
 
 /**
@@ -188,8 +191,10 @@ export function requireArgStr(owner: string, field: string, value: unknown): ass
  * @param value (unknown): the namespace.
  */
 export function requireNamespace(value: unknown): asserts value is string {
-  requireStr("namespace", value);
-  if (value !== pyStrip(value)) throw new ValidationError("namespace cannot start or end with whitespace");
+  requireStr("namespace", value, "namespace");
+  if (value !== pyStrip(value)) {
+    throw new ValidationError("namespace cannot start or end with whitespace", { field: "namespace" });
+  }
 }
 
 /**
@@ -197,9 +202,12 @@ export function requireNamespace(value: unknown): asserts value is string {
  *
  * @param label (string): the field name for the error message.
  * @param value (string): the text to check.
+ * @param field (string | undefined): the argument at fault, for the error's field.
  */
-export function requireNoControl(label: string, value: string): void {
-  if (hasControl(value)) throw new ValidationError(`${label} cannot contain control or surrogate characters`);
+export function requireNoControl(label: string, value: string, field?: string): void {
+  if (hasControl(value)) {
+    throw new ValidationError(`${label} cannot contain control or surrogate characters`, { field });
+  }
 }
 
 /**

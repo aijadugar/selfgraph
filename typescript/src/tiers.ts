@@ -84,7 +84,7 @@ export const CEILINGS: Readonly<Record<Level, Readonly<Record<Capability, string
  */
 export function requireLevel(field: string, level: unknown): asserts level is Level {
   if (!(LEVELS as readonly unknown[]).includes(level)) {
-    throw new ValidationError(`${field} must be one of ${LEVELS.join(", ")}, got ${pyRepr(level)}`);
+    throw new ValidationError(`${field} must be one of ${LEVELS.join(", ")}, got ${pyRepr(level)}`, { field });
   }
 }
 

@@ -152,8 +152,15 @@ def extraction_models(
     @param tasks (LLMTasks): the task settings.
     @param fallback (LLMClient | None): the graph LLM.
     @param graph (LLMArg | None): the graph llm argument whose api_key and base_url task models inherit.
-    @return (dict): each pass model, or None for a disabled pass.
+    @return (dict): each pass model, or None for a disabled pass; raises ValidationError when every pass is disabled.
     """
+    if all(tasks.get(name, {}).get("enabled") is False for name in PASSES):
+        raise ValidationError(
+            f"llm_tasks disables every extraction pass, so LLM extraction would find nothing; enable one of "
+            f"{', '.join(PASSES)}, or set extraction to 'regex'",
+            code="invalid_setting",
+            field="llm_tasks",
+        )
     models = {}
     for name in PASSES:
         task = tasks.get(name, {})

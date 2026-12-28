@@ -588,7 +588,7 @@ def _require_mode(field: str, mode: object, modes: tuple[str, ...]) -> None:
     @param modes (tuple[str, ...]): the allowed modes, in the order the error lists them.
     """
     if mode not in modes:
-        raise ValidationError(f"{field} must be one of {', '.join(modes)}, got {mode!r}")
+        raise ValidationError(f"{field} must be one of {', '.join(modes)}, got {mode!r}", field=field)
 
 
 def require_schema_mode(mode: object) -> None:

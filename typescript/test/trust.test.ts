@@ -14,6 +14,7 @@ import {
   Neo4jStore,
   type Readiness,
   type Relation,
+  type RelationListOptions,
   SelfGraph,
   type SelfGraphOptions,
   StoreError,
@@ -479,7 +480,16 @@ function suite(spec: StoreSpec): void {
       ]);
       expect((await g.relations.list({ from_entity: "person:ann" })).items.map((r) => r.id)).toEqual([newer.id]);
       expect((await g.retrieve("Ann")).context).not.toContain("[conflict]");
-      await expect(g.relations.certify(old.id, { by: " " })).rejects.toThrow("certified_by must be a non-empty string");
+      for (const [given, field] of [
+        [{ by: " " }, "by"],
+        [{ by: null as never }, "by"],
+        [{ by: "hr", note: " " }, "note"],
+      ] as const) {
+        await expect(g.relations.certify(old.id, given)).rejects.toMatchObject({
+          field,
+          message: expect.stringMatching(new RegExp(`^${field} must be a non-empty string`)),
+        });
+      }
       await expect(g.relations.certify("relation:missing", { by: "hr" })).rejects.toThrow("does not exist");
     }
   });
@@ -849,6 +859,48 @@ function suite(spec: StoreSpec): void {
     expect((await g.entities.delete("company:globex")).warnings).toEqual([]);
   });
 
+  it("filters a relation list by certified and keeps a note with the mark", async () => {
+    const g = await employment();
+    const types = ["ADVISES", "FOUNDED", "OWNS", "WORKS_AT"];
+    const facts = types.map((type) => ({ ...worksAt("person:ann", "company:acme", 2024), type }));
+    const ids = (await g.insert.facts({ relations: facts })).relations.map((r) => r.id).sort();
+    for (const rid of [ids[1]!, ids[3]!])
+      await g.relations.certify(rid, { by: "hr", note: "Signed contract.\nPage 2." });
+    const before = new Date();
+    const same = await g.relations.certify(ids[1]!, { by: "hr" });
+    expect(same.certifications.map((c) => c.note)).toEqual(["Signed contract.\nPage 2."]);
+    const renewed = await g.relations.certify(ids[1]!, { by: "hr", note: "Checked again." });
+    expect(renewed.certifications.map((c) => c.note)).toEqual(["Signed contract.\nPage 2.", "Checked again."]);
+    await g.relations.uncertify(ids[3]!);
+
+    const listed = async (options: RelationListOptions) => {
+      const first = await g.relations.list({ limit: 1, ...options });
+      const cursor = first.next_cursor;
+      const rest = cursor === null ? [] : (await g.relations.list({ limit: 5, ...options, cursor })).items;
+      return [...first.items, ...rest].map((r) => r.id);
+    };
+    expect(await listed({ certified: true })).toEqual([ids[1]]);
+    expect(await listed({ certified: false })).toEqual([ids[0], ids[2], ids[3]]);
+    expect(await listed({ certified: true, include_invalidated: true })).toEqual([ids[1]]);
+    expect(await listed({ certified: true, known_at: before })).toEqual([ids[1], ids[3]]);
+    const every = [];
+    for await (const r of g.relations.iterate({ certified: true })) every.push(r.id);
+    expect(every).toEqual([ids[1]]);
+    const cursor = (await g.relations.list({ certified: false, limit: 1 })).next_cursor;
+    await expect(g.relations.list({ certified: true, cursor })).rejects.toThrow("was returned for other filters");
+    await expect(g.relations.list({ certified: "yes" as never })).rejects.toThrow("certified must be a boolean");
+  });
+
+  it("names who certified a relation a merge would change", async () => {
+    const g = await employment();
+    const rel = (await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2024)] })).relations[0]!;
+    await g.relations.certify(rel.id, { by: "ops" });
+    await g.entities.create("Ann Lee", "Person");
+    await expect(g.entities.merge("person:ann-lee", "person:ann")).rejects.toThrow(
+      `relation ${rel.id} is certified by 'ops', and merging 'person:ann' into 'person:ann-lee' would change it`,
+    );
+  });
+
   it("refuses to rename an endpoint of a certified relation", async () => {
     const g = await employment();
     const rel = (await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2024)] })).relations[0]!;
@@ -857,7 +909,7 @@ function suite(spec: StoreSpec): void {
       code: "relation_certified",
       field: "name",
       message: expect.stringContaining(
-        `relation ${rel.id} is certified, and renaming 'company:acme' to 'Globex Holdings' would change it`,
+        `relation ${rel.id} is certified by 'hr', and renaming 'company:acme' to 'Globex Holdings' would change it`,
       ),
     });
     await expect(
@@ -904,7 +956,7 @@ function suite(spec: StoreSpec): void {
     const mergeId = res.merges[0]!.id;
     const rid = res.relations[0]!.id;
     await g.relations.certify(rid, { by: "hr" });
-    await expect(g.entities.unmerge(mergeId)).rejects.toThrow(`relation ${rid} is certified`);
+    await expect(g.entities.unmerge(mergeId)).rejects.toThrow(`relation ${rid} is certified by 'hr', and unmerging`);
     await g.relations.uncertify(rid);
     const gone = await g.insert.text("ann KNOWS bob", { source_id: "hr", event_time: utc(2025), replace_source: true });
     expect(gone.source_diff!.retired).toEqual([rid]);
