@@ -179,8 +179,8 @@ class Preferences(Resource):
         None keeps a field; name it in clear to remove its value instead.
 
         This is a read-modify-write, serialized per preference on the transactional
-        backends (Neo4j, Memgraph). The auto-commit backends (HydraDB, Kuzu, FalkorDB) run one
-        write at a time per graph object, so concurrent updates in one process all apply;
+        backends (Neo4j, Memgraph). The auto-commit backends (HydraDB, Kuzu, LadybugDB, FalkorDB)
+        run one write at a time per graph object, so concurrent updates in one process all apply;
         writers in separate processes are not serialized there and can lose updates.
 
         @param id (str): the preference id.

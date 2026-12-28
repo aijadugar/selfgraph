@@ -44,6 +44,7 @@ const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>|\{(\w+):[^/]+\})$/;
 const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
 const UNTIL_QUERY = /^[^?#]*/;
+const CLOSER = /(?<=[^\s{;])(?<!->)(?<!\*\/)[ \t](?=\})/g;
 const DIRECTIVE = /^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)(?![A-Za-z0-9_])/;
 const USING = /^using[ \t\r\n]+((?:[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]*::[ \t\r\n]*)+([A-Za-z_][A-Za-z0-9_]*))[ \t\r\n]*;$/;
 const WS_RUN = new RegExp(`[${PY_WS_CLASS}]+`, "u");
@@ -106,8 +107,13 @@ function grammar(language: string): Promise<[Language, Query]> {
         ["call", t.calls],
         ["import", t.imports],
       ] as const) {
-        const keys = Object.keys(types ?? {});
-        if (keys.length) parts.push(`[${keys.map((node) => `(${node})`).join(" ")}] @${name}`);
+        const specs: Record<string, DeclarationSpec | CallSpec | ImportRule | null> = types ?? {};
+        const keys = Object.keys(specs).filter((node) => lang.idForNodeType(node, true));
+        const patterned = (node: string): string[] | undefined =>
+          (specs[node] as { patterns?: string[] } | null)?.patterns;
+        const plain = keys.filter((node) => patterned(node) === undefined);
+        if (plain.length) parts.push(`[${plain.map((node) => `(${node})`).join(" ")}] @${name}`);
+        for (const node of keys) parts.push(...(patterned(node) ?? []));
       }
       return [lang, new Query(lang, parts.join("\n"))] as [Language, Query];
     })();
@@ -459,8 +465,11 @@ function declaration(t: LanguageSpec, node: Node, text: Text): [string, string, 
     const headed = definitionHead(t, spec.head, node);
     if (headed === null) return null;
     [name, call] = headed;
-  } else if (spec.name !== undefined) name = node.childForFieldName(spec.name);
-  else if (spec.name_types !== undefined) name = firstOf(node, spec.name_types);
+  } else if (spec.name !== undefined) {
+    name = node;
+    for (const field of spec.name.split(".")) name = name?.childForFieldName(field) ?? null;
+    if (name?.type === "string") name = namedChildren(name)[0]!;
+  } else if (spec.name_types !== undefined) name = firstOf(node, spec.name_types);
   else name = identifier(node);
   return [kind, name !== null ? (spec.prefix ?? "") + text.node(name) : "", call];
 }
@@ -495,7 +504,8 @@ function callee(spec: CallSpec | null, node: Node, text: Text): string {
     const target = node.childForFieldName(spec.field);
     if (target === null || (spec.types !== undefined && !spec.types.includes(target.type))) return "";
     const name = text.node(target);
-    return spec.capitalized && !/^[A-Z]/.test(lastSegment(name)) ? "" : name;
+    const capitalized = spec.capitalized || (spec.element && target.type === "identifier");
+    return capitalized && !/^[A-Z]/.test(lastSegment(name)) ? "" : name;
   }
   if (spec !== null && spec.until !== undefined) {
     const mark = firstOf(node, [spec.until]);
@@ -843,7 +853,8 @@ function guarded(check: Node, text: Text): Span | null {
  */
 function describe(t: LanguageSpec, node: Node, text: Text): string {
   if (isCall(t, node)) {
-    const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
+    const spec = own(t.calls, node.type) ?? null;
+    const called = spec?.element ? "" : clean(callee(spec, node, text), LIMITS.callee);
     return called ? `call:${called}` : "";
   }
   if (node.type === "class") {
@@ -1244,7 +1255,20 @@ function routesOf(
 }
 
 /**
- * Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path.
+ * Whether a client call's options, captured as not readable, are an object literal or absent after all.
+ *
+ * @param name (string): the capture name.
+ * @param node (Node): the captured node.
+ * @return (boolean): true when the capture says nothing about the call.
+ */
+function isPlain(name: string, node: Node): boolean {
+  const opened = ["request.unknown", "request.dynamic", "request.opaque"].includes(name);
+  return opened && ["object", "null", "undefined"].includes(node.type);
+}
+
+/**
+ * Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path that nothing else in
+ * the call can change.
  *
  * @param found (Map<number, Map<string, Node>>): the client call captures, by the start of their verb.
  * @param text (Text): the file text.
@@ -1257,7 +1281,7 @@ function requestsOf(found: Map<number, Map<string, Node>>, text: Text): Request[
     const origin = ORIGIN.exec(url ?? "");
     let path = UNTIL_QUERY.exec(origin && url !== null ? url.slice(origin[0].length) : (url ?? ""))![0];
     if (origin && !path) path = "/";
-    if (url === null || !path.startsWith("/")) continue;
+    if (url === null || !path.startsWith("/") || caps.has("request.dynamic")) continue;
     const verb = caps.get("request.verb")!;
     let method = HTTP.verbs[text.node(verb)]!;
     if (caps.has("request.method")) {
@@ -1266,7 +1290,15 @@ function requestsOf(found: Map<number, Map<string, Node>>, text: Text): Request[
     }
     const [line, quote] = lineOf(text, verb);
     const at = text.span(verb).start;
-    out.push({ method: caps.has("request.unknown") ? "" : method, path, at, span: line, excerpt: quote });
+    out.push({
+      method: caps.has("request.unknown") ? "" : method,
+      path,
+      client: caps.has("request.client") ? text.node(caps.get("request.client")!) : "",
+      host: origin !== null || caps.has("request.opaque"),
+      at,
+      span: line,
+      excerpt: quote,
+    });
   }
   return out;
 }
@@ -1362,7 +1394,8 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     const verb = one("request.verb");
     if (verb !== null) {
       const entry = requests.get(verb.startIndex) ?? new Map<string, Node>();
-      for (const [key, nodes] of caps) if (key.startsWith("request.")) entry.set(key, nodes[0]!);
+      for (const [key, nodes] of caps)
+        if (key.startsWith("request.") && !isPlain(key, nodes[0]!)) entry.set(key, nodes[0]!);
       requests.set(verb.startIndex, entry);
       continue;
     }
@@ -1581,6 +1614,20 @@ function masked(t: LanguageSpec, text: string): string {
 }
 
 /**
+ * Put a ";" in place of the space before each brace that closes a one-line body, for a grammar that needs it.
+ *
+ * @param t (LanguageSpec): the language tables, whose "closers" patterns match the lines with such bodies.
+ * @param text (string): the file text.
+ * @return (string): the text, with the same offsets.
+ */
+function closed(t: LanguageSpec, text: string): string {
+  for (const pattern of t.closers ?? []) {
+    text = text.replace(new RegExp(pattern, "g"), (line) => line.replace(CLOSER, ";"));
+  }
+  return text;
+}
+
+/**
  * Keep only the first branch of each conditional directive block, blanking the directives and the other branches.
  *
  * @param text (string): the file text.
@@ -1651,7 +1698,9 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
   const text = new Text(source.text);
   const parser: Parser = new ParserClass();
   parser.setLanguage(lang);
-  const tree = parser.parse(masked(t, source.text));
+  const readable = masked(t, source.text);
+  const tree = parser.parse(readable);
+  let retried: typeof tree = null;
   try {
     if (tree === null) throw new Error("the parser returned no tree");
     const model: FileModel = {
@@ -1669,8 +1718,17 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       notices: [],
       id: "",
     };
-    const root = tree.rootNode;
-    if (root.hasError) model.notices.push(...syntaxErrors(root, source.source_id));
+    let root = tree.rootNode;
+    if (root.hasError) {
+      model.notices = syntaxErrors(root, source.source_id);
+      const text = closed(t, readable);
+      retried = text !== readable ? parser.parse(text) : null;
+      const left = retried !== null ? syntaxErrors(retried.rootNode, source.source_id) : model.notices;
+      if (retried !== null && left.length < model.notices.length) {
+        root = retried.rootNode;
+        model.notices = left;
+      }
+    }
     const roles = new Map<number, [Node, Set<string>]>();
     for (const capture of query.captures(root)) {
       let entry = roles.get(capture.node.id);
@@ -1733,6 +1791,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
             signature: head(body.split("\n", 1)[0]!.replace(TRAILING_WS, ""), LIMITS.signature),
             excerpt: head(body, LIMITS.declaration),
             stub: isStub(t, node, text),
+            exported: typeof spec === "object" && spec.patterns !== undefined,
             id: "",
           });
           if (kind === "class") {
@@ -1777,6 +1836,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
     return model;
   } finally {
     tree?.delete();
+    retried?.delete();
     parser.delete();
   }
 }

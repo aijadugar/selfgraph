@@ -13,7 +13,7 @@
 
 - **Text in, graph out.** Extract entities and relations with any LLM through the AI SDK, or without one.
 - **Any graph database.** HydraDB (the default, a local node per project), embedded SQLite, Neo4j, Memgraph, FalkorDB, or embedded Kuzu, behind one API.
-- **History built in.** Every change is versioned, newer facts can retire older ones, and you can read the graph as of any past time.
+- **History built in.** Relation and preference changes are versioned, newer facts can retire older ones, and you can read the graph as of any past time. A changed entity name, alias, or external id keeps no history.
 - **No vector store.** Retrieval walks the graph from keyword matches and returns the source passages.
 - **Same graph as Python.** Both SDKs derive the same ids and storage, so either can read what the other wrote.
 
@@ -32,14 +32,17 @@ Each store needs this package next to `@hydradb/selfgraph`:
 | Store | Package to install |
 |-------|--------------------|
 | `SQLiteStore` | none; **requires Node 22.13+** (built-in `node:sqlite`) |
-| `HydraDBStore` (the default), `Neo4jStore`, `CypherStore` (Memgraph) | none; `neo4j-driver` is a dependency |
+| `HydraDBStore` (the default), `HydraDBCloudStore`, `Neo4jStore`, `CypherStore` (Memgraph) | none; `neo4j-driver` is a dependency |
 | `KuzuStore` | `kuzu` |
+| `LadybugStore` | `@ladybugdb/core` |
 | `FalkorDBStore` | `falkordb` |
 | `PgHydraDBStore` | `pg` |
 
 ## Quickstart
 
 The examples use top-level `await`, so run them as an ES module: set `"type": "module"` in `package.json` or name the file `.mts`.
+
+The type declarations reference `Symbol.asyncDispose`. With `skipLibCheck: false`, or to use `await using` in your code, use `@types/node` 20 or newer, or add `"esnext.disposable"` to `lib` in `tsconfig.json`.
 
 Start with `SelfGraph` and a store such as `SQLiteStore`, `HydraDBStore`, or `Neo4jStore`.
 Use `Schema` to define entity and relation types and `Extraction` to describe structured facts.
@@ -135,7 +138,7 @@ The CLI and MCP server match the Python ones. Stdio MCP clients do not pass your
 
 ## Documentation
 
-The [documentation index](https://github.com/hydra-db/selfgraph/blob/main/docs/index.md) links to concepts, tutorial chapters with TypeScript examples, and reference. The [TypeScript reference](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md) covers SDK differences and development commands.
+The [documentation index](https://github.com/hydra-db/selfgraph/blob/main/docs/index.md) links to concepts, tutorial chapters with TypeScript examples, and reference. The [TypeScript reference](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md) covers SDK differences and development commands. Runnable scripts are in [examples](https://github.com/hydra-db/selfgraph/tree/main/typescript/examples).
 
 ## License
 

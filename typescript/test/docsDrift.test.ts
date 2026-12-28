@@ -124,9 +124,9 @@ it("lists every example in the examples README", () => {
   const readme = read("examples/README.md");
   const files = [
     ...readdirSync(new URL("../../examples", import.meta.url)).filter((f) => f.endsWith(".py")),
-    ...readdirSync(new URL("../examples", import.meta.url)).filter((f) => f.endsWith(".mjs")),
+    ...readdirSync(new URL("../examples", import.meta.url)).filter((f) => /\.(mjs|ts)$/.test(f)),
   ];
-  expect(files.length).toBeGreaterThan(0);
+  expect(files.some((f) => f.endsWith(".ts"))).toBe(true);
   expect(files.filter((f) => !readme.includes(`\`${f}\``)).sort()).toEqual([]);
 });
 

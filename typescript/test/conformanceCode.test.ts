@@ -32,7 +32,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       };
       expect(fromTs).toEqual(py("code_endpoints", "kuzu", uniqueNs("conf_endpoints_py")));
       expect(fromTs.relations.filter((r) => r[2] === "EXPOSES").length).toBe(18);
-      expect(fromTs.relations.filter((r) => r[2] === "REQUESTS").length).toBe(9);
+      expect(fromTs.relations.filter((r) => r[2] === "REQUESTS").length).toBe(31);
     },
   );
 

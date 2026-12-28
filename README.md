@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/hydra-db/selfgraph/main/assets/logo.png" alt="SelfGraph" width="92" />
+  <img src="https://raw.githubusercontent.com/hydra-db/selfgraph/main/assets/logo.png" alt="" width="92" />
 </p>
 
 <h1 align="center">SelfGraph</h1>
@@ -284,7 +284,7 @@ Then restart the agent. In a virtual environment, use `pip install -U "selfgraph
 
 ## Documentation
 
-[Agent guide](https://github.com/hydra-db/selfgraph/blob/main/docs/agents.md), [quickstart](https://github.com/hydra-db/selfgraph/blob/main/docs/quickstart.md), [tutorial](https://github.com/hydra-db/selfgraph/blob/main/docs/tutorial/index.md), [CLI](https://github.com/hydra-db/selfgraph/blob/main/docs/cli.md), [answering safely](https://github.com/hydra-db/selfgraph/blob/main/docs/trust.md), [errors](https://github.com/hydra-db/selfgraph/blob/main/docs/errors.md), [code](https://github.com/hydra-db/selfgraph/blob/main/docs/code.md), [preferences](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md#preferences), and [reference](https://github.com/hydra-db/selfgraph/blob/main/docs/reference/index.md).
+[Agent guide](https://github.com/hydra-db/selfgraph/blob/main/docs/agents.md), [quickstart](https://github.com/hydra-db/selfgraph/blob/main/docs/quickstart.md), [tutorial](https://github.com/hydra-db/selfgraph/blob/main/docs/tutorial/index.md), [examples](https://github.com/hydra-db/selfgraph/tree/main/examples), [CLI](https://github.com/hydra-db/selfgraph/blob/main/docs/cli.md), [answering safely](https://github.com/hydra-db/selfgraph/blob/main/docs/trust.md), [errors](https://github.com/hydra-db/selfgraph/blob/main/docs/errors.md), [code](https://github.com/hydra-db/selfgraph/blob/main/docs/code.md), [preferences](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md#preferences), and [reference](https://github.com/hydra-db/selfgraph/blob/main/docs/reference/index.md).
 
 ## Telemetry
 

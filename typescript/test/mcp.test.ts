@@ -830,6 +830,10 @@ describe("MCP tools over Kuzu", () => {
     expect(found.hits.map((h) => h.id)).toEqual(["function:billing.chargecard"]);
   });
 
+  it("names SQLite with the stores that roll a failed insert_facts batch back", () => {
+    expect(mcpTool("insert_facts").description).toContain("atomic on transactional backends (SQLite, Neo4j, Memgraph)");
+  });
+
   it("skips a decision in search, and the search description points to retrieve", async () => {
     await configure({ namespace: "mcp_search_decision" });
     await mcpOk("insert_facts", { facts: { decisions: [{ title: "Use Postgres for billing" }] } });

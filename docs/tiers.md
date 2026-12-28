@@ -180,4 +180,6 @@ it in `invalidated_by`.
 | Cost cap | `--max-tier` | `SELFGRAPH_MAX_TIER` |
 
 The MCP server reads the same settings. The CLI and MCP server take no
-`embedder`, so `embeddings` seeding and reranking are SDK-only.
+`embedder` object, but a `seeds` or `rerank` task with a `model` in
+[`--llm-tasks`](#model-backed-tasks) or `SELFGRAPH_LLM_TASKS` gives them
+`embeddings` seeding and reranking.

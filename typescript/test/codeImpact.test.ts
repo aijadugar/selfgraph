@@ -358,6 +358,34 @@ describe("code impact from the CLI and MCP", () => {
     expect(bad.err).toContain("max_depth must be >= 1, got 0");
   });
 
+  it("prints short entities and one page unless --full-result", () => {
+    const names = Array.from({ length: 60 }, (_, i) => `f${String(i).padStart(2, "0")}`);
+    const facts = {
+      entities: [
+        { type: "Function", name: "x" },
+        ...names.map((name, i) => ({ type: "Function", name, properties: { path: "m.py", line: i } })),
+      ],
+      relations: names.map((name) => ({ from_entity: `function:${name}`, type: "CALLS", to_entity: "function:x" })),
+    };
+    expect(cli(["insert", "facts", "-"], JSON.stringify(facts)).code).toBe(0);
+    type Short = { id: string; name: string; type: string; path: string | null; line: number | null };
+    type Bounded = {
+      start: Short;
+      reached: { entity: Short; distance: number; via: Record<string, unknown> }[];
+      counts?: { reached: number };
+      truncated: boolean;
+    };
+    const out = cli(["code", "impact", "function:x"]).out as Bounded;
+    expect([out.reached.length, out.counts, out.truncated]).toEqual([50, { reached: 60 }, true]);
+    const first = out.reached[0]!;
+    expect(first.entity).toEqual({ id: "function:f00", name: "f00", type: "Function", path: "m.py", line: 0 });
+    expect([first.distance, Object.keys(first.via).sort()]).toEqual([1, ["id", "type"]]);
+    expect(out.start).toEqual({ id: "function:x", name: "x", type: "Function", path: null, line: null });
+    const full = cli(["code", "impact", "function:x", "--full-result"]).out as Bounded;
+    expect([full.reached.length, full.truncated, "counts" in full]).toEqual([60, false, false]);
+    expect(full.reached[0]!.via.to_entity).toBe("function:x");
+  });
+
   it("serves code_impact as a read-only tool", async () => {
     await configure({
       ...DEFAULT_SETTINGS,

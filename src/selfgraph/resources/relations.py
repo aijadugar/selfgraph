@@ -304,7 +304,7 @@ class Relations(Resource):
 
         Every relation is read and every change checked before anything is written, so a missing relation or an
         invalid change leaves the batch unwritten. Each id may appear once. On the auto-commit backends (HydraDB,
-        Kuzu, FalkorDB) a store failure partway through the writes can leave earlier batches written.
+        Kuzu, LadybugDB, FalkorDB) a store failure partway through the writes can leave earlier batches written.
 
         @param updates (list[Mapping[str, Any]]): each relation's id with the options update takes
             (set_properties, remove_properties, event_time, evidence).

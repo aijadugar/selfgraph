@@ -75,6 +75,13 @@ def test_neighbors_render_as_mermaid_and_dot_in_id_order_with_the_start_marked()
     assert neighbors_dot(near) == NEAR_DOT
 
 
+def test_a_cut_walk_is_marked_in_both_formats():
+    near = run(graph().neighbors("person:ada")).model_copy(update={"truncated": True})
+    cut = "truncated: the walk was cut short, so some nodes and relations are missing"
+    assert neighbors_mermaid(near).splitlines()[1] == f"    %% {cut}"
+    assert neighbors_dot(near).splitlines()[1] == f"    // {cut}"
+
+
 def test_a_path_renders_its_steps_with_the_start_and_end_marked():
     g = graph()
     path = run(g.find_path("person:bob", "machine:engine"))

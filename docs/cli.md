@@ -11,6 +11,20 @@ selfgraph retrieve "who works at Acme" --context-only
 selfgraph entity list --type Company
 ```
 
+`graph.json` holds [facts](inserting.md#from-facts), for example:
+
+```json
+{
+  "entities": [
+    {"id": "person:jane", "type": "Person", "name": "Jane Doe"},
+    {"id": "company:acme", "type": "Company", "name": "Acme"}
+  ],
+  "relations": [
+    {"from_entity": "person:jane", "type": "WORKS_AT", "to_entity": "company:acme"}
+  ]
+}
+```
+
 With no `--store` and no `--uri`, it uses
 [a local HydraDB node per project](backends.md#the-local-hydradb-node), which it
 starts with `graph-node` or Docker. For a single file instead, pass
@@ -181,7 +195,7 @@ last line break.
 | `export snapshot [FILE]` | Writes every stored row of the namespace, history and timestamps included, as JSONL to `FILE`, or to stdout without one or for `-`, so `export snapshot - \| gzip > backup.gz` works ([Snapshot backup and restore](retrieval.md#snapshot-backup-and-restore)). With `FILE`, it prints the file and the node and edge counts. |
 | `import snapshot FILE` | Restores a snapshot from `FILE`, or `-` for stdin, into the active namespace, which must hold no data, and prints the node and edge counts. A file that lacks its closing `end` row, or whose counts differ, fails before anything is written. |
 | `drop-namespace --yes [--confirm NAME]` | Deletes everything the active namespace stores, history, tombstones, and stored schema included, and prints the namespace, the nodes deleted, and the counts by kind ([Dropping a namespace](retrieval.md#dropping-a-namespace)). `--yes` is required unless `--dry-run`, which prints the counts and deletes nothing. `--confirm NAME` must match the active namespace; without it, on a terminal, the command asks for the name. |
-| `migrate [--from FILE] [--to FILE] [--to-store ladybug]` | Copies every namespace of a Kuzu or SQLite file into this project's [local HydraDB node](backends.md#the-local-hydradb-node) through [snapshots](retrieval.md#snapshot-backup-and-restore), history and timestamps included, and prints the source path, the node's URI, and the node and edge counts of each namespace. The source defaults to this project's [SQLite file, else its Kuzu file, else `~/.selfgraph/default.kuzu`](backends.md#switching-from-kuzu-or-sqlite); name another file with `--from`. With `--store` (or `SELFGRAPH_STORE`) set, it copies into that store at `--uri`, `--auth`, and `--database` instead, only the namespace `--namespace` (or `SELFGRAPH_NAMESPACE`) names when one is set, refuses only the namespaces it would copy that the store already holds, refuses a store file that is the source file, writes no `migrated` mark, and fails with `invalid_argument` when `--to` or `--to-store` is also given ([Moving to a server store](backends.md#moving-to-a-server-store)). It refuses a node where a namespace holds data, deletion records included, and names those namespaces for `drop-namespace`, or for `export snapshot` and `import snapshot` to copy one into a new namespace; a copy that fails or is stopped with Ctrl-C drops the namespaces it wrote; and it marks the project migrated once every namespace copied, so the default store becomes HydraDB. `--to` copies into a new or empty SQLite file instead: it copies into a `.migrating` file beside it and renames it over the target only when the copy succeeds, so a failed copy leaves the target as it was, and it refuses a target that already holds data. `--to-store ladybug` copies the same way into a new or empty [LadybugDB](backends.md#ladybugdb) file, `--to` or else this project's `.ladybug` file. A source namespace that holds only deletion records is skipped with a note on stderr. The source file is left as it was. |
+| `migrate [--from FILE] [--to FILE] [--to-store ladybug]` | Copies every namespace of a Kuzu or SQLite file into this project's [local HydraDB node](backends.md#the-local-hydradb-node), or another store, history included. See [`migrate`](#migrate). |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store, and exits 1 when the report is not `ok`. |
@@ -352,6 +366,9 @@ selfgraph path person:ann company:globex --relation-type WORKS_AT --relation-typ
 selfgraph neighbors company:acme --depth 2 --format dot | dot -Tsvg > acme.svg
 ```
 
+The `dot` command comes from [Graphviz](https://graphviz.org), which you
+install yourself.
+
 A diagram has one node per entity, labelled `name (type)`, and one edge per
 relation walked, labelled with its type and pointing from `from_entity` to
 `to_entity` as stored. Nodes are `n0`, `n1`, and so on in entity id order, and
@@ -487,7 +504,20 @@ Runs [`graph.code.index`](code.md) on one directory or remote git URL, or up to
 eight roots that form one graph, and prints JSON, with each warning on stderr.
 Retirements print one line per file that retired relations, with their count,
 and the JSON `totals` counts files by status, entities, relations, and
-retirements for the run.
+retirements for the run. The JSON is bounded as `sync` bounds it: changed files
+come first, `files`, `skipped`, `notices`, and `warnings` hold the first 50
+entries, each file's `source_diff` the first 50 ids of each list with their
+full length in the file's `counts`, the top-level `counts` has the full length of
+each list, and `truncated` is true when one was cut. `--full-result` prints
+everything. Text output is not cut: it has a line for every changed file.
+
+It skips hidden folders, dependency folders, and what `.gitignore` and
+`.selfgraphignore` files exclude, as in [limits and exclusions](code.md#limits-and-exclusions).
+Tests are indexed like other code. To leave them out, pass ignore patterns:
+
+```bash
+selfgraph code index . --ignore 'tests/' --ignore '*_test.go' --ignore '*.test.ts'
+```
 For example, `selfgraph code index https://example.test/team/app.git --ref v1`.
 Remote roots fetch a fresh shallow checkout and clean it up after indexing.
 `--watch` requires local roots; remote roots fail with `invalid_argument`.
@@ -503,6 +533,7 @@ local repository URL sources for containment before any fetch.
 | `--limit-files`, `--limit-file-bytes`, `--limit-total-bytes`, `--limit-entries`, `--limit-entities`, `--limit-relations N` | see [limits](code.md#limits-and-exclusions) | Change one bound of the run. |
 | `--watch` | | Keep polling and index again when a file changes, until interrupted. |
 | `--watch-interval SECONDS` | 2 seconds | Seconds between `--watch` polls; requires `--watch`. |
+| `--full-result` | | Print every file and source diff in the JSON instead of the first 50 of each list and their counts. |
 
 With `--watch`, it indexes once, then checks the modification time and size of
 each file under the roots, outside hidden and dependency folders, every
@@ -521,7 +552,12 @@ selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact function:sr
 
 Runs [`graph.code.impact`](code.md#impact) and prints the result as JSON: the
 start, each entity reached with its `distance` and the `via` relation that
-first reached it, and `truncated`.
+first reached it, and `truncated`. Each entity is printed as its `id`, `name`,
+`type`, `path`, and `line`, each `via` as its `id` and `type`, and each list
+holds the first 50 entries. `counts` has the full length of `reached`, and with
+`--diff` or `--since` of `changed`, `deleted`, and `notices`. `truncated` is
+also true when the 50 cut a list.
+`--full-result` prints every record in full.
 
 ```bash
 selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact --diff main...HEAD
@@ -542,9 +578,10 @@ declarations the range changes. Give one of an id, `--diff`, or `--since`.
 | `--tests` | | Print only what is in test code. See [Tests that reach a symbol](code.md#tests-that-reach-a-symbol). |
 | `--depth N` | none | Most hops. Without it the walk goes on until nothing new is reached. |
 | `--relation-type TYPE` | `CALLS`, `CONSTRUCTS` | Follow this relation type instead, repeatable. `--type` is a deprecated alias that prints a warning. |
-| `--limit N` | 500 | Most entities to print. `truncated` is true when more were reachable. |
+| `--limit N` | 500 | Most entities to reach. `truncated` is true when more were reachable. Without `--full-result`, the first 50 are printed. |
 | `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
 | `--at-commit SHA` | | Walk the graph as indexed at this git commit, or its nearest indexed ancestor. See [Reading at a commit](code.md#reading-at-a-commit). |
+| `--full-result` | | Print every entity and relation in full. Without it, each list is cut to its first 50 entries and each entity to its id, name, type, path, and line. |
 
 ### `code commits`
 
@@ -622,6 +659,40 @@ repository, run install again.
   TypeScript writes the absolute paths of the Node and the `selfgraph` script
   that ran the install, so it runs that copy with its grammars, never downloads
   one, and never runs a copy that a checked out branch puts in `node_modules`.
+
+### `migrate`
+
+`migrate [--from FILE] [--to FILE] [--to-store ladybug]` copies every namespace
+of a Kuzu or SQLite file into this project's [local HydraDB
+node](backends.md#the-local-hydradb-node) through
+[snapshots](retrieval.md#snapshot-backup-and-restore), history and timestamps
+included, and prints the source path, the node's URI, and the node and edge
+counts of each namespace.
+
+- The source defaults to this project's [SQLite file, else its Kuzu file, else
+  `~/.selfgraph/default.kuzu`](backends.md#switching-from-kuzu-or-sqlite); name
+  another file with `--from`. The source file is left as it was.
+- It refuses a node where a namespace holds data, deletion records included,
+  and names those namespaces for `drop-namespace`, or for `export snapshot` and
+  `import snapshot` to copy one into a new namespace. A copy that fails or is
+  stopped with Ctrl-C drops the namespaces it wrote. It marks the project
+  migrated once every namespace copied, so the default store becomes HydraDB.
+- A source namespace that holds only deletion records is skipped with a note on
+  stderr.
+- With `--store` (or `SELFGRAPH_STORE`) set, it copies into that store at
+  `--uri`, `--auth`, and `--database` instead, only the namespace `--namespace`
+  (or `SELFGRAPH_NAMESPACE`) names when one is set. It refuses only the
+  namespaces it would copy that the store already holds, refuses a store file
+  that is the source file, writes no `migrated` mark, and fails with
+  `invalid_argument` when `--to` or `--to-store` is also given ([Moving to a
+  server store](backends.md#moving-to-a-server-store)).
+- `--to` copies into a new or empty SQLite file instead: it copies into a
+  `.migrating` file beside it and renames it over the target only when the copy
+  succeeds, so a failed copy leaves the target as it was, and it refuses a
+  target that already holds data.
+- `--to-store ladybug` copies the same way into a new or empty
+  [LadybugDB](backends.md#ladybugdb) file, `--to` or else this project's
+  `.ladybug` file.
 
 ### `query`
 
@@ -771,7 +842,7 @@ methods (`runCypher`) and options in a trailing object
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
 | `relations.certify(id, by=, note=)`, `uncertify(id)` | `relation certify ID --by NAME --note TEXT`, `relation uncertify ID` | `certify_relation` `id`, `by`, `note`; `uncertify_relation` |
 | `readiness()`, `check_answerable(question, terms=)` | `readiness`, `check-answerable QUESTION --term T` | `check_readiness`, `check_answerable` |
-| `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
+| `retrieve(..., numbered=True)`, `check_citations(answer, evidence)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
 | `insert.sync(sources, remove_missing=, folder=, path=, chunking=, chunk_size=, chunk_overlap=, force=)` | `sync DIR --remove-missing --chunking --chunk-size --chunk-overlap --force --full-result` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]`, `[full_result]` (reads the files, `directory` is the folder) |

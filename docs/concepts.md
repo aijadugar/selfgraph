@@ -46,6 +46,21 @@ A **certified** relation version is one a person verified. SelfGraph records
 who certified it and when. Certification protects the version from automatic
 retirement by supersede. A certified schema term is a reviewed definition.
 
+## Human languages
+
+The paths that need no LLM read text by rules, and some rules know only some
+languages. An LLM extracts names in any language it reads; matching follows
+these rules either way.
+
+| Step | Works for | Limits |
+|------|-----------|--------|
+| Name extraction by the [regex pass](inserting.md#without-an-llm) | Scripts with capital letters, such as Latin, Greek, and Cyrillic | No names in Chinese, Japanese, Arabic, Hindi, or other scripts without capitals, with a `caseless_script` warning. The openers it drops, such as `However` or `Today`, and the weekday and month names it skips are English. |
+| Word splitting | Words between spaces and punctuation | Chinese, Japanese, Korean, Thai, Lao, Khmer, and Burmese have no spaces: [search](retrieval.md#search) matches them by character pairs, and [`check_answerable`](trust.md#languages-without-spaces) splits them at stored names and question words. |
+| Stop words | English | Words such as `the`, `where`, and `tell` are dropped from questions. Function words of other languages stay terms. |
+| Plural folding | English endings only | `customers` matches `customer` and `addresses` matches `address`. A final `s` is dropped in any language, so `Hans` also matches `Han`, and other plurals, such as German `Häuser`, do not match their singular. |
+| Accents | Latin letters | `cafe` matches `Café`. Other scripts keep their marks, so Cyrillic `мой` and `мои` differ. |
+| Dates in [`check_answerable`](trust.md#how-a-question-becomes-terms) | English month and weekday names, and numbers | A month name in another language is an ordinary term. |
+
 Continue with the [tutorial](tutorial/index.md). The reference describes
 [retrieval](retrieval.md), [contradictions](schema.md#contradictions), and
 [certification](trust.md#certification).

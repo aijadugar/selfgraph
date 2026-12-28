@@ -263,3 +263,13 @@ To add a question, add `{"id", "kind", "question", "answer"}` to
 |-------------------|-----------|--------|-------|------|---------------------|--------|
 | `graph` | 38 | 3 | 1 | 34 | 0.03 | [-0.02, 0.09] |
 | `extracted` | 38 | 2 | 3 | 33 | -0.02 | [-0.06, 0.03] |
+
+`graph` and `extracted` used about four times the input tokens of `baseline`
+(7.3 and 7.9 million against 1.8 million). Most of that is the graph tool
+definitions, which go with every model call. The 29 read-only tools of this run
+take about 6,900 tokens as JSON (counted with tiktoken `cl100k_base`, so only
+close to the model's own count). A run makes one model call per round of tool
+calls plus one for the answer, so `graph` made at most 987 calls (873 tool calls
+and 114 answers). At that count the definitions add up to about 6.8 million
+tokens, more than the 5.5 million difference, so they can explain most or all
+of it.

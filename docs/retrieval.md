@@ -19,7 +19,7 @@ print(result.context)
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. A decision is collected when the walk keeps one of its step relations or reaches its actor, outcome, or an alternative entity, at most `max_nodes` of them through entities alone. Decisions come nearest first, by the closest of their actor, outcome, alternatives, and step endpoints, then by id. |
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
 | `context_records` | The ordered, complete context records as `{kind, id, text, labels, n, source_id, source_version, source_ids, metadata, start_offset, end_offset, score}`. Passage IDs are chunk IDs and `n` is null when unnumbered. `score` is the [rerank](#reranking) score when a rerank tier ran, else null. See [citing the context](#citing-the-context) for the source fields. |
-| `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
+| `hubs` | The ids of the hubs the walk reached, as strings: entities with 50 or more current relations. |
 | `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not, and each subject of collected preferences whose key holds more than one value with the same stance. See [conflicting facts](#conflicting-facts). |
 | `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, labels, source_id, source_version, source_ids, metadata, start_offset, end_offset}`. See [citing the context](#citing-the-context). |
 | `similar` | Only with `reason="empty_graph"` and a match: the namespaces holding data whose names differ from this one only by case or by `-`, `_`, `.`, and spaces, in name order. |
@@ -42,7 +42,8 @@ entities did not match the query returns `reason="no_seeds_matched"`.
 visibility and context limits. `search` also returns a nullable `reason`: it uses
 `empty_graph` for an empty namespace and `no_matches` when its filters or query
 match no hits. A namespace with only sources or decisions is populated.
-### Entity references in result items
+
+## Entity references in result items
 
 Use `item.entity` on `RetrievalSeed`, `SearchHit`, `Neighbor`, `EntityMatch`, and
 `PathStep`. Seeds returned by `retrieve` carry the full entity. A manually
@@ -235,7 +236,7 @@ await graph.retrieve(
     depth=3,             # hops from each seed
     k=20,                # seed entities
     max_nodes=200,       # entities to collect
-    budget_tokens=3000,  # size cap on the context
+    budget_tokens=3000,  # most tokens in the context
     as_of=None,          # read the graph at this time
     known_at=None,       # read only what the graph held at this time
     seeds=None,          # "bm25", "synonyms", or "embeddings"; default by level
@@ -250,7 +251,16 @@ await graph.retrieve(
 `query` and `entity_ids` are mutually exclusive. Supply exactly one.
 Passing both or neither raises `ValidationError`, as does an empty `query`
 (`query cannot be empty`), a negative `depth`, a `k`, `max_nodes`, or
-`budget_tokens` below 1, or a `diversity` outside 0 to 1.
+`budget_tokens` below 1, a whole-number `numbered` below 1 (`numbered=0`), or a
+`diversity` outside 0 to 1.
+
+"Default by level" is the value in [what each level picks](tiers.md#what-each-level-picks)
+for the graph's level.
+
+`budget_tokens` counts `cl100k_base` tokens when the `tokenizer` extra
+(tiktoken) is installed, and one token per four characters otherwise. TypeScript
+uses js-tiktoken the same way, and `setTokenizer(encoder)` there sets another
+counter. Python has no such call: it always uses `cl100k_base` or the estimate.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -1016,8 +1026,11 @@ for moving a namespace to another store.
 - It keeps what `export_facts` leaves out: retired relation versions, sources,
   source versions and their passages, evidence, merge records, profiles, and
   decisions, with every stored timestamp and id.
-- `import_snapshot` writes the rows as stored, in one transaction, without
-  extraction, merging, or schema checks. The namespace must hold no data, and
+- `import_snapshot` writes the rows as stored, without extraction, merging, or
+  schema checks. SQLite, Neo4j, and Memgraph write them in one transaction. On
+  HydraDB, Kuzu, LadybugDB, and FalkorDB a write that fails partway leaves the
+  rows it already wrote, as [backends](backends.md#concurrency) describes; drop
+  the namespace before you import again. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
   node rows in the same snapshot, or nothing is written.
 - Edge keys (`EdgeKey` nodes, Kuzu table `E`) and entity keys (`EntityKey`
@@ -1060,8 +1073,9 @@ nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
 Other namespaces are untouched. `SyncSelfGraph` has the same method.
 
 The transactional stores drop the namespace in one transaction. On the
-auto-commit backends (HydraDB, Kuzu, FalkorDB) a store failure partway through
-can leave part of the namespace stored; run the drop again to finish it.
+auto-commit backends (HydraDB, Kuzu, LadybugDB, FalkorDB) a store failure
+partway through can leave part of the namespace stored; run the drop again to
+finish it.
 
 The graph keeps the schema it holds, passed or stored, and stores it again on
 its next write. So does any other graph still open on the namespace, such as a

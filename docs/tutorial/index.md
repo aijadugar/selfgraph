@@ -167,6 +167,10 @@ Developer
 - [Python file](../../examples/read_at_time.py) · `python examples/read_at_time.py`
 - [TypeScript example](../../typescript/examples/read-at-time.mjs) · `node typescript/examples/read-at-time.mjs`
 
+The TypeScript example waits 2 ms before the update. A `known_at` taken from a
+`Date` [covers its whole millisecond](../concepts.md), so an update written in
+the same millisecond as the first version would show in the `known_at` read.
+
 ## Supersede an older fact
 
 Ann moves to Globex in January 2025. Because `WORKS_AT` allows one per
@@ -254,4 +258,5 @@ await graph.close();
 The example files in `examples/` and `typescript/examples/` run each lesson on
 its own against the embedded SQLite store. Run them from the repository root
 after `pip install -e .` (SQLite needs no extra), or with Node 22.13 or newer
-after `npm ci` and `npm run build` in `typescript/`.
+after `npm ci` and `npm run build` in `typescript/`, as the
+[examples README](../../examples/README.md#typescript) also does.

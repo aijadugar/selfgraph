@@ -19,7 +19,7 @@
       "get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "route": "GET",
       "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT", "PatchMapping": "PATCH", "DeleteMapping": "DELETE",
       "RequestMapping": "ANY", "HandleFunc": "ANY", "Handle": "ANY",
-      "fetch": "GET", "getForObject": "GET", "getForEntity": "GET", "postForObject": "POST", "postForEntity": "POST",
+      "fetch": "GET", "axios": "GET", "request": "", "getForObject": "GET", "getForEntity": "GET", "postForObject": "POST", "postForEntity": "POST",
       "postForLocation": "POST", "patchForObject": "PATCH"
     },
     "constants": ["RequestMethod.", "http.Method"],
@@ -52,9 +52,18 @@
         "internal_module": "namespace",
         "module": "namespace",
         "variable_declarator": {"field": "value", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function", "class": "class"}},
+        "assignment_expression": {"field": "right", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function"}, "name": "left.property", "patterns": [
+          "((assignment_expression left: (member_expression object: (identifier) @_exports) right: [(arrow_function) (function_expression) (generator_function)]) @decl (#eq? @_exports \"exports\"))",
+          "((assignment_expression left: (member_expression object: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)) right: [(arrow_function) (function_expression) (generator_function)]) @decl (#eq? @_module \"module\") (#eq? @_exports \"exports\"))"]},
+        "pair": {"field": "value", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function"}, "name": "key", "patterns": [
+          "((assignment_expression left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports) right: [(object (pair key: [(property_identifier) (string . (string_fragment) .)] value: [(arrow_function) (function_expression) (generator_function)]) @decl) (assignment_expression right: (object (pair key: [(property_identifier) (string . (string_fragment) .)] value: [(arrow_function) (function_expression) (generator_function)]) @decl))]) (#eq? @_module \"module\") (#eq? @_exports \"exports\"))"]},
         "public_field_definition": {"field": "value", "kinds": {"arrow_function": "method", "function_expression": "method"}}
       },
-      "calls": {"call_expression": null, "new_expression": {"field": "constructor"}},
+      "calls": {
+        "call_expression": null, "new_expression": {"field": "constructor"},
+        "jsx_opening_element": {"field": "name", "types": ["identifier", "member_expression"], "element": true},
+        "jsx_self_closing_element": {"field": "name", "types": ["identifier", "member_expression"], "element": true}
+      },
       "imports": {"import_statement": {"steps": [{"field": "source"}]}, "export_statement": {"steps": [{"field": "source"}]}},
       "require": {"callees": {"require": false, "import": false}, "argument": "arguments", "types": ["string"]},
       "relative": "^['\"`]\\.\\.?(?:/|['\"`])",
@@ -79,9 +88,18 @@
         "class_declaration": "class",
         "method_definition": "method",
         "variable_declarator": {"field": "value", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function", "class": "class"}},
+        "assignment_expression": {"field": "right", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function"}, "name": "left.property", "patterns": [
+          "((assignment_expression left: (member_expression object: (identifier) @_exports) right: [(arrow_function) (function_expression) (generator_function)]) @decl (#eq? @_exports \"exports\"))",
+          "((assignment_expression left: (member_expression object: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)) right: [(arrow_function) (function_expression) (generator_function)]) @decl (#eq? @_module \"module\") (#eq? @_exports \"exports\"))"]},
+        "pair": {"field": "value", "kinds": {"arrow_function": "function", "function_expression": "function", "generator_function": "function"}, "name": "key", "patterns": [
+          "((assignment_expression left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports) right: [(object (pair key: [(property_identifier) (string . (string_fragment) .)] value: [(arrow_function) (function_expression) (generator_function)]) @decl) (assignment_expression right: (object (pair key: [(property_identifier) (string . (string_fragment) .)] value: [(arrow_function) (function_expression) (generator_function)]) @decl))]) (#eq? @_module \"module\") (#eq? @_exports \"exports\"))"]},
         "field_definition": {"field": "value", "kinds": {"arrow_function": "method", "function_expression": "method"}, "name": "property"}
       },
-      "calls": {"call_expression": null, "new_expression": {"field": "constructor"}},
+      "calls": {
+        "call_expression": null, "new_expression": {"field": "constructor"},
+        "jsx_opening_element": {"field": "name", "types": ["identifier", "member_expression"], "element": true},
+        "jsx_self_closing_element": {"field": "name", "types": ["identifier", "member_expression"], "element": true}
+      },
       "imports": {"import_statement": {"steps": [{"field": "source"}]}, "export_statement": {"steps": [{"field": "source"}]}},
       "require": {"callees": {"require": false, "import": false}, "argument": "arguments", "types": ["string"]},
       "relative": "^['\"`]\\.\\.?(?:/|['\"`])",
@@ -258,6 +276,7 @@
       "name": "Kotlin",
       "extensions": [".kt", ".kts"],
       "macros": ["(?<![^\\n])[ \\t]*(context\\([^()\\n]*\\))(?=[ \\t]*\\r?\\n[ \\t]*(?:@|(?:public|private|internal|protected|inline|override|suspend|operator|infix|tailrec|abstract|open|final|fun|val|var|class|object|interface)(?![A-Za-z0-9_])))"],
+      "closers": ["(?<![^\\n])(?=[^\\n\"'`]*(?![^\\n]))(?=[^\\n{]*?\\b(?:class|interface|object)\\b)[^\\n]*\\{[^\\n]*"],
       "grammar": {"pypi": "tree-sitter-kotlin", "module": "tree_sitter_kotlin", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-kotlin", "wasm": "tree-sitter-kotlin.wasm", "version": "1.1.0"},
       "resolve": {"queries": ["kotlin"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "implicit": true, "implicit_fields": true, "overloads": true, "extensions": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
       "declarations": {

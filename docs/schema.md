@@ -30,7 +30,7 @@ The schema defines types; stored items only name them. `EntityType` and
 are the plain type names on stored items, such as `"Person"` or `"WORKS_AT"`.
 Without a schema, any name is accepted.
 
-### Schema versions
+## Schema versions
 
 `version` is optional. When the schema passed and the stored one both have a
 `version` made of dot-separated digits, such as `"2"` or `"1.4.0"`, they are
@@ -102,7 +102,8 @@ the keys for each surface.
         {"name": "Company", "aliases": ["org"], "synonyms": ["employer"]}
     ],
     "relations": [
-        {"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1},
+        {"type": "WORKS_AT", "aliases": ["employed by"],
+         "from": {"types": ["Person"], "max_count": 1},
          "to": {"types": ["Company"], "min_count": 1}}
     ]
 }

@@ -36,7 +36,8 @@ from ..models import (
     _NoOptions,
     as_input,
     check_options,
-    key_hint,
+    did_you_mean,
+    suggest_key,
 )
 from ..protocols import GraphPrimitives
 from ..retrieval import followed
@@ -311,7 +312,8 @@ class Code:
         for language in selected or []:
             if language not in LANGUAGES:
                 raise ValidationError(
-                    f"unknown language {language!r}{key_hint(language, list(LANGUAGES), 'languages')}"
+                    f"unknown language {language!r}{did_you_mean(suggest_key(language, list(LANGUAGES)))}"
+                    f" (valid languages: {', '.join(LANGUAGES)})"
                 )
         patterns = _strings("ignore", ignore) or []
         bounds = check_limits(limits)

@@ -19,6 +19,7 @@ export interface Declaration {
   signature: string;
   excerpt: string;
   stub: boolean;
+  exported?: boolean;
   id: string;
 }
 
@@ -61,6 +62,8 @@ export interface Route {
 export interface Request {
   method: string;
   path: string;
+  client: string;
+  host: boolean;
   at: number;
   span: Span;
   excerpt: string;

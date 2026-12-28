@@ -777,7 +777,7 @@ function lookupIndex(name: string, types: string[] | null): string[] {
  * @param ns (string): the namespace.
  * @param name (string | null): the cleaned name to look up, or null to look up args.external_id.
  * @param args ({ type, fuzzy, limit, canonical, spellings, external_id }): the type to keep or null for every type, whether to also return names whose similarity reaches the default resolver threshold, the most matches to return, the schema type mapping, every type a stored entity can carry and still match the filter, and the system and id to match exactly when name is null.
- * @return (EntityMatch[]): the matches, highest score first, then by id.
+ * @return (EntityMatch[]): the matches, highest score first, then declarations before call sites, then by id.
  */
 export async function findEntities(
   runner: Runner,
@@ -821,7 +821,12 @@ export async function findEntities(
       if (hit !== null) found.push(hit);
     }
   }
-  found.sort((a, b) => b.score - a.score || comparePy(a.entity.id, b.entity.id));
+  found.sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(a.entity.type === "CallSite") - Number(b.entity.type === "CallSite") ||
+      comparePy(a.entity.id, b.entity.id),
+  );
   return ops.liveRanked(runner, ns, found, args.limit, (m) => m.entity.id);
 }
 

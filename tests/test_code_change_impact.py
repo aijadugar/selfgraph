@@ -236,6 +236,30 @@ def test_a_work_tree_diff_names_the_files_whose_present_text_is_not_indexed(caps
     assert "stale_index" not in [n["code"] for n in fresh["notices"]]
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_cli_change_impact_prints_one_page_of_deleted_ids_and_notices(capsys, tmp_path, monkeypatch):
+    g = fresh_graph("change-impact-page", extractor=Declarations())
+    for stats in ("stats.py\n" + "".join(f"f{i:02} {i + 1} {i + 1}\n" for i in range(60)), "stats.py\n"):
+        run(g.insert.text(stats, source_id="stats.py", replace_source=True))
+    monkeypatch.chdir(tmp_path)
+    git = ["git", "-c", "user.email=dev@example.com", "-c", "user.name=dev"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+    (tmp_path / "stats.py").write_text("x = 1\n" * 60)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    (tmp_path / "stats.py").unlink()
+    for i in range(60):
+        (tmp_path / f"m{i:02}.py").write_text("x = 1\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "split"], check=True)
+    out = cli(g, ["code", "impact", "--since", "HEAD~1"], capsys)
+    full = cli(g, ["code", "impact", "--since", "HEAD~1", "--full-result"], capsys)
+    assert (len(full["deleted"]), len(full["notices"]), full["truncated"]) == (60, 60, False)
+    assert (out["deleted"], out["notices"]) == (full["deleted"][:50], full["notices"][:50])
+    assert out["counts"] == {"changed": 0, "reached": 0, "deleted": 60, "notices": 60}
+    assert out["truncated"] is True
+
+
 def test_change_impact_from_the_cli_and_mcp(capsys, tmp_path, monkeypatch):
     g = graph()
     with pytest.raises(ValidationError, match="code impact takes an id, --diff, or --since"):

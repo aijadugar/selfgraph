@@ -35,6 +35,18 @@ function suite(spec: StoreSpec): void {
     expect(await g.entities.find("Ann Le")).toEqual([]);
   });
 
+  it("puts a declaration before call sites with its name", async () => {
+    const g = open();
+    for (let i = 0; i < 12; i++) {
+      await g.entities.create("connect", "CallSite", { id: `callsite:m${String(i).padStart(2, "0")}.py:connect` });
+    }
+    await g.entities.create("connect", "Function", { id: "function:db.py:connect" });
+    expect(ids(await g.entities.find("connect")).slice(0, 2)).toEqual([
+      "function:db.py:connect",
+      "callsite:m00.py:connect",
+    ]);
+  });
+
   it("drops invisible characters from stored names and aliases", async () => {
     const g = open();
     const joined = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";

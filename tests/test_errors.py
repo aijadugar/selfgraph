@@ -1029,3 +1029,13 @@ def test_the_install_command_outside_a_tool_installs_into_the_running_interprete
     monkeypatch.setattr(sys, "executable", "/venv/bin/python")
     monkeypatch.setattr("selfgraph.errors.on_path", lambda name: uv if name == "uv" else None)
     assert install_command("kuzu") == expected
+
+
+def test_the_install_command_runs_a_quoted_windows_python_in_powershell(monkeypatch, tmp_path):
+    from selfgraph.errors import install_command
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", "C:\\My Py\\python.exe")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
+    assert install_command("kuzu") == '& "C:\\My Py\\python.exe" -m pip install "selfgraph[kuzu]" in PowerShell'

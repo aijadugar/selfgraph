@@ -807,6 +807,12 @@ def test_1001_descriptions_are_plain_and_errors_name_mcp_tools(server):
     assert note == "no items have a relevance score yet; call maintenance_decay with dry_run false first"
 
 
+@needs_mcp
+def test_insert_facts_description_names_sqlite_with_the_stores_that_roll_back(server):
+    descriptions = {t.name: t.description for t in run(server.list_tools())}
+    assert "atomic on transactional backends (SQLite, Neo4j, Memgraph)" in descriptions["insert_facts"]
+
+
 def test_a_session_gets_each_code_hint_once_and_each_new_warning_code_hint(server):
     schema = {"entities": [{"name": "Person"}]}
     first = run(

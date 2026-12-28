@@ -39,7 +39,7 @@ def run_example(path, cwd, *args):
 
 
 def test_examples_run_twice_in_one_directory_without_kuzu(tmp_path):
-    assert {"quickstart.py", "sync_quickstart.py", "read_at_time.py"} <= {p.name for p in EMBEDDED_EXAMPLES}
+    assert {"quickstart.py", "blocking_quickstart.py", "read_at_time.py"} <= {p.name for p in EMBEDDED_EXAMPLES}
     for path in EMBEDDED_EXAMPLES:
         cwd = tmp_path / path.stem
         cwd.mkdir()

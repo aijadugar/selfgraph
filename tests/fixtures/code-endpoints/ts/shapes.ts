@@ -1,0 +1,27 @@
+import axios from "axios";
+
+export const called = () => axios("/orders", { method: "post" });
+export const configured = () => axios({ method: "delete", url: "/items/7" });
+export const requested = () => axios.request({ "url": "https://users.internal/users/7", "method": "PATCH" });
+export const defaulted = () => axios({ url: "/api/accounts/7" });
+export const chosen = (method: string) => axios({ url: "/orders", method });
+export const given = (axios: any) => axios.post("/orders");
+export const based = () => axios.post("/orders", null, { baseURL: "/v2" });
+export const basedConfig = (baseURL: string) => axios({ url: "/orders", method: "post", baseURL });
+export const spread = (options: object) => axios({ url: "/orders", method: "post", ...options });
+export const variable = (url: string) => axios({ url, method: "post" });
+export const body = () => axios.post("/orders", { baseURL: "/v2" });
+export const bodyConfig = () => axios.patch("/users/7", { baseURL: "/v2" }, { timeout: 1 });
+export const bodySpread = (data: object) => axios.post("/orders", { ...data });
+export const basedGet = () => axios.get("/api/accounts/7", { baseURL: "/v2" });
+export const basedString = () => axios("/orders", { method: "post", baseURL: "/v2" });
+export const opaque = (config: object) => axios.get("/api/accounts/7", config);
+export const opaqueSpread = (config: object) => axios.delete("/items/7", { ...config });
+export const opaqueBody = (config: object) => axios.post("/orders", null, config);
+export const calledOpaque = (config: object) => axios("/orders", config);
+export const calledSpread = (config: object) => axios("/orders", { method: "post", ...config });
+export const calledComputed = (key: string) => axios("/orders", { method: "post", [key]: "/v2" });
+export const calledEmpty = () => axios("/api/accounts/7", undefined);
+export const cast = () => axios.get("/api/accounts/7", { baseURL: "/v2" } as { baseURL: string });
+export const castCall = () => axios("/orders", { method: "post", baseURL: "/v2" } as { baseURL: string });
+export const castFetch = () => fetch("/orders", { method: "POST" } as RequestInit);

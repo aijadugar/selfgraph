@@ -6,7 +6,7 @@ Runnable scripts. The SQLite examples need no server and no extra.
 |--------|---------------|-----|
 | `quickstart.py` | `insert.facts`, iterate, retrieve. No LLM, no server. | `pip install selfgraph && python quickstart.py` |
 | `extract_from_text.py` | Text to graph via spaCy NER, no LLM. | `pip install "selfgraph[ner]" && python -m spacy download en_core_web_sm && python extract_from_text.py` |
-| `sync_quickstart.py` | The same API without async, via `SyncSelfGraph`. | `pip install selfgraph && python sync_quickstart.py` |
+| `blocking_quickstart.py` | The same API without async, via `SyncSelfGraph`. | `pip install selfgraph && python blocking_quickstart.py` |
 | `with_llm.py` | LLM extraction and retrieval. Needs `OPENAI_API_KEY`. | `pip install "selfgraph[llm]" && OPENAI_API_KEY=... python with_llm.py` |
 | `read_at_time.py` | Reading a corrected fact with `as_of` and `known_at` ([tutorial](../docs/tutorial/index.md#read-facts-at-a-point-in-time)). | `pip install selfgraph && python read_at_time.py` |
 | `supersede_fact.py` | A `max_count: 1` relation superseding the older one ([tutorial](../docs/tutorial/index.md#supersede-an-older-fact)). | `pip install selfgraph && python supersede_fact.py` |
@@ -47,7 +47,7 @@ entities: [('Person', 'Jane Doe'), ('Organization', 'Acme Corp'), ('Place', 'Lon
 relations: [('person:jane-doe', 'WORK', 'organization:acme'), ('organization:acme', 'ACQUIRE', 'organization:beta')]
 ```
 
-`sync_quickstart.py`:
+`blocking_quickstart.py`:
 
 ```text
 Acme
@@ -135,14 +135,16 @@ namespaces: [('team-a', 1), ('team-b', 1)]
 
 The TypeScript examples live in [`typescript/examples`](../typescript/examples).
 Use Node 22.13 or newer. Run `npm ci` and `npm run build` in `typescript/`
-first, then run each one from `typescript/`.
+first; `npm ci` takes about 1.6 GB of disk there, since it installs the build
+and test tools and every store package the tests use. Then run each one from the
+repository root, as the [tutorial](../docs/tutorial/index.md) does.
 
 | Script | What it shows | Run |
 |--------|---------------|-----|
-| `quickstart.mjs` | `insert.facts`, iterate, retrieve. No LLM, no server. | `node examples/quickstart.mjs` |
-| `read-at-time.mjs` | The same as `read_at_time.py`. | `node examples/read-at-time.mjs` |
-| `supersede-fact.mjs` | The same as `supersede_fact.py`. | `node examples/supersede-fact.mjs` |
-| `resolve-entities.mjs` | The same as `resolve_entities.py`. | `node examples/resolve-entities.mjs` |
-| `with-llm.mjs` | The same as `with_llm.py`. Needs `OPENAI_API_KEY`. | `OPENAI_API_KEY=... node examples/with-llm.mjs` |
+| `quickstart.ts` | `insert.facts`, iterate, retrieve, with types. No LLM, no server. Node 22.18 or newer runs a `.ts` file directly. | `node typescript/examples/quickstart.ts` |
+| `read-at-time.mjs` | The same as `read_at_time.py`. | `node typescript/examples/read-at-time.mjs` |
+| `supersede-fact.mjs` | The same as `supersede_fact.py`. | `node typescript/examples/supersede-fact.mjs` |
+| `resolve-entities.mjs` | The same as `resolve_entities.py`. | `node typescript/examples/resolve-entities.mjs` |
+| `with-llm.mjs` | The same as `with_llm.py`. Needs `OPENAI_API_KEY`. | `OPENAI_API_KEY=... node typescript/examples/with-llm.mjs` |
 
 Each prints what its Python pair prints.

@@ -694,8 +694,8 @@ class Insert:
         """Merge ready facts into the graph as idempotent upserts.
 
         References are validated before any write. The batch is atomic on transactional
-        backends (Neo4j, Memgraph); auto-commit backends (HydraDB, Kuzu, FalkorDB) apply
-        writes incrementally, so a mid-batch failure can leave earlier writes in place.
+        backends (SQLite, Neo4j, Memgraph); auto-commit backends (HydraDB, Kuzu, LadybugDB,
+        FalkorDB) apply writes incrementally, so a mid-batch failure can leave earlier writes in place.
         Re-running the same facts reconciles a partial write rather than duplicating it.
 
         With placeholders, an entity reference that is neither in the facts nor in the graph is stored as a

@@ -111,6 +111,22 @@ def test_impact_on_an_indexed_codebase():
     }
 
 
+def test_cli_impact_prints_short_entities_and_one_page_unless_full_result(capsys):
+    g = fresh_graph("impact-bounded")
+    callers = [{"type": "Function", "name": f"f{i:02}", "properties": {"path": "m.py", "line": i}} for i in range(60)]
+    calls = [{"from_entity": f"function:f{i:02}", "type": "CALLS", "to_entity": "function:x"} for i in range(60)]
+    run(g.insert.facts({"entities": [{"type": "Function", "name": "x"}, *callers], "relations": calls}))
+    out = cli(g, ["code", "impact", "function:x"], capsys)
+    assert (len(out["reached"]), out["counts"], out["truncated"]) == (50, {"reached": 60}, True)
+    first = out["reached"][0]
+    assert first["entity"] == {"id": "function:f00", "name": "f00", "type": "Function", "path": "m.py", "line": 0}
+    assert (first["distance"], set(first["via"])) == (1, {"id", "type"})
+    assert out["start"] == {"id": "function:x", "name": "x", "type": "Function", "path": None, "line": None}
+    full = cli(g, ["code", "impact", "function:x", "--full-result"], capsys)
+    assert (len(full["reached"]), full["truncated"], "counts" in full) == (60, False, False)
+    assert full["reached"][0]["via"]["to_entity"] == "function:x"
+
+
 def test_impact_from_the_sync_client_cli_and_mcp(capsys, tmp_path):
     with SyncSelfGraph(make_store(), namespace=unique_ns("impact-sync")) as s:
         s.insert.facts(facts())

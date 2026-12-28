@@ -1,5 +1,6 @@
 import logging
 import random
+import sys
 import unicodedata
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -23,6 +24,7 @@ from selfgraph import (
     ValidationError,
 )
 from selfgraph import ids as _ids
+from selfgraph.extraction import basic
 from selfgraph.extraction.chunking import chunk_text
 from selfgraph.extraction.extractor import (
     LLMExtractor,
@@ -429,6 +431,24 @@ def test_insert_text_without_llm_uses_ner_extractor(caplog):
     assert any(w.code == "basic_extraction" for w in res.warnings)
     assert any(r.getMessage().startswith("basic_extraction: extracted without an LLM") for r in caplog.records)
     assert all("pass llm= to SelfGraph" in w.message for w in res.warnings if w.code == "basic_extraction")
+
+
+@pytest.mark.parametrize(
+    ("platform", "python", "hint"),
+    [
+        ("linux", "/opt/tool env/bin/python", "'\"/opt/tool env/bin/python\" {}' for spaCy NER"),
+        ("win32", "C:\\py\\python.exe", "'C:\\py\\python.exe {}' for spaCy NER"),
+        ("win32", "C:\\My Py\\python.exe", "'& \"C:\\My Py\\python.exe\" {}' in PowerShell for spaCy NER"),
+    ],
+)
+def test_spacy_model_hint_names_the_running_python(monkeypatch, platform, python, hint):
+    monkeypatch.setattr(basic, "_SPACY", basic._SpacyCache(nlp=None, ready=True, has_lib=True))
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sys, "executable", python)
+    extractor = basic.NERExtractor("spacy")
+    run(extractor.extract(ParsedDocument(text="Acme acquired Globex.", media_type="text/plain")))
+    [warning] = extractor._warnings
+    assert "run " + hint.format("-m spacy download en_core_web_sm") in warning.message
 
 
 def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(caplog):

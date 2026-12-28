@@ -32,8 +32,8 @@ await graph.relations.delete_many([r.id, other.id])   # one DeleteResult for the
 `update_many` reads every id and checks every update before it writes, so a
 missing record or a bad field writes nothing, and each id may appear once.
 `delete_many` skips ids that are not stored. On the auto-commit backends
-(HydraDB, Kuzu, FalkorDB) a store failure partway through can leave earlier
-batches written.
+(HydraDB, Kuzu, LadybugDB, FalkorDB) a store failure partway through can leave
+earlier batches written.
 
 The id helpers compute the id an insert derives:
 
@@ -103,7 +103,14 @@ placeholder's id fills the placeholder in instead of raising `ConflictError`.
 ### Ids
 
 An entity id is a semantic `type:slug` identifier. Its prefix must agree with
-`type`. Relation ids are content hashes, such as `relation:a4b698967fceb2c72cc81f83`.
+`type`. A derived relation id is a hash of its two endpoint ids and its
+normalized type, such as `relation:a4b698967fceb2c72cc81f83`. Both SDKs derive
+the same id from the same endpoints and type. It changes only when a release
+changes how entity ids or types are normalized, as the migration notes below
+describe.
+
+Entity ids are matched in any letter case, so `entities.get("PERSON:JANE")`
+finds `person:jane`. Relation ids are matched exactly.
 
 When setting an id by hand, `{"id": "person:jane", "name": "Jane"}` derives
 `type="person"` from its prefix. If you also supply `type`, the agreement check
@@ -337,8 +344,9 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
   version stays listed but no longer counts in `source_count`, so a source that
   is removed, or replaced by text that no longer states the fact, stops
   counting. A `known_at` read from before the change still counts it.
-- `evidence` returns a `Page` ordered by evidence id and raises `NotFoundError`
-  for an unknown id.
+- `evidence` returns a `Page` in a fixed order, by a stored key that hashes the
+  fact, source, source version, chunk, quote, and offsets. `Evidence` has no
+  field for that key. It raises `NotFoundError` for an unknown id.
 - Evidence passed to `relations.update` adds records. It never replaces them.
   `entities.update` takes no evidence.
 - An evidence `confidence` must be from 0 to 1.
@@ -357,7 +365,9 @@ await graph.relations.evidence(rel.id)        # Page of EvidenceRecord, all vers
   `{ placeholders: true }`), which stores a
   [placeholder](inserting.md#references-to-entities-not-yet-inserted) for a
   missing one and logs `placeholder_created` on the `selfgraph` logger.
-- `update` writes a new version and keeps the old ones.
+- `update` writes a new version and keeps the old ones. An update that changes
+  nothing writes no version: it returns `outcome` `unchanged` and the same
+  `revision`.
 - A relation type is normalized to UPPER_SNAKE, splitting camelCase. `works at`,
   `worksAt`, and `WORKS_AT` are one type, and `HTTPServer` is `HTTP_SERVER`. A
   digit and the letter after it split too, so `uses k8s` and `USES_K8S` are both
@@ -473,7 +483,14 @@ pref = await graph.preferences.create("person:jane", "database", "company:acme",
 await graph.preferences.list("person:jane")   # one subject; no argument lists every subject
 await graph.preferences.update(pref.id, strength=0.5)
 await graph.preferences.update(pref.id, clear=["strength", "about_entity"])
+await graph.preferences.versions(pref.id)   # every version, newest first
+async for item in graph.preferences.iterate("person:jane", key="database", stance="disinterest"):
+    print(item.id)
 ```
+
+`list` and `iterate` take the same filters: `key` and `stance` (`preference` or
+`disinterest`). `versions` lists retired versions too, and
+`newest_first=False` turns the order around.
 
 **Keys.** A key is NFKC-normalized and casefolded like an entity name, with `İ`
 folded to `i`, and stored in that form. So `Database`, `DATABASE`, and

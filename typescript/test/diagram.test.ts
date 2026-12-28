@@ -202,6 +202,13 @@ describe("diagram labels", () => {
     ]);
   });
 
+  it("marks a cut walk in both formats", () => {
+    const result: NeighborsResult = { start: entity("thing:a", "a"), neighbors: [], relations: [], truncated: true };
+    const cut = "truncated: the walk was cut short, so some nodes and relations are missing";
+    expect(neighborsMermaid(result).split("\n")[1]).toBe(`    %% ${cut}`);
+    expect(neighborsDot(result).split("\n")[1]).toBe(`    // ${cut}`);
+  });
+
   it("refuses a retrieve result", () => {
     const retrieved = { query: "Ada", seeds: [], context: "" } as never;
     for (const draw of [neighborsMermaid, neighborsDot]) {

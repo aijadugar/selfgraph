@@ -340,6 +340,8 @@ function checkWritePolicy(g: SelfGraph, a: Record<string, unknown>): void {
 
 const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
 const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
+const CODE_LISTS = ["files", "skipped", "notices", "warnings"] as const;
+const IMPACT_LISTS = ["changed", "reached", "deleted", "notices"] as const;
 type JsonList = Record<string, unknown>[];
 
 /**
@@ -433,6 +435,79 @@ export function boundedSync(data: Record<string, unknown>, fullResult = false): 
   const kept = firstWarnings(warnings, "source_failed");
   truncated ||= kept.length < warnings.length;
   return { ...data, warnings: kept, counts: { warnings: warnings.length }, truncated };
+}
+
+/**
+ * Bound a code index result: the changed files first, each list cut to one page, each source diff as sync cuts it.
+ *
+ * @param data (Record<string, unknown>): the code index result as JSON.
+ * @param fullResult (boolean): return the result as is.
+ * @return (Record<string, unknown>): the result with the first DEFAULT_PAGE_LIMIT files, skips, notices, and
+ *   warnings, each file's source diff cut with its counts, the count of every list, and truncated true when any list
+ *   was cut.
+ */
+export function boundedCodeIndex(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
+  if (fullResult) return data;
+  (data.files as JsonList).sort((a, b) => Number(a.status === "unchanged") - Number(b.status === "unchanged"));
+  const counts: Record<string, number> = {};
+  let truncated = false;
+  for (const key of CODE_LISTS) {
+    const list = data[key] as JsonList;
+    counts[key] = list.length;
+    truncated ||= list.length > DEFAULT_PAGE_LIMIT;
+    data[key] = list.slice(0, DEFAULT_PAGE_LIMIT);
+  }
+  for (const entry of data.files as JsonList) {
+    if (entry.source_diff) {
+      const diffCounts = cutDiff(entry.source_diff as Record<string, string[]>);
+      entry.counts = { source_diff: diffCounts };
+      truncated ||= Object.values(diffCounts).some((n) => n > DEFAULT_PAGE_LIMIT);
+    }
+  }
+  return { ...data, counts, truncated };
+}
+
+/**
+ * Reduce an entity to its id, name, type, and the path and line of its code.
+ *
+ * @param entity (Record<string, unknown>): the entity as JSON.
+ * @return (Record<string, unknown>): the short entity; path and line are null for an entity that is not code.
+ */
+function brief(entity: Record<string, unknown>): Record<string, unknown> {
+  const props = entity.properties as Record<string, unknown>;
+  return { id: entity.id, name: entity.name, type: entity.type, path: props.path ?? null, line: props.line ?? null };
+}
+
+/**
+ * Bound a code impact or change impact result: short entities, each list cut to one page.
+ *
+ * @param data (Record<string, unknown>): the impact or change impact result as JSON.
+ * @param fullResult (boolean): return the result as is.
+ * @return (Record<string, unknown>): the result with each entity reduced to its id, name, type, path, and line, each
+ *   via relation to its id and type, the first DEFAULT_PAGE_LIMIT entries of each list, their counts, and truncated
+ *   true when limit or the page cut a list.
+ */
+export function boundedImpact(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
+  if (fullResult) return data;
+  const counts: Record<string, number> = {};
+  for (const key of IMPACT_LISTS) {
+    if (!(key in data)) continue;
+    const list = data[key] as unknown[];
+    counts[key] = list.length;
+    data[key] = list.slice(0, DEFAULT_PAGE_LIMIT);
+  }
+  if ("start" in data) data.start = brief(data.start as Record<string, unknown>);
+  data.reached = (data.reached as JsonList).map((r) => {
+    const via = r.via as Record<string, unknown>;
+    return {
+      entity: brief(r.entity as Record<string, unknown>),
+      distance: r.distance,
+      via: { id: via.id, type: via.type },
+    };
+  });
+  if ("changed" in data) data.changed = (data.changed as JsonList).map(brief);
+  const truncated = data.truncated === true || Object.values(counts).some((n) => n > DEFAULT_PAGE_LIMIT);
+  return { ...data, counts, truncated };
 }
 
 const EVIDENCE_ARG =
@@ -706,8 +781,8 @@ export const TOOLS: Tool[] = [
       "idempotent upsert keyed by deterministic id, so re-sending the same facts never duplicates data. " +
       "Entity ids are 'type:name' (e.g. 'person:jane'); omit an id to have it derived. Prefer this over the " +
       "create_* tools for bulk writes and for anything you may retry. References are validated before any " +
-      "write; the batch is atomic on transactional backends (Neo4j, Memgraph), while auto-commit backends " +
-      "(HydraDB, Kuzu, FalkorDB) apply writes incrementally, so a mid-batch failure can leave earlier writes " +
+      "write; the batch is atomic on transactional backends (SQLite, Neo4j, Memgraph), while auto-commit backends " +
+      "(HydraDB, Kuzu, LadybugDB, FalkorDB) apply writes incrementally, so a mid-batch failure can leave earlier writes " +
       "in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601 or relative such as 7d) is the default valid time for " +
       "relations, preferences, and decisions that carry none of their own. resolver (exact, default, fuzzy, or llm) overrides the " +
       "server's entity resolution for this call; each merge is in the result's merges. contradiction (off, " +

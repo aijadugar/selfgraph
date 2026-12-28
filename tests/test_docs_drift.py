@@ -78,8 +78,8 @@ def test_mcp_docs_name_every_registered_tool():
 
 def test_examples_readme_lists_every_example():
     readme = read("examples/README.md")
-    files = [*(ROOT / "examples").glob("*.py"), *(ROOT / "typescript" / "examples").glob("*.mjs")]
-    assert files
+    files = [*(ROOT / "examples").glob("*.py"), *(ROOT / "typescript" / "examples").glob("*.*s")]
+    assert any(f.suffix == ".ts" for f in files)
     assert sorted(f.name for f in files if f"`{f.name}`" not in readme) == []
 
 

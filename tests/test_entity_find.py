@@ -46,6 +46,17 @@ def test_name_and_alias_matches_ignore_case_and_rank_by_id():
     assert run(g.entities.find("Ann Le")) == []
 
 
+def test_a_declaration_comes_before_call_sites_with_its_name():
+    g = fresh_graph("find-callsite")
+    for i in range(12):
+        run(g.entities.create("connect", "CallSite", id=f"callsite:m{i:02}.py:connect"))
+    run(g.entities.create("connect", "Function", id="function:db.py:connect"))
+    assert [m.entity.id for m in run(g.entities.find("connect"))][:2] == [
+        "function:db.py:connect",
+        "callsite:m00.py:connect",
+    ]
+
+
 def test_type_filter_matches_a_schema_alias():
     g = graph(schema={"entities": [{"name": "Person", "aliases": ["Human"]}, {"name": "Company"}, {"name": "Project"}]})
     assert [m.entity.id for m in run(g.entities.find("ann", type="person"))] == ["person:ann", "person:ann-lee"]

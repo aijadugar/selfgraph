@@ -33,7 +33,8 @@ callers branch on it instead of parsing the message. A class has
 a default code, and a raise site that knows more passes a narrower one, such as
 `llm_required` on a `ValidationError`. Codes are a wire format: Python and
 TypeScript raise the same code for the same failure, and renaming one is a
-breaking change.
+breaking change. So is raising a different code for a failure that already
+raises one, since a caller that branches on the old code stops matching.
 
 - `code`: one of the codes below (TypeScript type `ErrorCode`).
 - `field`: the argument, input key, or setting at fault, such as
@@ -619,6 +620,8 @@ need exclusive access to the store.
 An insert reports a warning with a code instead of failing. The first paragraph
 of each section is the hint the CLI shows with the warning. The MCP server
 adjusts a hint to the tool profile it serves, as [its page](mcp.md) describes.
+
+### Warnings by code
 
 #### `unknown_entity_type`
 

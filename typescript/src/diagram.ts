@@ -16,6 +16,7 @@ const DOT_UNSAFE = /[\\"\n\r]/g;
 const DOT_CODES: Record<string, string> = { "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r" };
 const MERMAID_MARKS = { start: "stroke-width:3px", finish: "stroke-width:3px,stroke-dasharray:5 5" } as const;
 const DOT_MARKS = { start: "style=bold", finish: "peripheries=2" } as const;
+const CUT = "truncated: the walk was cut short, so some nodes and relations are missing";
 type Mark = keyof typeof MERMAID_MARKS;
 
 /**
@@ -75,7 +76,7 @@ const mermaid = (text: string): string => text.replace(MERMAID_UNSAFE, (c) => `#
 const dot = (text: string): string => text.replace(DOT_UNSAFE, (c) => DOT_CODES[c]!);
 
 /**
- * Render a neighbors or path result as a Mermaid flowchart, nodes and edges in id order, the ends marked.
+ * Render a neighbors or path result as a Mermaid flowchart, nodes and edges in id order, the ends and a cut marked.
  *
  * @param result (NeighborsResult | PathResult): the walk, from graph.neighbors or graph.findPath.
  * @return (string): the flowchart text.
@@ -84,6 +85,7 @@ export function neighborsMermaid(result: NeighborsResult | PathResult): string {
   const { entities, names, edges, ends } = walked(result);
   return [
     "flowchart LR",
+    ...(result.truncated ? [`    %% ${CUT}`] : []),
     ...entities.map((e) => `    ${names.get(e.id)}["${mermaid(e.name)} (${mermaid(e.type)})"]`),
     ...edges.map((r) => `    ${names.get(r.from_entity)} -->|"${mermaid(r.type)}"| ${names.get(r.to_entity)}`),
     ...ends.flatMap(([mark, id]) => [
@@ -94,7 +96,7 @@ export function neighborsMermaid(result: NeighborsResult | PathResult): string {
 }
 
 /**
- * Render a neighbors or path result as a Graphviz DOT digraph, nodes and edges in id order, the ends marked.
+ * Render a neighbors or path result as a Graphviz DOT digraph, nodes and edges in id order, ends and a cut marked.
  *
  * @param result (NeighborsResult | PathResult): the walk, from graph.neighbors or graph.findPath.
  * @return (string): the digraph text.
@@ -107,6 +109,7 @@ export function neighborsDot(result: NeighborsResult | PathResult): string {
   };
   return [
     "digraph {",
+    ...(result.truncated ? [`    // ${CUT}`] : []),
     ...entities.map(node),
     ...edges.map((r) => `    "${names.get(r.from_entity)}" -> "${names.get(r.to_entity)}" [label="${dot(r.type)}"];`),
     "}",

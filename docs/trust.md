@@ -102,7 +102,7 @@ The first of these that the graph holds covers the term:
    words, as in `badge: "Zeta 7"`.
 
 - Matching is lexical and ignores a plain plural ending. Kinds 2 to 5 also match part
-  of a word, from three letters, as in [seeding](retrieval.md#how-it-works).
+  of a word, from three letters, as in [seeding](maintainers/retrieval.md#scoring-and-assembly).
 - [Synonyms](ontology.md#terms) count, so `firm` covers `Company`. A type's synonym must
   match exactly its words. A relation type's synonym of several words must appear whole
   and in order: `used for` on `TREATS` matches "What is aspirin used for?".

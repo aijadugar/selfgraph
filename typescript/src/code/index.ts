@@ -30,7 +30,16 @@ import type { GraphPrimitives } from "../protocols.js";
 import { type Redactor, redactedWarning } from "../redact.js";
 import { type CodeImpactOptions, codeChangeImpact, codeImpact, neighbors } from "../retrieval.js";
 import { decodeEntity } from "../serde.js";
-import { checkOptions, keyHint, keysOf, parseTime, requireBool, requireInt, typeName } from "../validate.js";
+import {
+  checkOptions,
+  didYouMean,
+  keysOf,
+  parseTime,
+  requireBool,
+  requireInt,
+  suggestKey,
+  typeName,
+} from "../validate.js";
 import {
   type CommitFacts,
   commitFacts,
@@ -497,7 +506,8 @@ export class Code {
     for (const language of selected ?? []) {
       if (!LANGUAGES.has(language)) {
         throw new ValidationError(
-          `unknown language ${pyRepr(language)}${keyHint(language, [...LANGUAGES.keys()], "languages")}`,
+          `unknown language ${pyRepr(language)}${didYouMean(suggestKey(language, [...LANGUAGES.keys()]))}` +
+            ` (valid languages: ${[...LANGUAGES.keys()].join(", ")})`,
         );
       }
     }

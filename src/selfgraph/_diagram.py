@@ -13,6 +13,7 @@ _DOT_UNSAFE = re.compile(r'[\\"\n\r]')
 _DOT_CODES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r"}
 _MERMAID_MARKS = {"start": "stroke-width:3px", "finish": "stroke-width:3px,stroke-dasharray:5 5"}
 _DOT_MARKS = {"start": "style=bold", "finish": "peripheries=2"}
+_CUT = "truncated: the walk was cut short, so some nodes and relations are missing"
 
 
 def _walked(
@@ -61,13 +62,13 @@ def _dot(text: str) -> str:
 
 
 def neighbors_mermaid(result: NeighborsResult | PathResult) -> str:
-    """Render a neighbors or path result as a Mermaid flowchart, nodes and edges in id order, the ends marked.
+    """Render a neighbors or path result as a Mermaid flowchart, nodes and edges in id order, the ends and a cut marked.
 
     @param result (NeighborsResult | PathResult): the walk, from graph.neighbors or graph.find_path.
     @return (str): the flowchart text.
     """
     entities, names, edges, ends = _walked(result)
-    lines = ["flowchart LR"]
+    lines = ["flowchart LR", *([f"    %% {_CUT}"] if result.truncated else [])]
     lines += [f'    {names[e.id]}["{_mermaid(e.name)} ({_mermaid(e.type)})"]' for e in entities]
     lines += [f'    {names[r.from_entity]} -->|"{_mermaid(r.type)}"| {names[r.to_entity]}' for r in edges]
     for mark, eid in ends:
@@ -76,13 +77,13 @@ def neighbors_mermaid(result: NeighborsResult | PathResult) -> str:
 
 
 def neighbors_dot(result: NeighborsResult | PathResult) -> str:
-    """Render a neighbors or path result as a Graphviz DOT digraph, nodes and edges in id order, the ends marked.
+    """Render a neighbors or path result as a Graphviz DOT digraph, nodes and edges in id order, ends and a cut marked.
 
     @param result (NeighborsResult | PathResult): the walk, from graph.neighbors or graph.find_path.
     @return (str): the digraph text.
     """
     entities, names, edges, ends = _walked(result)
-    lines = ["digraph {"]
+    lines = ["digraph {", *([f"    // {_CUT}"] if result.truncated else [])]
     for e in entities:
         attrs = "".join(f", {_DOT_MARKS[mark]}" for mark, eid in ends if eid == e.id)
         lines.append(f'    "{names[e.id]}" [label="{_dot(e.name)} ({_dot(e.type)})"{attrs}];')

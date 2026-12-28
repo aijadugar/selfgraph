@@ -113,7 +113,7 @@ function packageModules(project: ProjectModel): void {
 }
 
 /**
- * Give a file's declarations their ids, numbering stubs such as @overload signatures after the others of a name.
+ * Give a file's declarations their ids, numbering stubs such as @overload signatures after the others of a name, and CommonJS exports after those.
  *
  * @param model (FileModel): the parsed file.
  * @return (string[]): the ids, in declaration order.
@@ -121,7 +121,8 @@ function packageModules(project: ProjectModel): void {
 function declarationIds(model: FileModel): string[] {
   const path = model.source.source_id;
   const decls = model.declarations;
-  const order = decls.map((_, i) => i).sort((a, b) => Number(decls[a]!.stub) - Number(decls[b]!.stub) || a - b);
+  const last = decls.map((decl) => Number(decl.exported ?? false) * 2 + Number(decl.stub));
+  const order = decls.map((_, i) => i).sort((a, b) => last[a]! - last[b]! || a - b);
   const raw = unique(order.map((i) => `${DATA.types[decls[i]!.kind]!.toLowerCase()}:${path}:${decls[i]!.qualified}`));
   const ids: string[] = [];
   order.forEach((i, k) => {

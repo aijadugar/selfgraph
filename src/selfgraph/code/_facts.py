@@ -85,11 +85,15 @@ def _package_modules(project: ProjectModel) -> None:
 def _declaration_ids(model: FileModel) -> list[str]:
     """Give a file's declarations their ids, numbering stubs such as @overload signatures after the others of a name.
 
+    CommonJS exports come after both.
+
     @param model (FileModel): the parsed file.
     @return (list[str]): the ids, in declaration order.
     """
     path = model.source.source_id
-    order = sorted(range(len(model.declarations)), key=lambda i: model.declarations[i].stub)
+    order = sorted(
+        range(len(model.declarations)), key=lambda i: (model.declarations[i].exported, model.declarations[i].stub)
+    )
     raw = [f"{_TYPES[model.declarations[i].kind].lower()}:{path}:{model.declarations[i].qualified}" for i in order]
     ids = dict(zip(order, _unique(raw), strict=True))
     return [ids[i] for i in range(len(order))]

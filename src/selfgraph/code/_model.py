@@ -41,6 +41,7 @@ class Declaration:
     signature: str
     excerpt: str
     stub: bool = False
+    exported: bool = False
     id: str = ""
 
 
@@ -88,6 +89,8 @@ class Route:
 class Request:
     method: str
     path: str
+    client: str
+    host: bool
     at: int
     span: Span
     excerpt: str

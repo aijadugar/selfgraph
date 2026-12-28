@@ -95,8 +95,8 @@ to check. Git output and URLs are omitted from errors.
 
 | Language | Id | Extensions | Declarations | Imports | Calls |
 |----------|----|------------|--------------|---------|-------|
-| TypeScript | `typescript`, `tsx` | `.ts` `.mts` `.cts`, `.tsx` | functions, generator functions, declared functions, classes, methods and method signatures, interfaces, type aliases, enums, namespaces, `const f = () => ...` and class fields holding a function | `import`, `export ... from`, `require()`, `import()` | calls, `new` |
-| JavaScript | `javascript` | `.js` `.jsx` `.mjs` `.cjs` | functions, classes, methods, `const f = () => ...`, class fields holding a function | same as TypeScript | calls, `new` |
+| TypeScript | `typescript`, `tsx` | `.ts` `.mts` `.cts`, `.tsx` | functions, generator functions, declared functions, classes, methods and method signatures, interfaces, type aliases, enums, namespaces, `const f = () => ...`, class fields holding a function, and functions assigned to `exports.f`, `module.exports.f`, or a key of `module.exports = {...}`, quoted or not | `import`, `export ... from`, `require()`, `import()` | calls, `new`, JSX elements whose name starts with a capital, such as `<Widget/>`, or is a member, such as `<ui.button/>` |
+| JavaScript | `javascript` | `.js` `.jsx` `.mjs` `.cjs` | functions, classes, methods, `const f = () => ...`, class fields holding a function, CommonJS exports as in TypeScript | same as TypeScript | calls, `new`, JSX elements as in TypeScript |
 | Python | `python` | `.py` `.pyi` | functions, classes; a function in a class is a method | `import`, `from ... import` | calls |
 | Java | `java` | `.java` | classes, records, interfaces, annotation types, enums, methods, constructors | `import` | method calls, `new` |
 | Go | `go` | `.go` | functions, methods (named by receiver type), structs, interfaces, other types | `import` | calls, exported composite literals |
@@ -119,6 +119,10 @@ C++ syntax, such as a class, a namespace, or a template. Export and annotation
 macros the grammar cannot parse, such as `class EXPORT Name` or a trailing
 `GUARDED_BY(mu)`, are read as blank space, and so are the directives of an `#if`
 block without an `#else`, so its body parses as plain code.
+
+A Kotlin file that does not parse as written is read again with a `;` before the
+closing brace of each body on one line, such as `class A { fun go() = 1 }`, which
+the grammar needs there.
 
 Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
 not parsed yet: no grammar for them is published at one version on both PyPI and
@@ -154,7 +158,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
 | `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
 | `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
-| `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines` |
+| `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines`, and `resolution`, see [Client calls](#client-calls) |
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
@@ -168,7 +172,7 @@ language `javascript`, and C and C++ share `c`.
 
 Resolution never guesses: a call or import is linked only when what the source
 and the project files say settles its target, and `resolution` records how
-(`scope`, `import`, `member`, or `path`). Anything else stays a call site or a
+(`scope`, `import`, `member`, or `path`; client calls have [their own](#client-calls)). Anything else stays a call site or a
 module. Nothing is matched by a name's spelling alone.
 
 ### Imports
@@ -245,7 +249,7 @@ says how its name was bound.
 | PHP | Maps a namespace to folders. |
 | C, C++, Ruby, Shell, Lua, Solidity | Look next to the file and at each root. |
 | Julia | `include("file.jl")` names a file. `using` and `import` name modules. |
-| TypeScript, JavaScript | `paths` and `baseUrl` in `tsconfig.json` or `jsconfig.json` map aliases. A `package.json` `name` maps to its `source`, `module`, or `main` file, so roots indexed together resolve across each other. |
+| TypeScript, JavaScript | `paths` and `baseUrl` in `tsconfig.json` or `jsconfig.json` map aliases; comments and trailing commas in them are accepted. A `package.json` `name` maps to its `source`, `module`, or `main` file, so roots indexed together resolve across each other. |
 
 - A Rust generic receiver resolves to the one trait inside the roots that bounds it. A
   method defined in impls in several files stays ambiguous. A call never resolves to a type
@@ -296,6 +300,11 @@ its class, as in Java and C#. In those languages the walk also takes the
 `EXTENDS` relation between a class that declares no constructor and its bases, so a
 change to a base constructor reaches the code that builds such a subclass. With
 several bases it takes each one, whichever constructor runs.
+
+A call through a base type links only to the base's method, since the receiver's
+runtime type is not known. So `impact` on an override, such as `Child.run`, leaves
+out the callers of `Base.run` that may reach it. Run `impact` on the base method
+too to see them.
 
 ```python
 callers = await graph.code.impact("function:src/app/models.py:format_name")
@@ -567,13 +576,15 @@ leaves the declaration around the registration, or the file for top-level code,
 as the one that exposes the endpoint. Routes in several files with the same
 method and path share one endpoint.
 
+### Client calls
+
 A client call whose URL is a string literal links its caller to an endpoint with
 `REQUESTS`:
 
 | Language | Client calls | Method |
 |----------|--------------|--------|
-| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete` | the `method` key, plain or quoted as in `{ "method": "POST" }`, and `GET` for `fetch` without one; unknown when the options are not an object literal, spread another object, have a computed key, or give `method` as shorthand or a non-literal |
-| Python | `requests.get("/p")` and `httpx.get`, and `post`, `put`, `patch`, `delete` | the function name |
+| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete`, `axios("/p", { method: "POST" })`, `axios({ url: "/p" })` and `axios.request({ url: "/p" })` | the `axios` function name, or the `method` key, plain or quoted as in `{ "method": "POST" }`, and `GET` without one; unknown when `method` is shorthand or a non-literal, or when the options of `fetch` are not an object literal, spread another object, or have a computed key |
+| Python | `requests.get("/p")` and `httpx.get`, and `post`, `put`, `patch`, `delete`, `requests.request("POST", "/p")` and `httpx.request`; the URL may be given as `url=` | the function name, or the `method` argument of `request`, unknown when it is not a literal |
 | Java | `RestTemplate` `getForObject`, `getForEntity`, `postForObject`, `postForEntity`, `postForLocation`, `patchForObject`, and `WebClient` `.get().uri("/p")` and the other methods | the method name |
 
 An absolute URL matches on its path, and a query or fragment is dropped, so
@@ -584,7 +595,23 @@ same or `ANY`; when it is unknown, any method matches. The call is linked only
 when exactly one endpoint in the graph matches, so `GET /users/me` with both
 `/users/me` and `/users/{id}` declared, or a path served by two services under
 different methods, stays unlinked. A template literal with `${...}`, a
-concatenation, or a variable is never read as a URL.
+concatenation, or a variable is never read as a URL. An `axios` call whose config
+sets `baseURL` is not linked, since its path may differ. Nor is `axios(...)` or
+`axios.request(...)` when its config is not an object literal, spreads another object,
+or has a computed key, which leaves both the method and the path open. The config is the last argument each `axios`
+function takes: a `baseURL` in the body of `post`, `put`, or `patch` is data.
+
+`resolution` says how well the call settles the endpoint, best first:
+
+| `resolution` | The call |
+|--------------|----------|
+| `route` | gives the method and a path without a host |
+| `host` | gives an absolute URL, whose host is not checked, so it may be another service, or passes `axios.get` and the other methods a config that may set `baseURL`: one that is not an object literal, spreads another object, or has a computed key |
+| `method` | leaves the method unknown |
+| `name` | is made on a parameter, a variable, or an indexed declaration that is only named like the client, such as `fetch` in `load({ fetch })` |
+
+A call gets the lowest that applies. When a caller reaches one endpoint with several
+calls, the relation has the best of them.
 
 ## Table mappings
 
@@ -648,6 +675,21 @@ in document order: the second gets `#2`, the third `#3`. A Python `@overload`
 signature is numbered after the other declarations of its name, so the
 implementation keeps the plain id. An id longer than 1000
 bytes is cut and ends with `~` and a digest of the whole.
+
+The number follows document order on every run, so adding a declaration with the
+same name above the others moves them: the old `#2` becomes `#3`, and what was
+stored on `#2`, such as facts, certifications, and history, then belongs to the
+code that now has that id. Look a numbered id up again after such an edit.
+
+To get the id of a function you know by name, find it, then pass the id on:
+
+```bash
+selfgraph entity find connect --type Function
+selfgraph code impact function:src/db.py:connect
+```
+
+Without `--type`, a function comes before the `CallSite` entities that share its
+name, but other declarations with that name can come first.
 
 ## Sources and evidence
 
@@ -771,6 +813,23 @@ indexing a subfolder skips what indexing the repository root would skip. A root
 that an ignore rule above it excludes indexes nothing and raises an
 `ignored_root` notice. Patterns are matched without backtracking, so
 a long line of `*` wildcards costs time linear in the path length.
+
+Tests are indexed like other code, which lets [`tests=True`](#tests-that-reach-a-symbol)
+find them. To leave them out, pass patterns such as
+`ignore=["tests/", "*_test.go", "*.test.ts"]`, or `--ignore` on the command line.
+
+Some measured runs on a laptop, into a SQLite file:
+
+| Code | First run | Unchanged run | SQLite file |
+|------|-----------|---------------|-------------|
+| 112 Python files | 36 s | | 127 MB |
+| 99 TypeScript files, 18,000 entities, 35,000 relations | 160 s, on a busy machine | 16 s | 129 MB |
+
+The time and the file grow with the number of declarations and calls more than
+with the number of files. For a large repository, index the folders you query
+with several roots or `ignore`, leave out generated and vendored code, use one
+namespace per codebase, and keep later runs incremental: only changed files are
+written again.
 
 ## Grammars
 

@@ -64,7 +64,7 @@ from .errors import (
 from .extraction.chunking import CHUNKINGS
 from .ids import _has_surrogate
 from .llm.base import summarize_error
-from .mcp.server import bounded_sync
+from .mcp.server import bounded_code_index, bounded_impact, bounded_sync
 from .models import (
     CodeIndexResult,
     CodeLimits,
@@ -1388,8 +1388,8 @@ async def _code_impact(graph, args):
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the code impact arguments.
-    @return (ImpactResult | ChangeImpactResult): the impact, or the change impact for --diff and --since, with a notice
-        per file whose indexed text is not the one a work tree diff reads.
+    @return (dict[str, Any]): the impact, or the change impact for --diff and --since, with a notice per file whose
+        indexed text is not the one a work tree diff reads, bounded unless --full-result.
     """
     if [args.id, args.diff, args.since].count(None) != 2:
         raise ValidationError("code impact takes an id, --diff, or --since, exactly one of them", field="id")
@@ -1411,13 +1411,13 @@ async def _code_impact(graph, args):
                 f"{result.start.id!r} is a file, and impact found no calls to follow from it; pass --relation-type "
                 "IMPORTS, or the id of a declaration in it",
             )
-        return result
+        return bounded_impact(to_jsonable(result), args.full_result)
     revisions, field = (args.diff, "diff") if args.since is None else (f"{args.since}...HEAD", "since")
     diff = git_diff(revisions, field)
     result = await graph.code.change_impact(diff, **options)
     if ".." not in revisions:
         result.notices[:0] = await stale_files(graph, diff)
-    return result
+    return bounded_impact(to_jsonable(result), args.full_result)
 
 
 async def _code_commits(graph, args):
@@ -1440,7 +1440,8 @@ async def _code_index(graph, args):
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed code index command.
-    @return (CodeIndexResult | None): the result, or None with --watch.
+    @return (dict[str, Any] | None): the result, whole for text output and --full-result, else bounded, or None
+        with --watch.
     """
     _check_watch(args)
     if args.watch and any(remote_name(root) is not None for root in args.directories):
@@ -1449,7 +1450,8 @@ async def _code_index(graph, args):
         result = _inserted(await graph.code.index(args.directories, **_code_options(args)))
         if not result.files:
             _note(args, "code index found no file it can index")
-        return result
+        full = args.full_result or getattr(args, "output", "json") == "text"
+        return bounded_code_index(to_jsonable(result), full)
     async for line in _code_watch(graph, args):
         print(line, flush=True)
 
@@ -2365,6 +2367,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="seconds between --watch polls (default 2)",
     )
+    ci.add_argument(
+        "--full-result",
+        action="store_true",
+        help="print every file and source diff in the JSON instead of the first 50 of each list and their counts",
+    )
     ci.set_defaults(func=_code_index)
     cm = code.add_parser(
         "impact",
@@ -2389,6 +2396,12 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
     cm.add_argument("--at-commit", metavar="SHA", help=_AT_COMMIT)
+    cm.add_argument(
+        "--full-result",
+        action="store_true",
+        help="print every entity and relation in full; without it, each list is cut to its first 50 entries and "
+        "each entity to its id, name, type, path, and line",
+    )
     cm.set_defaults(func=_code_impact)
     co = code.add_parser("commits", help="record the commits of a git folder as sources linked to the code they change")
     co.add_argument("directories", nargs="*", metavar="DIRECTORY", help="roots in a git working tree (default: .)")

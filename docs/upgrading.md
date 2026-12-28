@@ -179,6 +179,43 @@ real path. Symlinks to a folder are not affected.
   `uv.toml` applied to that install. After: it does not, so set `UV_INDEX_URL` or install the extra yourself when
   the command fails with `missing_package`.
 
+## Going back to 0.3.0
+
+0.3.0 has no `--tools` flag and no `sqlite`, `ladybug`, or `hydradb-cloud`
+store, so an MCP entry that uses one of them does not start there. Its own
+`selfgraph install` keeps the `env` of an entry it finds, old store settings
+included. Remove the entry of each agent before you change versions, with
+`--global` too when it is a user-level one:
+
+```bash
+selfgraph install claude --remove
+```
+
+With npm, run `npx -y @hydradb/selfgraph install claude --remove`. Then install
+0.3.0 with the store settings it should use, and restart the agent. For Python:
+
+```bash
+pip install "selfgraph[kuzu,mcp]==0.3.0"
+selfgraph install claude
+```
+
+For npm, with `-p falkordb` or `-p pg` in place of `-p kuzu` on FalkorDB or
+Postgres, and without it on the other stores:
+
+```bash
+npx -y -p @hydradb/selfgraph@0.3.0 -p kuzu selfgraph install claude
+```
+
+The entry this writes names no version, so npx would start the newest release.
+Change `@hydradb/selfgraph` to `@hydradb/selfgraph@0.3.0` in its `args`, as
+[above](#mcp-entries-from-the-typescript-030-install).
+
+With no store or URI set, 0.3.0 opens `~/.selfgraph/default.kuzu`. `selfgraph
+migrate` leaves that file as it was, so what you wrote after the upgrade is not
+there. 0.3.0 also opens any other Kuzu file or server graph you name. Do not
+point it at one this release has written to
+([why](#the-default-store-and-migrate)); restore a copy from before the upgrade.
+
 ## Python and TypeScript API
 
 - `llm_tasks` cannot disable all four extraction passes. Before: `insert.text` stored nothing and
@@ -237,6 +274,9 @@ real path. Symlinks to a folder are not affected.
   Before: `certified_by must be a non-empty string`, with no `field`.
 - An empty `SELFGRAPH_START_LOCAL` counts as unset. Before: it turned the local HydraDB node off.
   After: the default applies, which is on, so set it to `0`.
+- `selfgraph code index` and `code impact` cut their JSON output. Before: every record in full. After: the
+  first 50 of each list with `counts` and `truncated`, and `code impact` shows an entity as `id`,
+  `name`, `type`, `path` and `line`. Pass `--full-result` in a script that needs the rest.
 
 ## Changed ids
 

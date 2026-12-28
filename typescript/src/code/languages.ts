@@ -29,6 +29,7 @@ export type DeclarationSpec =
       head?: HeadRule;
       prefix?: string;
       rest?: boolean;
+      patterns?: string[];
     };
 
 export interface CallSpec {
@@ -37,6 +38,7 @@ export interface CallSpec {
   field?: string;
   types?: string[];
   capitalized?: boolean;
+  element?: boolean;
   until?: string;
   prefix?: string[];
 }
@@ -115,6 +117,7 @@ export interface LanguageSpec {
   extensions: string[];
   headers?: { from: string; extensions: string[]; syntax: string };
   macros?: string[];
+  closers?: string[];
   preprocessor?: boolean;
   branches?: boolean;
   grammar: GrammarSpec | null;

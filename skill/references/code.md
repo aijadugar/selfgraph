@@ -10,7 +10,8 @@ between files, `CALLS` and `CONSTRUCTS` where scopes, imports, and receiver type
 `REFERENCES` to a function passed or assigned by name,
 and `EXTENDS` and `IMPLEMENTS` from a type to its bases, and `EXPOSES` from an HTTP route's handler to its
 `Endpoint` (`endpoint:<METHOD> <path>`), and `REQUESTS` from a client call with a literal URL to the one
-endpoint it matches, each with evidence quoting the file. Ids look like `file:<path>` and
+endpoint it matches, whose `resolution` (`route`, `host`, `method`, or `name`, best first) says how well the call
+settles it, each with evidence quoting the file. Ids look like `file:<path>` and
 `function:<path>:<qualified name>`. Each file is a source: a rerun writes only changed files (`unchanged`
 costs nothing), and `remove_missing` retires deleted ones. CLI `selfgraph code index DIR... [--watch]` (and
 `selfgraph code hook install [DIR...]` to reindex on each commit, merge, and checkout). Remote roots accept `ref` in both SDKs
@@ -23,7 +24,9 @@ a change, `graph.code.impact(id)` follows `CALLS`, `CONSTRUCTS`, and `REFERENCES
 `{entity, distance, via}` nearest first, then by id. `graph.code.change_impact(diff_or_ranges)` starts from every
 declaration a unified diff or `{path: [[start, end]]}` touches and adds `changed`, `deleted`, and `notices`.
 CLI `selfgraph code impact ID [--out] [--tests] [--depth N]`, or `--diff main...HEAD` / `--since REF`; `--diff` alone
-reads what is not committed yet, so run `code index` first (a `stale_index` notice names each file it lacks). An index run in a git
+reads what is not committed yet, so run `code index` first (a `stale_index` notice names each file it lacks). Both CLI
+commands print the first 50 of each list, impact entities as `{id, name, type, path, line}`, with `counts` and `truncated`;
+`--full-result` prints everything. To get an id by name, `selfgraph entity find NAME --type Function`. An index run in a git
 work tree with no uncommitted changes records its HEAD commit as source `git-commit:<sha>`; `at_commit=SHA` on
 `code.impact`, `neighbors`, and `retrieve` (CLI `--at-commit`) reads the graph as indexed at that commit or its
 nearest indexed ancestor. See `docs/code.md`.

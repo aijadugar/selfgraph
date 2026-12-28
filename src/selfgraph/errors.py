@@ -827,6 +827,19 @@ def pip_command(*, isolated: bool = False) -> list[str]:
     return [sys.executable, *safe, "-m", "pip", "install"]
 
 
+def shell_command(parts: list[str], *, quote: str = "") -> str:
+    """Join a command for a message, naming PowerShell on Windows when a quoted program needs its call operator.
+
+    @param parts (list[str]): the program and its arguments.
+    @param quote (str): the mark to put around the whole command, such as an apostrophe.
+    @return (str): the command, such as `& "C:\\Program Files\\python.exe" -m pip in PowerShell`.
+    """
+    line = " ".join(f'"{part}"' if re.search(r"[\s\[]", part) else part for part in parts)
+    if sys.platform == "win32" and line.startswith('"'):
+        return f"{quote}& {line}{quote} in PowerShell"
+    return f"{quote}{line}{quote}"
+
+
 def install_command(*extras: str) -> str:
     """The shell command that adds selfgraph extras the way this selfgraph was installed: uv tool, pipx, or pip.
 
@@ -861,8 +874,7 @@ def install_command(*extras: str) -> str:
             if any(re.search(rf"extra\s*==\s*['\"]{re.escape(extra)}['\"]", requirement) for extra in extras)
         ]
         return "pipx inject selfgraph " + " ".join(f'"{name}"' for name in wanted or extras)
-    pip = " ".join(f'"{part}"' if " " in part else part for part in pip_command())
-    return f'{pip} "selfgraph[{",".join(extras)}]"'
+    return shell_command([*pip_command(), f"selfgraph[{','.join(extras)}]"])
 
 
 def needs_llm(what: str) -> ValidationError:

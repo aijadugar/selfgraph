@@ -3571,7 +3571,7 @@ def mcp_insert_reply():
     """Cut and compact insert results the way both MCP servers do before they send them.
 
     @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, a
-        value with null and empty fields, and a sync result bounded and in full.
+        value with null and empty fields, and a sync, a code index, and a change impact result bounded and in full.
     """
     ids = [{"id": f"e{i}"} for i in range(55)]
     warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
@@ -3593,8 +3593,24 @@ def mcp_insert_reply():
         + [removed, {"source_id": "c", "status": "unchanged", "source_diff": None, "result": None}],
         "warnings": warnings,
     }
-    sync = [mcp_server.compact(mcp_server.bounded_sync(json.loads(json.dumps(synced)), full)) for full in (False, True)]
-    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]}), *sync]
+    files = [{"path": f"{i}.py", "status": "unchanged", "source_diff": None} for i in range(55)]
+    files.append({"path": "a.py", "status": "updated", "source_diff": diff})
+    indexed = {"files": files, "skipped": ids, "notices": warnings, "warnings": []}
+    entities = [{"id": f"e{i}", "name": "n", "type": "T", "properties": {"path": "a.py", "line": i}} for i in range(55)]
+    plain = {**entities[0], "properties": {}}
+    via = {"id": "r", "type": "CALLS", "to_entity": "e0"}
+    impact = {"changed": entities, "reached": [{"entity": plain, "distance": 1, "via": via}]}
+    impact |= {"deleted": diff["kept"], "notices": warnings, "truncated": False}
+    bounded = [
+        mcp_server.compact(bound(json.loads(json.dumps(data)), full))
+        for bound, data in (
+            (mcp_server.bounded_sync, synced),
+            (mcp_server.bounded_code_index, indexed),
+            (mcp_server.bounded_impact, impact),
+        )
+        for full in (False, True)
+    ]
+    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]}), *bounded]
 
 
 async def insert_with_facts():

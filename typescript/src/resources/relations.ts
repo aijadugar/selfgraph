@@ -306,8 +306,8 @@ export class Relations extends Resource {
    * Create a new version of many relations in one write, reading and writing them in batches, as update does.
    *
    * Every relation is read and every change checked before anything is written, so a missing relation or an invalid
-   * change leaves the batch unwritten. Each id may appear once. On the auto-commit backends (HydraDB, Kuzu, FalkorDB)
-   * a store failure partway through the writes can leave earlier batches written.
+   * change leaves the batch unwritten. Each id may appear once. On the auto-commit backends (HydraDB, Kuzu, LadybugDB,
+   * FalkorDB) a store failure partway through the writes can leave earlier batches written.
    *
    * @param updates (ReadonlyArray<RelationUpdateOptions & { id: string }>): each relation's id with the options update takes.
    * @return (Relation[]): the new versions, in the order given.

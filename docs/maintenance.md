@@ -273,7 +273,8 @@ await graph.maintenance.migrate_attributes("Person", "default", key="status", va
 
 ```ts
 await graph.maintenance.migrateAttributes("Person", "rename", { from_key: "role", to_key: "title" });
-await graph.maintenance.migrateAttributes("Person", "default", { key: "status", value: null, dry_run: false });
+await graph.maintenance.migrateAttributes("Person", "drop", { key: "old", dry_run: false });
+await graph.maintenance.migrateAttributes("Person", "default", { key: "status", value: "active", dry_run: false });
 ```
 
 The sync client exposes the same Python method. CLI:

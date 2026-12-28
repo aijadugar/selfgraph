@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from dataclasses import dataclass
 
 from .._marks import MARK_CLASS, UPPERCASE_CLASS
 from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern, lower, upper
-from ..errors import LLM_HINT
+from ..errors import LLM_HINT, shell_command
 from ..models import EntityInput, Extraction, InsertWarning, ParsedDocument
 from .extractor import _FALLBACK_TYPE, LLMExtractor, _RelOut, _WarningSink, log_partial_failures
 
@@ -332,7 +333,9 @@ class NERExtractor(_WarningSink):
         else:
             entities, relations = _regex_extract(document.text)
             if _SPACY.has_lib:
-                engine = "heuristic regex; run 'python -m spacy download en_core_web_sm' for spaCy NER"
+                download = [sys.executable or "python", "-m", "spacy", "download", "en_core_web_sm"]
+                command = shell_command(download, quote="'")
+                engine = f"heuristic regex; run {command} for spaCy NER"
             else:
                 engine = "heuristic regex; install the 'ner' extra for spaCy NER"
         message = f"extracted without an LLM using {engine}; for model-based extraction, {LLM_HINT}"

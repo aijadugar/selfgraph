@@ -77,7 +77,7 @@ import { jsonIso, sleep } from "./internal/time.js";
 import { flushSpans } from "./internal/tracing.js";
 import { L_TOMBSTONE } from "./labels.js";
 import { summarizeError } from "./llm/index.js";
-import { boundedSync, type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
+import { boundedCodeIndex, boundedImpact, boundedSync, type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -860,13 +860,18 @@ async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
   };
 }
 
+/** Whether a command prints text rather than JSON. */
+function inText(cmd: { optsWithGlobals(): GlobalOptions }): boolean {
+  return (
+    outputMode(cmd.optsWithGlobals().output, process.env.SELFGRAPH_OUTPUT, process.stdout.isTTY === true) === "text"
+  );
+}
+
 /** Print a command's result: its JSON, or in text mode its summary, falling back to JSON when it has none. */
 function printResult(cmd: { optsWithGlobals(): GlobalOptions }, result: unknown, started: number): Promise<void> {
   const o = cmd.optsWithGlobals();
   if (result instanceof Text) return writeOut(`${result.text}\n`);
-  if (outputMode(o.output, process.env.SELFGRAPH_OUTPUT, process.stdout.isTTY === true) !== "text") {
-    return writeOut(`${dumps(result)}\n`);
-  }
+  if (!inText(cmd)) return writeOut(`${dumps(result)}\n`);
   const verbose = Number(o.verbose ?? 0);
   const quiet = o.quiet === true;
   const color = colorOn(o.color, process.env, process.stdout.isTTY === true);
@@ -1590,6 +1595,7 @@ type CodeFlags = {
   keepMissing?: true;
   watch?: true;
   watchInterval?: number;
+  fullResult?: true;
 } & Record<string, unknown>;
 
 /**
@@ -1707,7 +1713,7 @@ async function codeCommand(cmd: { optsWithGlobals(): GlobalOptions }, directorie
     return emit(cmd, async (g) => {
       const result = inserted(await g.code.index(directories, codeOptions(o)));
       if (!result.files.length) note(cmd, "code index found no file it can index");
-      return result;
+      return boundedCodeIndex(toJsonable(result) as Record<string, unknown>, o.fullResult === true || inText(cmd));
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -3375,6 +3381,10 @@ export function buildParser(): Command<[], GlobalOptions> {
   code
     .option("--watch", "keep polling the directories and index again when a file changes, until interrupted")
     .option("--watch-interval <SECONDS>", "seconds between --watch polls (default 2)", secondsArg)
+    .option(
+      "--full-result",
+      "print every file and source diff in the JSON instead of the first 50 of each list and their counts",
+    )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact [id]")
@@ -3395,6 +3405,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--at-commit <SHA>", AT_COMMIT)
+    .option(
+      "--full-result",
+      "print every entity and relation in full; without it, each list is cut to its first 50 entries and each entity to its id, name, type, path, and line",
+    )
     .action((id: string | undefined, o, cmd) =>
       emit(cmd, async (g) => {
         if ([id, o.diff, o.since].filter((v) => v === undefined).length !== 2) {
@@ -3420,14 +3434,14 @@ export function buildParser(): Command<[], GlobalOptions> {
               `${pyRepr(result.start.id)} is a file, and impact found no calls to follow from it; pass --relation-type IMPORTS, or the id of a declaration in it`,
             );
           }
-          return result;
+          return boundedImpact(toJsonable(result) as Record<string, unknown>, o.fullResult === true);
         }
         const range = o.diff === true ? "HEAD" : o.diff!;
         const [revisions, field] = o.since === undefined ? [range, "diff"] : [`${o.since}...HEAD`, "since"];
         const diff = gitDiff(revisions, field);
         const result = await g.code.changeImpact(diff, options);
         if (!revisions.includes("..")) result.notices.unshift(...(await staleFiles(g, diff)));
-        return result;
+        return boundedImpact(toJsonable(result) as Record<string, unknown>, o.fullResult === true);
       }),
     );
 

@@ -14,7 +14,7 @@ import {
   type SelfGraph,
   ValidationError,
 } from "../src/index.js";
-import { callTool, close, configure } from "../src/mcp.js";
+import { boundedImpact, callTool, close, configure } from "../src/mcp.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
 const STATS = "stats.py\ntotal 1 2\navg 5 6 total\nhelper 8 12\nhelper.inner 9 10 total\n";
@@ -290,6 +290,21 @@ describe("change impact from the CLI and MCP", () => {
     const bad = cli(["code", "impact", "--since", "nope"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toMatch(/git diff .* failed: /);
+  });
+
+  it("prints one page of deleted ids and notices unless --full-result", () => {
+    const deleted = Array.from({ length: 60 }, (_, i) => `function:stats.py:f${i}`);
+    const notices = deleted.map((message) => ({ code: "unknown_path", message }));
+    const result = () => ({ changed: [], reached: [], deleted, notices, truncated: false });
+    expect(boundedImpact(result())).toEqual({
+      changed: [],
+      reached: [],
+      deleted: deleted.slice(0, 50),
+      notices: notices.slice(0, 50),
+      counts: { changed: 0, reached: 0, deleted: 60, notices: 60 },
+      truncated: true,
+    });
+    expect(boundedImpact(result(), true)).toEqual(result());
   });
 
   it.runIf(available("python"))("names the files whose present text is not indexed on a work tree diff", () => {

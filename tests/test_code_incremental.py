@@ -283,6 +283,34 @@ def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, caps
     assert bad.value.field == "limit_files"
 
 
+def test_cli_code_index_prints_one_page_of_changed_files_unless_full_result(tmp_path, capsys):
+    root = tree(tmp_path, {"a.py": "def a():\n    pass\n", **{f"m{i:02}.py": f"x{i} = 1\n" for i in range(60)}})
+    g = fresh_graph("code-cli-bounded")
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root)])))
+    capsys.readouterr()
+    (root / "m59.py").write_text("x59 = 2\n", encoding="utf-8")
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root)])))
+    out = json.loads(capsys.readouterr().out)
+    assert (len(out["files"]), out["files"][0]["path"], out["files"][0]["status"]) == (50, "m59.py", "updated")
+    assert (out["counts"]["files"], out["truncated"]) == (61, True)
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--full-result"])))
+    full = json.loads(capsys.readouterr().out)
+    assert (len(full["files"]), "counts" in full, "truncated" in full) == (61, False, False)
+
+
+def test_cli_code_index_cuts_only_the_json_and_text_lists_every_changed_file(tmp_path, capsys):
+    root = tree(tmp_path, {f"m{i:02}.py": f"x{i} = 1\n" for i in range(60)})
+    paths = [f"m{i:02}.py" for i in range(60)]
+    for name, flags in (("code-text", []), ("code-quiet", ["-q"])):
+        args = build_parser().parse_args(["--output", "text", *flags, "code", "index", str(root)])
+        run(dispatch(fresh_graph(name), args))
+        lines = capsys.readouterr().out.splitlines()
+        assert [line.removeprefix("added ").split(" (")[0] for line in lines[:60]] == paths
+        assert lines[60:] == ([] if flags else ["60 files: 60 added; 60 entities, 0 relations"])
+    run(dispatch(fresh_graph("code-json"), build_parser().parse_args(["code", "index", str(root)])))
+    assert [f["path"] for f in json.loads(capsys.readouterr().out)["files"]] == paths[:50]
+
+
 def test_mcp_index_code_reads_only_inside_the_working_directory(tmp_path, monkeypatch):
     root = tree(tmp_path / "project", {"src/a.py": "def a():\n    pass\n"})
     monkeypatch.chdir(root)

@@ -127,6 +127,8 @@ import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } 
 import { modelShorthand } from "../../src/llm/index.js";
 import {
   allowedHosts,
+  boundedCodeIndex,
+  boundedImpact,
   boundedInsert,
   boundedSync,
   callTool,
@@ -4843,8 +4845,28 @@ function mcpInsertReply(): unknown[] {
     ],
     warnings,
   };
-  const sync = [false, true].map((full) => compact(boundedSync(JSON.parse(JSON.stringify(synced)), full)));
-  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] }), ...sync];
+  const files = [
+    ...Array.from({ length: 55 }, (_, i) => ({ path: `${i}.py`, status: "unchanged", source_diff: null })),
+    { path: "a.py", status: "updated", source_diff: diff },
+  ];
+  const indexed = { files, skipped: ids, notices: warnings, warnings: [] };
+  const entities = ids.map(({ id }, line) => ({ id, name: "n", type: "T", properties: { path: "a.py", line } }));
+  const via = { id: "r", type: "CALLS", to_entity: "e0" };
+  const impact = {
+    changed: entities,
+    reached: [{ entity: { ...entities[0], properties: {} }, distance: 1, via }],
+    deleted: diff.kept,
+    notices: warnings,
+    truncated: false,
+  };
+  const bounded = (
+    [
+      [boundedSync, synced],
+      [boundedCodeIndex, indexed],
+      [boundedImpact, impact],
+    ] as const
+  ).flatMap(([bound, data]) => [false, true].map((full) => compact(bound(JSON.parse(JSON.stringify(data)), full))));
+  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] }), ...bounded];
 }
 
 const USES_SPEC = {

@@ -429,6 +429,16 @@ function fits(request: Request, method: string, template: string[]): boolean {
 }
 
 /**
+ * Pick the best settled of the ways a caller's client calls reached one endpoint.
+ *
+ * @param kinds (Set<string>): the resolution kinds, at least one.
+ * @return (string): the kind to record.
+ */
+function strongest(kinds: Set<string>): string {
+  return ["route", "host", "method", "name"].find((kind) => kinds.has(kind))!;
+}
+
+/**
  * Write a qualified name with dots between its segments.
  *
  * @param name (string): the name, with ".", "::", or a backslash between segments.
@@ -531,6 +541,7 @@ class File {
   readonly narrows: Binding[] = [];
   readonly typing: Binding[] = [];
   readonly spaces = new Map<string, Sym>();
+  readonly exports = new Map<string, Sym[]>();
   readonly scopes: Scope[];
   readonly scopeStarts: number[];
   readonly comprehensions: Set<string>;
@@ -548,6 +559,9 @@ class File {
     this.selfs = this.r.self ?? [];
     this.supers = this.r.super ?? [];
     this.syms = model.declarations.map((decl) => new Sym(this, decl));
+    for (const sym of this.syms) {
+      if (sym.decl.exported) this.exports.set(sym.name, [...(this.exports.get(sym.name) ?? []), sym]);
+    }
     this.order = [...this.syms].sort(
       (a, b) => a.decl.span.start - b.decl.span.start || b.decl.span.end - a.decl.span.end,
     );
@@ -746,7 +760,8 @@ class Resolver {
       const own = spans.get(`${decl.span.start}:${decl.span.end}`);
       if (own !== undefined) own.decl = sym;
       const parted = sym.parent !== null && TYPE_KINDS.has(sym.parent.kind);
-      if (decl.owner_type || (sym.kind === "method" && !parted && !loose) || (parted && f.r.traits)) continue;
+      if (decl.exported || decl.owner_type || (sym.kind === "method" && !parted && !loose) || (parted && f.r.traits))
+        continue;
       if (parted && f.r.package === "declared" && sym.kind === "method" && sym.name === sym.parent!.name) continue;
       let scope = this.scopeAt(f, decl.span.start);
       while (scope.parent !== null && scope.start >= decl.span.start && scope.end <= decl.span.end) {
@@ -1410,7 +1425,7 @@ class Resolver {
       let hit: Value | null;
       if (name === "default") {
         const exported = m.model.bindings.filter((b) => b.kind === "default").map((b) => b.name);
-        const held = exported[0] ?? (m.top.names.has(name) ? name : null);
+        const held = exported[0] ?? (m.top.names.has(name) || m.exports.has(name) ? name : null);
         hit = held !== null ? this.top(m, held, types) : null;
       } else {
         hit = this.top(m, name, types);
@@ -1422,7 +1437,7 @@ class Resolver {
   }
 
   /**
-   * What a file's top level binds under a name, including what it imports or re-exports and a returned table's fields.
+   * What a file gives another under a name: a function assigned to its CommonJS exports, else what its top level binds, including what it imports or re-exports and a returned table's fields.
    *
    * @param m (File): the file.
    * @param name (string): the name.
@@ -1430,6 +1445,8 @@ class Resolver {
    * @return (Value | null): the binding, or null.
    */
   top(m: File, name: string, types = false): Value | null {
+    const exported = types ? undefined : m.exports.get(name);
+    if (exported !== undefined) return exported.length === 1 ? ["sym", exported[0]!] : null;
     const entries = m.top.names.get(name) ?? [];
     const sym = pick(entries, types);
     if (sym !== null) return ["sym", sym];
@@ -2868,6 +2885,27 @@ class Resolver {
   }
 
   /**
+   * Say how well a client call settles the endpoint it matches, by the weakest thing it leaves open.
+   *
+   * @param f (File): the file.
+   * @param request (Request): the client call.
+   * @return (string): "name" when the client is a parameter, variable, or indexed declaration that only shares the
+   *   library's name, "method" when the method is unknown, "host" when the URL names a host, or "route".
+   */
+  requested(f: File, request: Request): string {
+    let scope: Scope | null = this.scopeAt(f, request.at);
+    while (
+      scope !== null &&
+      (!scope.names.has(request.client) || (scope.decl !== null && TYPE_KINDS.has(scope.decl.kind)))
+    )
+      scope = scope.parent;
+    const entries = request.client && scope !== null ? scope.names.get(request.client)! : [];
+    if (entries.length && !entries.some(([kind, b]) => kind === "import" && this.importOf(f, b as Binding) === null))
+      return "name";
+    return !request.method ? "method" : request.host ? "host" : "route";
+  }
+
+  /**
    * Resolve every import, base, call, function reference, route handler, and client call of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
@@ -3027,20 +3065,28 @@ class Resolver {
           resolution: how,
         });
       }
+      const settled = new Map<string, Set<string>>();
+      const requested: [string, string, Request][] = [];
       for (const request of model.requests) {
         const reached = new Set(
           [...endpoints.values()].filter(([, m, segs]) => fits(request, m, segs)).map(([id]) => id),
         );
         if (reached.size !== 1) continue;
-        const caller = this.declAt(f, request.at);
+        const source = this.declAt(f, request.at)?.id ?? model.id;
+        const target = [...reached][0]!;
+        const key = `${source}\0${target}`;
+        settled.set(key, (settled.get(key) ?? new Set<string>()).add(this.requested(f, request)));
+        requested.push([source, target, request]);
+      }
+      for (const [source, target, request] of requested) {
         out.push({
           source_id: f.sid,
-          from_id: caller !== null ? caller.id : model.id,
+          from_id: source,
           type: "REQUESTS",
-          to_id: [...reached][0]!,
+          to_id: target,
           span: request.span,
           excerpt: request.excerpt,
-          resolution: "",
+          resolution: strongest(settled.get(`${source}\0${target}`)!),
         });
       }
     }

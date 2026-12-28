@@ -142,7 +142,7 @@ export class Entities extends Resource {
    *
    * @param name (string | null): the name or alias, matched ignoring letter case, then accents, or by the id it derives; null to look up options.external_id.
    * @param options (EntityFindOptions): external_id, one {system: id} pair matched exactly in place of a name; the type to keep, which ignores letter case and, with a schema, matches an alias's type and a type's subtypes; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
-   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then by id. An entity only removed or replaced sources state, with no current relation, is left out.
+   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then declarations before call sites, then by id. An entity only removed or replaced sources state, with no current relation, is left out.
    */
   async find(name: string | null = null, options: EntityFindOptions = {}): Promise<EntityMatch[]> {
     checkOptions("entities.find", options, FIND_KEYS);
@@ -314,8 +314,8 @@ export class Entities extends Resource {
    * Update many entities in one write, reading and writing them in batches, as update does for one.
    *
    * Every id is read and every field checked before anything is written, so a missing entity or an invalid field
-   * leaves the batch unwritten. Each id may appear once. On the auto-commit backends (HydraDB, Kuzu, FalkorDB) a
-   * store failure partway through the writes can leave earlier batches written.
+   * leaves the batch unwritten. Each id may appear once. On the auto-commit backends (HydraDB, Kuzu, LadybugDB,
+   * FalkorDB) a store failure partway through the writes can leave earlier batches written.
    *
    * @param updates (ReadonlyArray<EntityUpdateFields & { id: string }>): each entity's id with the fields update takes.
    * @return (Entity[]): the updated entities, in the order given.

@@ -373,6 +373,10 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   `404` with JSON-RPC error `-32600` (`Session not found`), so the client opens a
   new session. While 10,000 are open, a request that would open another gets
   `503` with `-32603` (`Too many open sessions`); open sessions are unaffected.
+- **Request size.** The Python server takes a request body of at most 4 MiB, the
+  default of the Python `mcp` package. A larger request gets `413` with the plain
+  text `Request body too large`, not a JSON-RPC error. Split a large
+  `insert_facts` call into several.
 
 ## Instructions
 

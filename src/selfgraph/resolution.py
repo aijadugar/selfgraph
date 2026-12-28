@@ -720,7 +720,7 @@ async def find_entities(
     @param spellings (Callable[[str], list[str]] | None): maps a type to every type a stored entity can carry and
         still match it, or None for the type alone.
     @param external_id (tuple[str, str] | None): the system and id to match exactly, when name is None.
-    @return (list[EntityMatch]): the matches, highest score first, then by id.
+    @return (list[EntityMatch]): the matches, highest score first, then declarations before call sites, then by id.
     """
     types = None
     if type is not None:
@@ -757,7 +757,7 @@ async def find_entities(
             hit = None if wanted is not None and key(ent.type) not in wanted else score(ent)
             if hit is not None:
                 found.append(EntityMatch(entity=ent, score=hit[0], matched=hit[1]))
-    found.sort(key=lambda m: (-m.score, m.entity.id))
+    found.sort(key=lambda m: (-m.score, m.entity.type == "CallSite", m.entity.id))
     return await _ops.live_ranked(runner, ns, found, limit, lambda m: m.entity.id)
 
 

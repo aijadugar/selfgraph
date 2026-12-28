@@ -57,6 +57,13 @@ The type declarations reference `Symbol.asyncDispose`. With `skipLibCheck: false
 or to use `await using` in your code, use `@types/node` 20 or newer, or add
 `"esnext.disposable"` to `lib` in `tsconfig.json`.
 
+The type declarations are checked with TypeScript 5.5 and newer; older
+versions are not supported. The `@hydradb/selfgraph/mcp` and
+`@hydradb/selfgraph/testing` entry points are found only through the package's
+`exports`, so they need `moduleResolution` `node16`, `nodenext`, or `bundler`.
+With `node10` (the old `node`), `tsc` reports
+`TS2307: Cannot find module '@hydradb/selfgraph/mcp'`.
+
 ## Naming
 
 Method names are camelCase, and options go in a trailing object. Model fields and
