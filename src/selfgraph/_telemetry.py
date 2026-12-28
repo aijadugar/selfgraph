@@ -495,6 +495,10 @@ class UsageReporter:
             except asyncio.TimeoutError:
                 if transport is not None:
                     transport.abort()
+            except asyncio.CancelledError:
+                if transport is not None:
+                    transport.abort()
+                raise
             except OSError:
                 pass
 

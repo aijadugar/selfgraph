@@ -166,6 +166,17 @@ class _FakeWriter:
             raise self._wait_closed_error
 
 
+class _BlockedWaitClosedWriter(_FakeWriter):
+    def __init__(self):
+        super().__init__()
+        self.wait_closed_started = asyncio.Event()
+
+    async def wait_closed(self):
+        self.wait_closed_calls += 1
+        self.wait_closed_started.set()
+        await asyncio.Event().wait()
+
+
 class _FakeReader:
     def __init__(self, line=b"HTTP/1.1 204 No Content\r\n", error=None, hang=False):
         self._line = line
@@ -484,6 +495,24 @@ def test_post_timeout_is_bounded_when_wait_closed_stalls(monkeypatch):
     asyncio.run(check())
     assert writer.closed and writer.wait_closed_calls == 1
     assert writer.transport.aborted
+
+
+def test_post_aborts_the_transport_when_wait_closed_is_cancelled(monkeypatch):
+    writer = _BlockedWaitClosedWriter()
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 60)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        send = asyncio.create_task(reporter._post(b"{}"))
+        await asyncio.wait_for(writer.wait_closed_started.wait(), 5)
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(send, 5)
+        assert writer.closed and writer.wait_closed_calls == 1
+        assert writer.transport.aborted
+
+    asyncio.run(check())
 
 
 def test_shutdown_is_bounded_when_wait_closed_stalls(home, monkeypatch):
