@@ -27,6 +27,7 @@ T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
 SCHEMA_VERSION = 2
 INTERVAL = 60
+CLOSE_TIMEOUT = 1
 DEFAULT_URL = "https://telemetry.hydradb.com/v1/selfgraph-usage"
 NOTICE = (
     "SelfGraph sends anonymous usage counts to HydraDB: which operations run, how long they take, and error codes, "
@@ -488,8 +489,14 @@ class UsageReporter:
             return int((await reader.readline()).split()[1])
         finally:
             writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            transport = getattr(writer, "transport", None)
+            try:
+                await asyncio.wait_for(writer.wait_closed(), CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                if transport is not None:
+                    transport.abort()
+            except OSError:
+                pass
 
     async def _send(self, payload: bytes) -> None:
         """POST one report with bounded retries and no redirects. @return (None): best-effort delivery."""

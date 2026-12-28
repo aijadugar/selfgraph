@@ -130,13 +130,23 @@ def fake_graph():
     return SimpleNamespace(namespace="default", store=None, schema=None, _llm=None)
 
 
+class _FakeTransport:
+    def __init__(self):
+        self.aborted = False
+
+    def abort(self):
+        self.aborted = True
+
+
 class _FakeWriter:
-    def __init__(self, drain_error=None, wait_closed_error=None):
+    def __init__(self, drain_error=None, wait_closed_error=None, wait_closed_delay=0):
         self.written = b""
         self.closed = False
         self.wait_closed_calls = 0
+        self.transport = _FakeTransport()
         self._drain_error = drain_error
         self._wait_closed_error = wait_closed_error
+        self._wait_closed_delay = wait_closed_delay
 
     def write(self, data):
         self.written += data
@@ -150,6 +160,8 @@ class _FakeWriter:
 
     async def wait_closed(self):
         self.wait_closed_calls += 1
+        if self._wait_closed_delay:
+            await asyncio.sleep(self._wait_closed_delay)
         if self._wait_closed_error is not None:
             raise self._wait_closed_error
 
@@ -455,6 +467,42 @@ def test_post_suppresses_a_wait_closed_error(monkeypatch):
 
     asyncio.run(check())
     assert writer.closed and writer.wait_closed_calls == 1
+
+
+def test_post_timeout_is_bounded_when_wait_closed_stalls(monkeypatch):
+    writer = _FakeWriter(wait_closed_delay=60)
+    _install_fake_connection(monkeypatch, _FakeReader(hang=True), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 0.05)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        started = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(reporter._post(b"{}"), 0.1)
+        assert time.monotonic() - started < 1
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+    assert writer.transport.aborted
+
+
+def test_shutdown_is_bounded_when_wait_closed_stalls(home, monkeypatch):
+    writer = _FakeWriter(wait_closed_delay=60)
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 0.05)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        monkeypatch.setattr(reporter, "_hand_off", lambda payload: None)
+        assert await reporter.measure("retrieve", fake_graph(), asyncio.sleep(0, result=42)) == 42
+        started = time.monotonic()
+        await asyncio.wait_for(reporter.close(), 1)
+        assert time.monotonic() - started < 1
+        assert reporter.task.done()
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+    assert writer.transport.aborted
 
 
 def test_closing_a_reporter_after_sending_emits_no_unclosed_transport_warnings(receiver, home, monkeypatch):
