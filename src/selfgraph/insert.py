@@ -334,6 +334,7 @@ class Insert:
             chunking=chunking,
             fingerprint=fingerprint,
             held=extractor.held if isinstance(extractor, LLMExtractor) else None,
+            held_titles=extractor.held_titles if isinstance(extractor, LLMExtractor) else frozenset(),
             held_facts=extractor.held_facts if isinstance(extractor, LLMExtractor) else (),
             sizes=sizes,
         )

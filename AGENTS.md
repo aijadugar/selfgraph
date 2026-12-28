@@ -108,8 +108,9 @@ registry from the tag. A `vX.Y.Z` tag publishes the Python package to PyPI; bump
 `__version__` in `src/selfgraph/__init__.py` first. A `ts-vX.Y.Z` tag publishes
 `typescript/` to npm; bump `version` in `typescript/package.json` and
 `typescript/package-lock.json` first. Both jobs fail when the tag and the version
-differ. Before tagging, move the Unreleased entries in `CHANGELOG.md` under the
-new version. Never publish by hand.
+differ. The two SDKs are released on their own, so `__version__` and the npm
+`version` may differ; nothing checks that they match. Before tagging, move the
+Unreleased entries in `CHANGELOG.md` under the new version. Never publish by hand.
 
 ## Do not
 

@@ -78,6 +78,14 @@ def test_llm_tasks_route_enabled_passes_and_skip_disabled_passes():
     assert [name for name, *_ in default.calls] == ["_DecisionsOut"]
 
 
+def test_llm_extraction_with_every_pass_disabled_is_refused():
+    tasks = {name: {"enabled": False} for name in ("entities", "relations", "preferences", "decisions")}
+    with pytest.raises(ValidationError, match="disables every extraction pass") as caught:
+        fresh_graph(llm=FakeLLM(), llm_tasks=tasks)
+    assert (caught.value.code, caught.value.field) == ("invalid_setting", "llm_tasks")
+    assert fresh_graph(llm=FakeLLM(), llm_tasks=tasks, extraction="regex").tiers["extraction"] == "regex"
+
+
 def test_llm_tasks_route_judge_and_resolution_overrides():
     default = FakeLLM()
     judge = Judge()

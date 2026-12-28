@@ -584,7 +584,7 @@ def test_bad_llm_settings_raise_invalid_setting_from_every_entry_point(monkeypat
     cases = [("llm_timeout", v) for v in BAD_LLM_TIMEOUTS] + [("llm_concurrency", v) for v in BAD_LLM_CONCURRENCIES]
     for setting, value in cases:
         kind = "a positive number of seconds" if setting == "llm_timeout" else "a positive integer"
-        message = f"{setting} must be {kind}, got {value!r}"
+        message = f"{setting} must be {kind}, got {value!r} (from SELFGRAPH_{setting.upper()})"
         monkeypatch.setenv(f"SELFGRAPH_{setting.upper()}", value)
         for call in (
             partial(check_settings, GraphSettings(**{setting: value})),

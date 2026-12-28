@@ -22,6 +22,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { buildParser, main } from "../src/cli.js";
 import { buildGraph, SelfGraph } from "../src/client.js";
 import { surfaceHint, ValidationError, WARNING_HINTS } from "../src/errors.js";
+import { setLogger } from "../src/internal/log.js";
 import { pyRepr } from "../src/internal/py.js";
 import { checkLlmConfig } from "../src/llm/index.js";
 import type { Page } from "../src/models.js";
@@ -195,7 +196,7 @@ describe("built CLI against Kuzu", () => {
     expect(result.err).toContain(
       `error[invalid_argument]: cannot read ${pyRepr(bad)}: not valid UTF-8; save the file as UTF-8 and try again`,
     );
-    expect(result.err).toContain("field: path");
+    expect(result.err).toContain("field: schema");
     expect(result.err).not.toContain("stack");
   });
 
@@ -312,10 +313,12 @@ describe("built CLI against Kuzu", () => {
     const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
     expect(lines.slice(1).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
       "entity_created t:anvil",
-      `relation_added ${rel.id} revision 1`,
-      `relation_certified ${rel.id} revision 1`,
+      `relation_added ${rel.id} revision 1: t:ann -[USES]-> t:anvil`,
+      `relation_certified ${rel.id} revision 1: t:ann -[USES]-> t:anvil`,
       `preference_added ${pref.id} revision 1`,
     ]);
+    expect(lines.slice(1).every((line) => /^\S+Z /.test(line))).toBe(true);
+    expect(lines[0]).toMatch(/^Changes \(\S+Z, \S+Z\]$/);
     const bad = cli([...args, "--entity", "anvil"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toContain("entity id must be 'type:name'");
@@ -592,6 +595,21 @@ describe("built CLI against Kuzu", () => {
     );
   });
 
+  it("warns about host, port, and transport variables on mcp, and takes --no-read-only and --no-allow-remote-code", () => {
+    const env = { SELFGRAPH_HOST: "x", SELFGRAPH_PORT: "x", SELFGRAPH_TRANSPORT: "x" };
+    expect(cli([...kuzu, "version"], { env })).toMatchObject({ code: 0, err: "" });
+    const bad = { SELFGRAPH_READ_ONLY: "maybe", SELFGRAPH_ALLOW_REMOTE_CODE: "maybe", SELFGRAPH_TOOLS: "every" };
+    const res = cli([...kuzu, "mcp", "--no-read-only", "--no-allow-remote-code"], { env: { ...env, ...bad } });
+    const warnings = ["host", "port", "transport"].map(
+      (key) =>
+        `warning: SELFGRAPH_${key.toUpperCase()} is not a selfgraph setting and is ignored; did you mean '--${key}'?\n`,
+    );
+    expect(res.code).toBe(2);
+    expect(res.err.startsWith(`${warnings.join("")}error[invalid_setting]: tools must be one of core, write`)).toBe(
+      true,
+    );
+  });
+
   it("checks every setting and settings file before version and mcp, exiting 2", () => {
     const prompts = (user: string, version?: string) =>
       JSON.stringify({ entities: { system: "s", user, ...(version ? { version } : {}) } });
@@ -636,7 +654,7 @@ describe("built CLI against Kuzu", () => {
       [
         [],
         { SELFGRAPH_PROMPTS: prompts("{text}") },
-        "error[invalid_argument]: invalid prompts: entities.version: field required\n",
+        "error[invalid_argument]: invalid prompts: entities.version: field required (from SELFGRAPH_PROMPTS)\n",
       ],
       [["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"],
       [["--instructions", join(dir, "nofile.json")], {}, "cannot read"],
@@ -1350,6 +1368,84 @@ describe("CLI settings", () => {
     const fromEnv = settingsFromEnv({ store: "neo4j", uri: "bolt://localhost:7687" }, { SELFGRAPH_NAMESPACE: "" });
     expect(() => buildGraph(fromEnv)).toThrow(/namespace cannot be empty/);
     expect(buildGraph({ ...neo4j, namespace: undefined as never }).namespace).toBe("default");
+  });
+
+  it("counts an empty variable as unset except the uri and the namespace", () => {
+    const keys = ["contradiction", "resolver", "schema", "instructions", "prompts"] as const;
+    const env = Object.fromEntries(keys.map((key) => [`SELFGRAPH_${key.toUpperCase()}`, ""]));
+    const checked = checkSettings(settingsFromEnv({ store: "kuzu", uri: "x.kuzu" }, env));
+    expect(keys.map((key) => checked[key])).toEqual([null, null, null, null, null]);
+    for (const key of ["uri", "namespace"]) {
+      const settings = settingsFromEnv({ store: "kuzu" }, { [`SELFGRAPH_${key.toUpperCase()}`]: "" });
+      expect(() => checkSettings(settings)).toThrow(expect.objectContaining({ field: key }));
+    }
+  });
+
+  it("names the field of a bad setting and the variable it came from", () => {
+    const bad = { level: "huge", max_tier: "huge", schema_mode: "loose", contradiction: "x", resolver: "x" };
+    for (const [key, value] of Object.entries({ ...bad, namespace: " team" })) {
+      const name = `SELFGRAPH_${key.toUpperCase()}`;
+      vi.stubEnv(name, value);
+      try {
+        expect(() => checkSettings(settingsFromEnv({ store: "kuzu", uri: "x.kuzu" }))).toThrow(
+          expect.objectContaining({ field: key, message: expect.stringMatching(new RegExp(` \\(from ${name}\\)$`)) }),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+    expect(() => checkSettings({ ...DEFAULT_SETTINGS, store: "kuzu", uri: "x.kuzu", level: "huge" })).toThrow(
+      expect.objectContaining({ field: "level", message: "level must be one of light, balanced, max, got 'huge'" }),
+    );
+  });
+
+  it("names the variable of a setting read from JSON or used later", () => {
+    const settings = { store: "kuzu", uri: "x.kuzu" };
+    const failure = (name: string, value: string, run: () => unknown) => {
+      vi.stubEnv(name, value);
+      try {
+        run();
+      } catch (exc) {
+        const { field, message } = exc as ValidationError;
+        return [field, message.split(` (from ${name})`).length - 1];
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      return null;
+    };
+    const missing = "missing-settings.json";
+    for (const key of ["schema", "instructions", "prompts", "llm_tasks"]) {
+      for (const value of [missing, "{"]) {
+        const found = failure(`SELFGRAPH_${key.toUpperCase()}`, value, () => checkSettings(settingsFromEnv(settings)));
+        expect(found, `${key} ${value}`).toEqual([key, 1]);
+      }
+    }
+    const check = (extra = {}) => checkSettings(settingsFromEnv({ ...settings, ...extra }));
+    expect(failure("SELFGRAPH_SCHEMA", '{"x": 1}', check)).toEqual(["x", 1]);
+    expect(failure("SELFGRAPH_LLM_MODEL", "bogus/x", check)).toEqual(["llm_model", 1]);
+    expect(failure("SELFGRAPH_LLM_PROVIDER", "bogus", () => check({ llm_model: "x" }))).toEqual(["llm_provider", 1]);
+    const open = () => buildGraph(settingsFromEnv({ store: "neo4j" }));
+    expect(failure("SELFGRAPH_URI", "nonsense", open)).toEqual(["uri", 1]);
+    expect(cli(["--store", "kuzu", "--uri", "x.kuzu", "version"], { env: { SELFGRAPH_OUTPUT: "yaml" } }).err).toContain(
+      "output must be one of auto, json, text, got 'yaml' (from SELFGRAPH_OUTPUT)\n",
+    );
+  });
+
+  it("warns about a misspelt variable in fromEnv", async () => {
+    const logged: string[] = [];
+    const previous = setLogger((message) => logged.push(message));
+    vi.stubEnv("SELFGRAPH_NAMESPCE", "team");
+    try {
+      const graph = SelfGraph.fromEnv({ store: "kuzu", uri: ":memory:" });
+      expect(graph.namespace).toBe("default");
+      await graph.close();
+    } finally {
+      vi.unstubAllEnvs();
+      setLogger(previous);
+    }
+    expect(logged).toContain(
+      "SELFGRAPH_NAMESPCE is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_NAMESPACE'?",
+    );
   });
 
   it("lets a given LLM key ignore both key variables", async () => {

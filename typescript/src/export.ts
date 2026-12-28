@@ -357,7 +357,9 @@ export function factsDocument(
         properties: r.properties,
         event_time: iso(r.event_time),
         evidence: cited(r.id),
-        certifications: r.certifications.map((c) => setFields({ by: c.by, at: iso(c.at), until: iso(c.until) })),
+        certifications: r.certifications.map((c) =>
+          setFields({ by: c.by, at: iso(c.at), until: iso(c.until), note: c.note }),
+        ),
       }),
     })),
     preferences: byId(preferences).map((p) => ({

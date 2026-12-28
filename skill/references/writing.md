@@ -167,6 +167,7 @@ that alternative.
 r = await graph.relations.create("person:jane", "WORKS_AT", "company:acme", properties={"title": "CEO"})
 await graph.relations.get(r.id)
 await graph.relations.list(from_entity="person:jane", type=None, to_entity=None)
+await graph.relations.list(certified=False)
 await graph.relations.update(r.id, set_properties={"title": "Chair"})
 await graph.relations.update_many([{"id": r.id, "set_properties": {"title": "Chair"}}])
 await graph.relations.versions(r.id)

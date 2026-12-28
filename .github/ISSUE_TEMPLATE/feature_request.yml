@@ -1,0 +1,42 @@
+name: Feature request
+description: Ask for new behaviour in SelfGraph
+title: "Feature: "
+labels: [feature]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Search open issues first. One feature per issue. A maintainer approves an
+        issue with `/approved` before a PR can link it; see CONTRIBUTING.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed behaviour
+      description: What SelfGraph should do instead, from a user's point of view.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: How a reviewer can tell the feature is done, one check per line.
+    validations:
+      required: true
+  - type: dropdown
+    id: sdk
+    attributes:
+      label: Which SDK
+      description: The two SDKs are kept in parity. Pick Both unless the feature only makes sense in one.
+      options:
+        - Python
+        - TypeScript
+        - Both
+    validations:
+      required: true

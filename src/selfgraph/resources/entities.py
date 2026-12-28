@@ -16,7 +16,7 @@ from ..models import (
     DeleteResult,
     Entity,
     EntityMatch,
-    Evidence,
+    EvidenceRecord,
     InsertResult,
     InsertWarning,
     JsonValue,
@@ -240,13 +240,13 @@ class Entities(Resource):
 
     async def evidence(
         self, id: str, *, cursor: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, **options: Unpack[_NoOptions]
-    ) -> Page[Evidence]:
+    ) -> Page[EvidenceRecord]:
         """List the evidence records supporting an entity, one per source, version, chunk, and quote.
 
         @param id (str): the entity id.
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
-        @return (Page[Evidence]): evidence ordered by evidence id; raises NotFoundError for an unknown entity.
+        @return (Page[EvidenceRecord]): evidence ordered by evidence id; raises NotFoundError for an unknown entity.
         """
         check_options("entities.evidence", options, ["cursor", "limit"])
         return await self._page(_ops.list_evidence, id, kind="entity", cursor=cursor, limit=limit)

@@ -156,6 +156,10 @@ it("reads the server schedule from options, then the environment", () => {
     expect(() => maintenanceSchedule(settings, { maintenanceEvery: "1h", maintenancePrune: prune })).toThrow(message);
   }
   expect(() => maintenanceSchedule(settings, { maintenanceEvery: "0m" })).toThrow("invalid maintenance_every: '0m'");
+  vi.stubEnv("SELFGRAPH_MAINTENANCE_PRUNE", '{"orphan": true}');
+  expect(() => maintenanceSchedule(settings, {})).toThrow(/ \(from SELFGRAPH_MAINTENANCE_PRUNE\)$/);
+  vi.stubEnv("SELFGRAPH_MAINTENANCE_EVERY", "0m");
+  expect(() => maintenanceSchedule(settings, {})).toThrow(/ \(from SELFGRAPH_MAINTENANCE_EVERY\)$/);
   vi.unstubAllEnvs();
 });
 

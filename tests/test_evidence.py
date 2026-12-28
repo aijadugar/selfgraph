@@ -143,6 +143,21 @@ def test_evidence_cursor_does_not_hide_an_unknown_object():
         assert missing in str(exc.value)
 
 
+@pytest.mark.parametrize("how", ["retired", "replaced"])
+def test_evidence_of_a_withdrawn_source_is_marked(how):
+    g = fresh_graph("ev-withdrawn")
+    run(g.insert.facts(FACTS, source_id="wiki"))
+    run(g.insert.text("Ada works at Acme.", source_id="note", facts=FACTS))
+    run(g.relations.update(REL, evidence=[EvidenceInput(source_id="hand", quote="Ada is at Acme")]))
+    if how == "retired":
+        run(g.sources.retire("note"))
+    else:
+        run(g.insert.text("Ada left.", source_id="note", facts={}, replace_source=True))
+    for listed in (g.relations.evidence(REL), g.entities.evidence("person:ada")):
+        marks = {e.source_id: e.is_current for e in run(listed).items}
+        assert (marks["wiki"], marks["note"], marks.get("hand", True)) == (True, False, True)
+
+
 def test_sync_client_lists_evidence():
     with SyncSelfGraph(store=make_store(), namespace=unique_ns("ev")) as g:
         g.insert.facts(FACTS, source_id="s1")

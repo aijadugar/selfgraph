@@ -59,6 +59,30 @@ def test_create_decision_with_steps():
     assert dec.alternative_entities == ["company:neo4j"]
 
 
+def test_an_outcome_is_never_also_an_alternative():
+    g = fresh_graph("dec-chosen")
+    seed(g)
+    both = {"outcome_entity": "company:neo4j", "alternative_entities": ["Company:Neo4j", "team:core"]}
+    match = "alternative_entities lists the outcome_entity 'company:neo4j'"
+    with pytest.raises(ValidationError, match=match) as caught:
+        run(g.decisions.create("Pick", **both))
+    assert caught.value.field == "alternative_entities"
+    dec = run(g.decisions.create("Pick", alternative_entities=["company:neo4j", "team:core"]))
+    with pytest.raises(ValidationError, match=match):
+        run(g.decisions.update(dec.id, outcome_entity="company:neo4j"))
+    for facts in ({"title": "Pick", "outcome_entity": "company:neo4j"}, {"title": "Pick again", **both}):
+        res = run(g.insert.facts({"decisions": [facts]}))
+        [stored] = res.decisions
+        assert (stored.outcome_entity, stored.alternative_entities) == ("company:neo4j", ["team:core"])
+        assert [(w.code, w.message) for w in res.warnings] == [
+            (
+                "outcome_in_alternatives",
+                f"decision {stored.id} listed its outcome company:neo4j as an alternative, "
+                "so that alternative was dropped",
+            )
+        ]
+
+
 def test_update_in_place_keeps_steps():
     g = new_graph()
     r1, r2 = seed(g)

@@ -1,8 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: Discord
     url: https://discord.gg/HcBKJHXmnu
-    about: Ask a question or discuss a change in #pr-discussion before opening an issue.
+    about: Ask a question. Open an issue for a change, and discuss its PR in #pr-discussion.
   - name: Report a vulnerability
     url: https://github.com/hydra-db/selfgraph/security/advisories/new
     about: Report it privately here. Do not open a public issue for it.

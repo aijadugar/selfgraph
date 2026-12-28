@@ -12,10 +12,10 @@ from unittest.mock import AsyncMock
 import pytest
 from helpers import (
     AB_FACTS,
-    HYDRADB,
+    FULL_CYPHER,
     KUZU,
     RAW_CYPHER,
-    SQLITE,
+    RUNS_CYPHER,
     EmbeddedStore,
     error_links,
     fresh_graph,
@@ -924,7 +924,7 @@ def test_run_cypher_needs_every_parameter_and_ids_need_their_prefix():
     with mcp_session():
         with pytest.raises(ValidationError, match=r"missing parameter \$a$"):
             run(srv.run_cypher("RETURN $a AS a, '$b' AS b // $c"))
-        if not (HYDRADB or SQLITE):
+        if FULL_CYPHER:
             assert run(srv.run_cypher("RETURN $a AS a", {"a": 1, "b": 2}))["rows"] == [{"a": 1}]
         for call, kind in (
             (srv.relation_evidence("my-rel"), "relation"),
@@ -1164,10 +1164,10 @@ def test_results_are_compact_json_without_null_or_empty_fields(server):
     assert result.structured_content == {"result": json.loads(text)}
     assert json.loads(text)["id"] == "t:a" and "aliases" not in json.loads(text)
     assert run(server.call_tool("get_entity", {"id": "t:zz"})).structured_content == {"result": None}
-    if not SQLITE:
+    if RUNS_CYPHER:
         ns = srv._state.graph.namespace
         query = {"query": "RETURN null AS x"}
-        if HYDRADB:
+        if not FULL_CYPHER:
             query = {"query": "MATCH (n:Entity) WHERE n.ns = $ns RETURN n.absent AS x LIMIT 1", "params": {"ns": ns}}
         cypher = run(server.call_tool("run_cypher", query))
         assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]

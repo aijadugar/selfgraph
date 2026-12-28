@@ -4,12 +4,23 @@ import asyncio
 from contextlib import suppress
 
 import pytest
-from helpers import AUTO_COMMIT, CYPHER, FALKORDB, HYDRADB, SQLITE, TEST_STORE, fresh_graph, make_store, new_graph, run
+from helpers import (
+    AUTO_COMMIT,
+    CONCURRENT_TRANSACTIONS,
+    CYPHER,
+    FALKORDB,
+    ONE_PROCESS,
+    TEST_STORE,
+    fresh_graph,
+    make_store,
+    new_graph,
+    run,
+)
 
 from selfgraph.resolution import DefaultResolver
 
 concurrent_only = pytest.mark.skipif(
-    AUTO_COMMIT or SQLITE, reason="only a server Cypher store runs write transactions concurrently"
+    not CONCURRENT_TRANSACTIONS, reason="only a server Cypher store runs write transactions concurrently"
 )
 
 
@@ -134,7 +145,7 @@ def _joins(who: str, alias: str) -> dict:
     }
 
 
-@pytest.mark.skipif(not (HYDRADB or FALKORDB), reason="only a server auto-commit store has store objects to race")
+@pytest.mark.skipif(not AUTO_COMMIT or ONE_PROCESS, reason="only a server auto-commit store has store objects to race")
 def test_writers_on_two_store_objects_keep_max_count_and_merge_aliases():
     first = fresh_graph("two-stores", schema=ONE_EMPLOYEE, contradiction="supersede")
     second = new_graph(namespace=first.namespace, schema=ONE_EMPLOYEE, contradiction="supersede")

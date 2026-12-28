@@ -196,7 +196,7 @@ def test_cli_prints_text_summaries_quiet_ids_and_colored_errors(capsys, monkeypa
     assert (main([*store, "entity", "list"]), capsys.readouterr().out) == (0, "person:ann  Ann  (Person)\n")
     monkeypatch.setenv("SELFGRAPH_OUTPUT", "pretty")
     assert main([*store, "search", "Ann"]) == 2
-    message = "output must be one of auto, json, text, got 'pretty'"
+    message = "output must be one of auto, json, text, got 'pretty' (from SELFGRAPH_OUTPUT)"
     assert capsys.readouterr().err == cli_error("invalid_setting", message, "selfgraph search", "output")
     with pytest.raises(ValidationError, match="output must be one of"):
         output_mode(None, "pretty", True)

@@ -468,6 +468,48 @@ def test_merge_rewrites_every_reference_and_unmerge_restores_them():
         run(g.entities.unmerge("entitymerge:missing"))
 
 
+def test_unmerge_restores_an_alternative_merged_into_the_outcome_unless_it_was_cleared_since():
+    g = fresh_graph("res", resolver="default")
+    _seed(g, ROBERT, {"type": "Person", "name": "Ada"})
+    decision = {"title": "Pick a lead", "outcome_entity": ROBERT_ID, "alternative_entities": [BOB_ID, ADA]}
+    res = run(g.insert.facts({"entities": [BOB], "decisions": [decision]}))
+    assert res.decisions[0].alternative_entities == [ROBERT_ID, ADA]
+    again = run(g.insert.facts({"decisions": [{"title": "Pick a lead", "status": "active"}]}))
+    assert [w.code for w in [*res.warnings, *again.warnings]] == ["entity_merged"]
+    context = run(g.retrieve("Who did we pick as a lead?")).context
+    assert "outcome Robert; alternatives Ada" in context
+    run(g.entities.unmerge(res.merges[0].id))
+    [dec] = run(g.decisions.list()).items
+    assert (dec.outcome_entity, dec.alternative_entities) == (ROBERT_ID, [BOB_ID, ADA])
+    [merge] = run(g.entities.merge(ROBERT_ID, BOB_ID)).merges
+    run(g.decisions.update(dec.id, alternative_entities=[]))
+    run(g.entities.unmerge(merge.id))
+    assert run(g.decisions.get(dec.id)).alternative_entities == []
+
+
+def test_only_a_merge_that_joined_them_keeps_the_outcome_as_an_alternative():
+    g = fresh_graph("res-actor", resolver="default")
+    _seed(g, ROBERT, {"type": "Person", "name": "Ada"})
+    decision = {"title": "Pick", "actor_entity": BOB_ID, "outcome_entity": ADA, "alternative_entities": [ADA]}
+    res = run(g.insert.facts({"entities": [BOB], "decisions": [decision]}))
+    again = run(g.insert.facts({"entities": [BOB], "decisions": [{**decision, "outcome_entity": None}]}))
+    for out in (res, again):
+        assert (out.decisions[0].actor_entity, out.decisions[0].alternative_entities) == (ROBERT_ID, [])
+        assert "outcome_in_alternatives" in [w.code for w in out.warnings]
+    _seed(g, {"type": "Person", "name": "Cleo", "aliases": ["Countess"]})
+    cleo, countess = "person:cleo", {"type": "Person", "name": "Countess"}
+    both = {"outcome_entity": cleo, "alternative_entities": [cleo]}
+    merged = {"outcome_entity": "person:countess", "alternative_entities": ["person:countess"]}
+    for title, stored in (("A", {}), ("B", {"outcome_entity": cleo}), ("C", {"alternative_entities": [cleo]})):
+        for field in merged.keys() - stored.keys():
+            pick = {"title": f"{title} {field}"}
+            run(g.insert.facts({"decisions": [{**pick, **stored}]}))
+            sent = {**{k: v for k, v in both.items() if k not in stored}, field: merged[field]}
+            out = run(g.insert.facts({"entities": [countess], "decisions": [{**pick, **sent}]}))
+            assert "outcome_in_alternatives" not in [w.code for w in out.warnings]
+            assert (out.decisions[0].outcome_entity, out.decisions[0].alternative_entities) == (cleo, [cleo])
+
+
 def _merge_with_references(g, **facts):
     _seed(g, ROBERT, {"type": "Person", "name": "Ada"})
     res = run(g.insert.facts({"entities": [BOB, {"type": "Tool", "name": "Hammer"}], **facts}, source_id="doc-1"))
@@ -664,11 +706,14 @@ def test_reinserting_the_same_merge_is_idempotent_and_counts_every_source():
         "entities": [{"type": "Person", "name": "Bob", "aliases": ["Bobby"]}],
         "relations": [{"from_entity": ADA, "type": "KNOWS", "to_entity": BOB_ID}],
     }
-    merges = []
+    merges, warned = [], []
     for i, source in enumerate(("s1", "s2", "s1")):
         facts["relations"][0]["properties"] = {"revision": i}
-        merges.append(run(g.insert.facts(facts, source_id=source)).merges[0])
+        res = run(g.insert.facts(facts, source_id=source))
+        merges.append(res.merges[0])
+        warned.append([w.code for w in res.warnings])
     assert len({m.id for m in merges}) == 1
+    assert warned == [["entity_merged"], [], []]
     last = merges[-1]
     assert (last.source_id, last.source_ids, last.added_aliases) == ("s1", ["s1", "s2"], ["Bobby"])
     assert [r.existed for r in last.rewrites] == [False]

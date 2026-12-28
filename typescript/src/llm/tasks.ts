@@ -113,12 +113,19 @@ export function taskClient(
   return withMaxTokens(model, limit, `llm_tasks.${name}.max_tokens`);
 }
 
-/** Resolve extraction pass models. @param tasks (ExtractionTasks) Pass options. @param fallback (LLMClient | null) The graph LLM. @param graph (LLMArg) The graph llm argument whose api_key and base_url task models inherit. @return (Record) The active models by pass. */
+/** Resolve extraction pass models. @param tasks (ExtractionTasks) Pass options. @param fallback (LLMClient | null) The graph LLM. @param graph (LLMArg) The graph llm argument whose api_key and base_url task models inherit. @return (Record) The active models by pass; throws ValidationError when every pass is disabled. */
 export function extractionTasks(
   tasks: ExtractionTasks,
   fallback: LLMClient | null,
   graph: LLMArg = null,
 ): Record<Pass, LLMClient | null> {
+  if (PASSES.every((name) => tasks[name]?.enabled === false)) {
+    throw new ValidationError(
+      "llm_tasks disables every extraction pass, so LLM extraction would find nothing; enable one of " +
+        `${PASSES.join(", ")}, or set extraction to 'regex'`,
+      { code: "invalid_setting", field: "llm_tasks" },
+    );
+  }
   return Object.fromEntries(
     PASSES.map((name) => {
       const task = tasks[name];

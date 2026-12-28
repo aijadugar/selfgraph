@@ -2979,7 +2979,8 @@ async function assemble(
     const parts = [`Decision: ${d.title}`];
     if (d.summary) parts.push(`summary ${d.summary}`);
     if (d.outcome_entity) parts.push(`outcome ${nameOf(d.outcome_entity)}`);
-    if (d.alternative_entities.length) parts.push(`alternatives ${d.alternative_entities.map(nameOf).join(", ")}`);
+    const passed = d.alternative_entities.filter((a) => a !== d.outcome_entity);
+    if (passed.length) parts.push(`alternatives ${passed.map(nameOf).join(", ")}`);
     if (d.rationale) parts.push(`rationale ${d.rationale}`);
     const labels: ContextLabel[] = d.status === "reversed" ? ["reversed"] : [];
     if (unsourced.has(d.id)) labels.push("unsourced");

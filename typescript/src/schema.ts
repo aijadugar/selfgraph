@@ -198,7 +198,7 @@ export function asSchema(value: Schema | ParsedSchema | null | undefined): Parse
  */
 export function requireMode(field: string, mode: unknown, modes: readonly string[]): void {
   if (!(modes as readonly unknown[]).includes(mode)) {
-    throw new ValidationError(`${field} must be one of ${modes.join(", ")}, got ${pyRepr(mode)}`);
+    throw new ValidationError(`${field} must be one of ${modes.join(", ")}, got ${pyRepr(mode)}`, { field });
   }
 }
 

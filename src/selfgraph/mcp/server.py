@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import functools
 import hmac
 import inspect
@@ -12,6 +13,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
@@ -62,9 +64,11 @@ from ..runtime import (
     current_relation,
     maintain,
     namespace_listing,
+    naming_variable,
     parse_json,
     parse_time,
     present,
+    read_text,
     require_changes,
     scan_folder,
     scheduled_prune,
@@ -83,7 +87,7 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver.tools import Tool
     from mcp.shared._stream_protocols import ReadStream, WriteStream
     from mcp.types import CallToolResult
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
 _log = logging.getLogger("selfgraph.mcp")
@@ -385,6 +389,7 @@ FACTS_SCHEMA: dict[str, Any] = {
                 by=_described("string", "Who certified it."),
                 at=_described("string", "When, ISO 8601."),
                 until=_described("string", "Valid until, ISO 8601."),
+                note=_described("string", "Why it was certified."),
             ),
         ),
         "preferences": _items(
@@ -1163,6 +1168,7 @@ async def list_relations(
     to_entity: str | None = None,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
+    certified: StrictBool | None = None,
     include_invalidated: StrictBool = False,
     as_of: str | None = None,
     known_at: str | None = None,
@@ -1170,7 +1176,8 @@ async def list_relations(
     valid_to: str | None = None,
     valid_mode: Literal["overlaps", "starts"] = "overlaps",
 ) -> dict[str, Any]:
-    """List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists
+    """List current relationships, optionally filtered by endpoints and/or type. certified true lists only those a
+    person verified, false only the others. include_invalidated also lists
     relationships a contradiction retired, with invalidated_at and invalidated_by set. as_of lists the versions valid
     at that time, and known_at only what the graph held then, as in retrieve. valid_from (inclusive) and
     valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that
@@ -1183,6 +1190,7 @@ async def list_relations(
             to_entity=to_entity,
             limit=limit,
             cursor=cursor,
+            certified=certified,
             include_invalidated=include_invalidated,
             as_of=as_of,
             known_at=known_at,
@@ -1237,15 +1245,16 @@ async def end_relation(id: str, at: str | None = None, evidence: list[dict] | No
     return to_jsonable(await g.relations.end(id, **present(at=at, evidence=evidence)))
 
 
-async def certify_relation(id: str, by: str) -> dict[str, Any]:
-    """Mark a current relation as verified by someone (by). A certified relation is not retired by a supersede
-    contradiction or a replaced source, and retrieval lists it first, marked [certified]."""
+async def certify_relation(id: str, by: str, note: str | None = None) -> dict[str, Any]:
+    """Mark a current relation as verified by someone (by), with an optional reason (note). A certified relation is
+    not retired by a supersede contradiction or a replaced source, and retrieval lists it first, marked [certified]."""
     g = await _graph_handle()
-    return to_jsonable(await g.relations.certify(id, by=by))
+    return to_jsonable(await g.relations.certify(id, by=by, note=note))
 
 
 async def uncertify_relation(id: str) -> dict[str, Any]:
-    """Remove the certification of a relation."""
+    """Remove the certification of a relation. In supersede or llm contradiction mode this retires the relation at
+    once when newer facts fill its max_count endpoint."""
     g = await _graph_handle()
     return to_jsonable(await g.relations.uncertify(id))
 
@@ -2271,22 +2280,24 @@ def _schedule(settings: GraphSettings, every: str | None, prune: str | None) -> 
     every = os.environ.get("SELFGRAPH_MAINTENANCE_EVERY") if every is None else every
     if not every:
         return None
-    seconds = parse_interval(every, "maintenance_every")
+    with naming_variable({"maintenance_every": every}):
+        seconds = parse_interval(every, "maintenance_every")
     prune = os.environ.get("SELFGRAPH_MAINTENANCE_PRUNE") if prune is None else prune
-    options = parse_json(prune, " in maintenance_prune", "maintenance_prune") if prune else {}
-    if not isinstance(options, dict):
-        raise ValidationError(
-            "maintenance_prune must be a JSON object", code="invalid_setting", field="maintenance_prune"
-        )
-    check_options("maintenance_prune", options, inspect.signature(maintenance_prune).parameters)
-    if options.get("dry_run") is False and _switch(settings.read_only):
-        raise ValidationError(
-            "a read-only server cannot apply maintenance; drop dry_run false from maintenance_prune",
-            code="invalid_setting",
-            field="maintenance_prune",
-        )
-    planned = scheduled_prune(options)
-    check_prune(**planned)
+    with naming_variable({"maintenance_prune": prune}, "maintenance_prune"):
+        options = parse_json(prune, " in maintenance_prune", "maintenance_prune") if prune else {}
+        if not isinstance(options, dict):
+            raise ValidationError(
+                "maintenance_prune must be a JSON object", code="invalid_setting", field="maintenance_prune"
+            )
+        check_options("maintenance_prune", options, inspect.signature(maintenance_prune).parameters)
+        if options.get("dry_run") is False and _switch(settings.read_only):
+            raise ValidationError(
+                "a read-only server cannot apply maintenance; drop dry_run false from maintenance_prune",
+                code="invalid_setting",
+                field="maintenance_prune",
+            )
+        planned = scheduled_prune(options)
+        check_prune(**planned)
     return seconds, planned
 
 
@@ -2505,14 +2516,23 @@ def _header_host(value: str) -> str:
     return value.partition(":")[0] if value.count(":") == 1 else value
 
 
-def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, int, str | None]:
+def _http_options(
+    host: str, port: int | str, token: str | None, token_file: str | None = None
+) -> tuple[str, int, str | None]:
     """Validate the HTTP server options, refusing a non-loopback host without a token.
 
     @param host (str): the address to bind.
     @param port (int | str): the port, from 1 to 65535.
-    @param token (str | None): the bearer token, or None to read SELFGRAPH_MCP_TOKEN.
+    @param token (str | None): the bearer token, or None to read token_file or SELFGRAPH_MCP_TOKEN.
+    @param token_file (str | None): a file holding the token, one trailing newline dropped, or None.
     @return (tuple[str, int, str | None]): the host, the port, and the token or None.
     """
+    if token is not None and token_file is not None:
+        raise ValidationError("pass --token or --token-file, not both", code="invalid_setting", field="token")
+    if token_file is not None:
+        token = read_text(token_file).removesuffix("\n")
+        if not token:
+            raise ValidationError(f"the token file {token_file!r} is empty", code="invalid_setting", field="token")
     token = (os.environ.get("SELFGRAPH_MCP_TOKEN") if token is None else token) or None
     if not host.strip():
         raise ValidationError("host cannot be empty", code="invalid_setting", field="host")
@@ -2538,8 +2558,8 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
         )
     if token is None and not _is_loopback(host):
         raise ValidationError(
-            f"host {host!r} is not a loopback address, so the server needs a token; pass --token "
-            "(or SELFGRAPH_MCP_TOKEN)",
+            f"host {host!r} is not a loopback address, so the server needs a token; set "
+            "SELFGRAPH_MCP_TOKEN (or pass --token-file or --token)",
             code="invalid_setting",
             field="token",
         )
@@ -2610,28 +2630,47 @@ def _http_refusal(
     return None
 
 
-def _guarded(app: ASGIApp, loopback: bool, token: str, allowed: frozenset[str]) -> ASGIApp:
-    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal.
+def _guarded(app: ASGIApp, loopback: bool, token: str, allowed: frozenset[str], access_log: bool = False) -> ASGIApp:
+    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal,
+    and /healthz answers without them.
 
     @param app (ASGIApp): the MCP ASGI app.
     @param loopback (bool): whether the server is bound to a loopback host.
     @param token (str): the bearer token the server needs.
     @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
+    @param access_log (bool): whether to log each served request's method, path, client, and status.
     @return (ASGIApp): the guarded ASGI app.
     """
     from starlette.responses import JSONResponse
 
     async def guarded(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-            refusal = _http_refusal(headers, loopback, token, allowed)
-            if refusal is not None:
-                status, message = refusal
-                client = (scope.get("client") or ("unknown",))[0]
-                _log.warning("refused a request from %s with %s: %s", client, status, message)
-                extra = {"WWW-Authenticate": "Bearer"} if status == 401 else None
-                return await JSONResponse({"error": message}, status, extra)(scope, receive, send)
-        await app(scope, receive, send)
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        path = (scope.get("raw_path") or b"").decode("latin-1") or scope["path"]
+        if path == "/healthz":
+            return await JSONResponse({"status": "ok"})(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        refusal = _http_refusal(headers, loopback, token, allowed)
+        client = (scope.get("client") or ("unknown",))[0]
+        if refusal is not None:
+            status, message = refusal
+            _log.warning("refused a request from %s with %s: %s", client, status, message)
+            extra = {"WWW-Authenticate": "Bearer"} if status == 401 else None
+            return await JSONResponse({"error": message}, status, extra)(scope, receive, send)
+        if not access_log:
+            return await app(scope, receive, send)
+        sent: list[int] = []
+
+        async def noted(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                sent.append(int(message["status"]))
+            await send(message)
+
+        try:
+            await app(scope, receive, noted)
+        finally:
+            if sent:
+                _log.info("served %s %s from %s with %s", scope["method"], path, client, sent[0])
 
     return guarded
 
@@ -2642,7 +2681,7 @@ def _http_banner(host: str, port: int, token: str | None) -> tuple[str, str]:
 
     @param host (str): the address the server binds.
     @param port (int): the port.
-    @param token (str | None): the token from --token or SELFGRAPH_MCP_TOKEN, or None.
+    @param token (str | None): the token from SELFGRAPH_MCP_TOKEN, --token-file, or --token, or None.
     @return (tuple[str, str]): the token and the line.
     """
     bare = host.removeprefix("[").removesuffix("]")
@@ -2652,12 +2691,62 @@ def _http_banner(host: str, port: int, token: str | None) -> tuple[str, str]:
         shown = host
     url = f"selfgraph mcp: serving http://{shown}:{port}/mcp; "
     if token is not None:
-        return token, f"{url}every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN"
+        return token, f"{url}every request must send the bearer token that was set"
     made = secrets.token_urlsafe(32)
     return made, (
         f"{url}no token was set, so every request must send 'Authorization: Bearer {made}'; "
-        "set a fixed token with --token or SELFGRAPH_MCP_TOKEN"
+        "set a fixed token with SELFGRAPH_MCP_TOKEN or --token-file"
     )
+
+
+def _listen(host: str, port: int) -> list[socket.socket]:
+    """Open a listening socket for each address the host resolves to, skipping those this machine does not have.
+
+    @param host (str): the address to bind.
+    @param port (int): the port.
+    @return (list[socket.socket]): the listening sockets, at least one.
+    """
+    bound: list[socket.socket] = []
+    missing: OSError | None = None
+    try:
+        for family, kind, proto, _, address in dict.fromkeys(
+            socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        ):
+            try:
+                sock = socket.socket(family, kind, proto)
+            except OSError as exc:
+                missing = exc
+                continue
+            bound.append(sock)
+            if os.name == "posix":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            try:
+                sock.bind(address)
+                sock.listen()
+            except OSError as exc:
+                if exc.errno != errno.EADDRNOTAVAIL:
+                    raise
+                bound.pop().close()
+                missing = exc
+        if not bound and missing is not None:
+            raise missing
+    except OSError as exc:
+        for sock in bound:
+            sock.close()
+        if exc.errno != errno.EADDRINUSE:
+            raise ValidationError(
+                f"cannot listen on port {port} of {host}; pass a --host this machine has and a --port you may open",
+                code="invalid_setting",
+                field="host",
+            ) from exc
+        raise ValidationError(
+            f"port {port} on {host} is already in use; stop what listens there or pass another --port",
+            code="invalid_setting",
+            field="port",
+        ) from None
+    return bound
 
 
 async def _serve_http(
@@ -2667,6 +2756,7 @@ async def _serve_http(
     token: str | None,
     allowed: frozenset[str],
     schedule: tuple[float, dict[str, Any]] | None,
+    access_log: bool = False,
 ) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, announcing the endpoint once on stderr.
 
@@ -2676,6 +2766,7 @@ async def _serve_http(
     @param token (str | None): the bearer token the server needs, or None to make one.
     @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
+    @param access_log (bool): whether to log each served request.
     @return (None): nothing.
     """
     import uvicorn
@@ -2685,12 +2776,17 @@ async def _serve_http(
     await configure(settings)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     set_entrypoint("mcp")
-    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token, allowed)
+    mcp_app = build_server().streamable_http_app(transport_security=security)
+    app = _guarded(mcp_app, _is_loopback(host), token, allowed, access_log)
+    sockets: list[socket.socket] = []
     try:
+        sockets = _listen(host, port)
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
         write_stderr(line)
-        await _maintained(server.serve, schedule)
+        await _maintained(functools.partial(server.serve, sockets), schedule)
     finally:
+        for sock in sockets:
+            sock.close()
         await close()
 
 
@@ -2700,7 +2796,9 @@ def run_http(
     host: str = "127.0.0.1",
     port: int | str = 8765,
     token: str | None = None,
+    token_file: str | None = None,
     allowed_hosts: list[str] | None = None,
+    access_log: bool = False,
     maintenance_every: str | None = None,
     maintenance_prune: str | None = None,
 ) -> None:
@@ -2711,13 +2809,19 @@ def run_http(
     @param port (int | str): the port.
     @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
         neither on a loopback host, a random token is made and printed once on stderr.
+    @param token_file (str | None): a file holding the token instead, one trailing newline dropped.
     @param allowed_hosts (list[str] | None): names a loopback server also accepts in Host and Origin, such as a
         reverse proxy's public name, or None to read SELFGRAPH_MCP_ALLOWED_HOSTS.
+    @param access_log (bool): log each served request's method, path, client, and status on stderr.
     @param maintenance_every (str | None): as for run_stdio.
     @param maintenance_prune (str | None): as for run_stdio.
     """
     checked = check_settings(settings or settings_from_env())
-    host, number, token = _http_options(host, port, token)
-    allowed = _allowed_hosts(allowed_hosts)
+    hosts = os.environ.get("SELFGRAPH_MCP_ALLOWED_HOSTS") if allowed_hosts is None else None
+    named = token if token is not None or token_file is not None else os.environ.get("SELFGRAPH_MCP_TOKEN")
+    given = {"token": named, "allowed_hosts": hosts}
+    with naming_variable(given, prefix="MCP_"):
+        host, number, token = _http_options(host, port, token, token_file)
+        allowed = _allowed_hosts(allowed_hosts)
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
-    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule))
+    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule, access_log))

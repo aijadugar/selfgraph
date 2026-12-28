@@ -1091,7 +1091,7 @@ class _Resolver:
         if not inline or anchors.get(head) not in ("module", "parent"):
             return module
         lead = [k for k, v in anchors.items() if v == "module"]
-        return f.m["separator"].join([lead[0], *rest]) if anchors[head] == "parent" and inline == 1 else None
+        return f.m.get("separator", "/").join([lead[0], *rest]) if anchors[head] == "parent" and inline == 1 else None
 
     def _join(self, f: _File, module: str, name: str) -> str:
         """The name of a submodule.
@@ -1490,7 +1490,9 @@ class _Resolver:
                 return "sym", child
         held = [k for k, v in sym.file.m.get("anchors", {}).items() if v == "module"]
         if sym.kind == "namespace" and held and sym.parent is None:
-            return self._member(self._module(sym.file, held[0] + sym.file.m["separator"] + sym.name), seg, types)
+            return self._member(
+                self._module(sym.file, held[0] + sym.file.m.get("separator", "/") + sym.name), seg, types
+            )
         return None
 
     def _bases(self, cls: _Sym) -> list[tuple[_Sym, _File, Binding, str]]:

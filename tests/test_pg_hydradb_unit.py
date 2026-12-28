@@ -1,3 +1,6 @@
+import sys
+from types import SimpleNamespace
+
 import pytest
 from helpers import run
 
@@ -39,6 +42,26 @@ def test_a_statement_timeout_that_is_not_a_positive_number_of_seconds_is_refused
             "statement_timeout",
             f"statement_timeout must be a positive number of seconds, got {shown}",
         )
+
+
+def test_a_connect_timeout_reaches_the_pool_and_the_error_says_how_long_it_waited(monkeypatch):
+    seen = {}
+
+    async def create_pool(uri, **options):
+        seen.update(options)
+        raise TimeoutError
+
+    monkeypatch.setitem(sys.modules, "asyncpg", SimpleNamespace(create_pool=create_pool))
+    with pytest.raises(StoreError) as caught:
+        run(PgHydraDBStore(URI, graph="work", connect_timeout=2.5).initialize())
+    assert seen["timeout"] == 2.5
+    assert (caught.value.code, str(caught.value)) == (
+        "store_unreachable",
+        "cannot reach Postgres at 'postgresql://***@127.0.0.1:1/app': no answer in 2.5 seconds",
+    )
+    with pytest.raises(ValidationError) as caught:
+        PgHydraDBStore(URI, graph="work", connect_timeout=0)
+    assert caught.value.field == "connect_timeout"
 
 
 def test_a_statement_timeout_past_the_postgres_cap_is_clamped_to_it():

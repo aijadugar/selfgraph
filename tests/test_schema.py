@@ -1116,7 +1116,8 @@ def test_explicit_entity_ids_accept_all_schema_alias_references(prefix):
                         "outcome_entity": "org:42",
                         "alternative_entities": ["business:42"],
                         "steps": [original],
-                    }
+                    },
+                    {"title": "Weigh", "alternative_entities": ["business:42"]},
                 ],
             }
         )
@@ -1128,7 +1129,8 @@ def test_explicit_entity_ids_accept_all_schema_alias_references(prefix):
     assert (preference.subject_entity, preference.value_entity, preference.about_entity) == ("company:42",) * 3
     decision = run(g.decisions.get(result.decisions[0].id))
     assert (decision.actor_entity, decision.outcome_entity) == ("company:42",) * 2
-    assert decision.alternative_entities == ["company:42"]
+    assert decision.alternative_entities == []
+    assert result.decisions[1].alternative_entities == ["company:42"]
     assert [s.relation_id for s in decision.steps] == [relation.id]
 
 

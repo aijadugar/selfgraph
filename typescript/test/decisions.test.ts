@@ -5,6 +5,34 @@ import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec } from "./h
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "step-ids");
+  it("never stores an outcome as an alternative too", async () => {
+    const g = open();
+    await g.entities.create("Neo4j", "Company");
+    await g.entities.create("Core", "Team");
+    const both = { outcome_entity: "company:neo4j", alternative_entities: ["Company:Neo4j", "team:core"] };
+    const refused = expect.objectContaining({
+      message: "alternative_entities lists the outcome_entity 'company:neo4j'; list only the entities not chosen",
+      field: "alternative_entities",
+    });
+    await expect(g.decisions.create("Pick", both)).rejects.toEqual(refused);
+    const dec = await g.decisions.create("Pick", { alternative_entities: ["company:neo4j", "team:core"] });
+    await expect(g.decisions.update(dec.id, { outcome_entity: "company:neo4j" })).rejects.toEqual(refused);
+    for (const facts of [
+      { title: "Pick", outcome_entity: "company:neo4j" },
+      { title: "Pick again", ...both },
+    ]) {
+      const res = await g.insert.facts({ decisions: [facts] });
+      const stored = res.decisions[0]!;
+      expect([stored.outcome_entity, stored.alternative_entities]).toEqual(["company:neo4j", ["team:core"]]);
+      expect(res.warnings.map((w) => [w.code, w.message])).toEqual([
+        [
+          "outcome_in_alternatives",
+          `decision ${stored.id} listed its outcome company:neo4j as an alternative, so that alternative was dropped`,
+        ],
+      ]);
+    }
+  });
+
   for (const steps of [null, [1], [0, 1, 2], [1, 0]]) {
     it.runIf(!spec.transactional)(
       `keeps the steps of a decision update cut off at any write after a retry, steps ${JSON.stringify(steps)}`,

@@ -246,12 +246,12 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       relevance_at: fromIso(props.relevance_at),
       certified_at: fromIso(props.certified_at),
       certified_by: optStr(props.certified_by),
-      certifications: loadsStored<Array<{ by: string; at: string; until: string | null }>>(
+      certifications: loadsStored<Array<{ by: string; at: string; until: string | null; note?: string | null }>>(
         props,
         "certifications_json",
         [],
         "array",
-      ).map((c) => ({ by: str(c.by), at: date(c.at), until: fromIso(c.until) })),
+      ).map((c) => ({ by: str(c.by), at: date(c.at), until: fromIso(c.until), note: optStr(c.note) })),
       corrections: correctionsOf(props),
     };
   } catch (exc) {

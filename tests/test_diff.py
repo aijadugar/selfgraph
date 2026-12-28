@@ -686,6 +686,7 @@ def test_timeline_lists_every_change_once_in_time_order():
 def test_timeline_on_the_cli_and_mcp(capsys):
     from helpers import cli, mcp_session
 
+    from selfgraph._serde import json_iso
     from selfgraph.cli import build_parser, dispatch
     from selfgraph.mcp import server
     from selfgraph.runtime import to_jsonable
@@ -712,9 +713,10 @@ def test_timeline_on_the_cli_and_mcp(capsys):
         run(dispatch(g, build_parser().parse_args([*flags, "--timeline"])))
         lines = capsys.readouterr().out.splitlines()
         assert lines[1:] == [
-            f"{d.entities_created[0].created_at.isoformat()} entity_created tool:anvil",
-            f"{rel.created_at.isoformat()} relation_added {rel.id} revision 1",
+            f"{json_iso(d.entities_created[0].created_at)} entity_created tool:anvil",
+            f"{json_iso(rel.created_at)} relation_added {rel.id} revision 1: person:ann -[USES]-> tool:anvil",
         ]
+        assert lines[0] == f"Changes ({json_iso(start)}, {json_iso(end)}]"
         shown = run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil", timeline=True))
         assert shown == view
         assert run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil")) == to_jsonable(d)

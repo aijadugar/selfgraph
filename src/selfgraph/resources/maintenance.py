@@ -170,6 +170,12 @@ class Maintenance(Resource):
         for batch in _ops._batches(stale_relations):
             scores = {r.id: rel_scores[r.id] for r in batch}
             result.updated_relations += await self._c._write(_m.write_relation_relevance, batch, scores, at)
+        _log.info(
+            "scored relevance on %d entities and %d relations in namespace %r",
+            result.updated_entities,
+            result.updated_relations,
+            ns,
+        )
         return result
 
     async def prune(
@@ -619,4 +625,15 @@ class Maintenance(Resource):
         args = (type, action, from_key, to_key, key, value, not dry_run, canonical, self._c._schema_check)
         if dry_run:
             return await _m.migrate_attributes(await self._c._reader(), self._c.namespace, *args)
-        return await self._c._write(_m.migrate_attributes, *args)
+        result = await self._c._write(_m.migrate_attributes, *args)
+        _log.info(
+            "migrated attributes of %d entities of type %r in namespace %r (action=%r, from_key=%r, to_key=%r, key=%r)",
+            result.entities,
+            type,
+            self._c.namespace,
+            action,
+            from_key,
+            to_key,
+            key,
+        )
+        return result

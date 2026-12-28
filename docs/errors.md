@@ -703,10 +703,19 @@ match the schema if it matters.
 Entity resolution folded an entity into another. Use the survivor's id. Unmerge
 it if the two are different things.
 
+A later insert that repeats a stored merge lists it in `merges` again, without
+the warning.
+
 #### `merge_self_loop`
 
 A merge would have joined both ends of a relation, so the relation was dropped.
 Unmerging restores it.
+
+#### `stored_kept`
+
+A source states other values for a decision that was written by hand, so the
+stored ones stayed. Ask the user which hold, and update the decision if the
+source is right.
 
 #### `certified_kept`
 
@@ -728,6 +737,13 @@ holds, and create and certify it again if it does.
 A replaced source no longer states a relation, preference, or decision, so it
 was retired, or marked reversed for a decision. Nothing to fix if the source
 changed on purpose.
+
+#### `outcome_in_alternatives`
+
+A decision listed its outcome among its alternatives, so that alternative was
+dropped. List only the entities not chosen in `alternative_entities`.
+
+`decisions.create` and `decisions.update` refuse such a list instead.
 
 #### `placeholder_created`
 

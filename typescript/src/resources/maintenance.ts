@@ -214,6 +214,12 @@ export class Maintenance extends Resource {
         m.writeRelationRelevance(tx, ns, batch, scores, at),
       );
     }
+    const { updated_entities, updated_relations } = result;
+    const ns = pyRepr(this.graph.namespace);
+    log(
+      `scored relevance on ${updated_entities} entities and ${updated_relations} relations in namespace ${ns}`,
+      "info",
+    );
     return result;
   }
 
@@ -588,7 +594,15 @@ export class Maintenance extends Resource {
         canonical,
         this.graph.schemaCheck,
       );
-    return dry_run ? this.graph.read(run) : this.graph.write(run);
+    if (dry_run) return this.graph.read(run);
+    const result = await this.graph.write(run);
+    const change = `action=${pyRepr(action)}, from_key=${pyRepr(from_key)}, to_key=${pyRepr(to_key)}, key=${pyRepr(key)}`;
+    log(
+      `migrated attributes of ${result.entities} entities of type ${pyRepr(normalized)} ` +
+        `in namespace ${pyRepr(this.graph.namespace)} (${change})`,
+      "info",
+    );
+    return result;
   }
 }
 

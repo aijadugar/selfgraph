@@ -1,7 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-import pytest
-from helpers import HYDRADB, SQLITE, WORKS_AT_SPEC, employment_graph, fresh_graph, run, works_at
+from helpers import RELATION_EDGE, WORKS_AT_SPEC, employment_graph, fresh_graph, run, skip_without_cypher, works_at
 
 from selfgraph import SelfGraph, _ops
 from selfgraph._cypher_guard import cypher_writes
@@ -259,12 +258,12 @@ def test_scheduled_preferences_are_read_in_batches_not_one_query_each(monkeypatc
     run(g.close())
 
 
-@pytest.mark.skipif(SQLITE, reason="SQLite runs no raw Cypher")
+@skip_without_cypher
 def test_a_raw_cypher_write_drops_the_schedule_another_graph_kept():
     g1 = scheduled()
     g2 = SelfGraph(g1.store, namespace=g1.namespace)
     assert [r.to_entity for r in run(g1.relations.list(from_entity="person:ann")).items] == ["company:acme"]
-    rel = "r:RELATES" if HYDRADB else "r"
+    rel = f"r:{RELATION_EDGE}" if RELATION_EDGE else "r"
     token = run(_ops.write_generation(g1.store, g1.namespace))
     run(g2.run_cypher(f"MATCH (a)-[{rel}]->(b) WHERE r.ns = $ns RETURN count(*) AS n", {"ns": g1.namespace}))
     assert run(_ops.write_generation(g1.store, g1.namespace)) == token

@@ -15,6 +15,7 @@ from ..models import (
     DeleteResult,
     Evidence,
     EvidenceInput,
+    EvidenceRecord,
     JsonValue,
     Page,
     Relation,
@@ -116,6 +117,7 @@ class Relations(Resource):
         to_entity: str | None = None,
         cursor: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        certified: bool | None = None,
         include_invalidated: bool = False,
         as_of: date | str | None = None,
         known_at: date | str | None = None,
@@ -132,6 +134,7 @@ class Relations(Resource):
         @param to_entity (str | None): filter by target entity.
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
+        @param certified (bool | None): list only certified relations, or with False only those not certified.
         @param include_invalidated (bool): also list relations a contradiction invalidated.
         @param as_of (date | str | None): list instead the versions valid at this time.
         @param known_at (date | str | None): list only what the graph held at this time.
@@ -151,6 +154,7 @@ class Relations(Resource):
                 "to_entity",
                 "cursor",
                 "limit",
+                "certified",
                 "include_invalidated",
                 "as_of",
                 "known_at",
@@ -160,13 +164,16 @@ class Relations(Resource):
             ],
         )
         _ops._require_bool("include_invalidated", include_invalidated)
+        if certified is not None:
+            _ops._require_bool("certified", certified)
         at = await self._c._read_at(as_of, known_at, valid_from, valid_to, valid_mode)
         rtype, forms = type, frozenset[str]()
         if isinstance(type, str) and type.strip():
             rtype = normalize_rel_type(canonical_relation_type(type, self._c.schema))
             forms = relation_type_forms(type, self._c.schema)
         return await self._page(
-            _ops.list_relations,
+            _ops.list_certified,
+            certified=certified,
             from_entity=from_entity,
             type=rtype,
             aliases=forms,
@@ -186,6 +193,7 @@ class Relations(Resource):
                     if as_of is not None or known_at is not None
                     else ()
                 ),
+                *(() if certified is None else (certified,)),
             ],
             include_invalidated=include_invalidated,
             at=at,
@@ -198,6 +206,7 @@ class Relations(Resource):
         type: str | None = None,
         to_entity: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        certified: bool | None = None,
         include_invalidated: bool = False,
         as_of: date | str | None = None,
         known_at: date | str | None = None,
@@ -209,6 +218,7 @@ class Relations(Resource):
         @param type (str | None): filter by relation type; with a schema, an alias matches its type.
         @param to_entity (str | None): filter by target entity.
         @param limit (int): the page size per fetch, not a cap; iteration yields every match.
+        @param certified (bool | None): yield only certified relations, or with False only those not certified.
         @param include_invalidated (bool): also yield relations a contradiction invalidated.
         @param as_of (date | str | None): yield instead the versions valid at this time.
         @param known_at (date | str | None): yield only what the graph held at this time.
@@ -217,7 +227,7 @@ class Relations(Resource):
         check_options(
             "relations.iterate",
             options,
-            ["from_entity", "type", "to_entity", "limit", "include_invalidated", "as_of", "known_at"],
+            ["from_entity", "type", "to_entity", "limit", "certified", "include_invalidated", "as_of", "known_at"],
         )
         return paginate(
             self.list,
@@ -225,6 +235,7 @@ class Relations(Resource):
             type=type,
             to_entity=to_entity,
             limit=limit,
+            certified=certified,
             include_invalidated=include_invalidated,
             as_of=as_of,
             known_at=known_at,
@@ -319,13 +330,13 @@ class Relations(Resource):
 
     async def evidence(
         self, id: str, *, cursor: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, **options: Unpack[_NoOptions]
-    ) -> Page[Evidence]:
+    ) -> Page[EvidenceRecord]:
         """List the evidence records supporting a relation across all its versions.
 
         @param id (str): the relation id.
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
-        @return (Page[Evidence]): evidence ordered by evidence id; raises NotFoundError for an unknown relation.
+        @return (Page[EvidenceRecord]): evidence ordered by evidence id; raises NotFoundError for an unknown relation.
         """
         check_options("relations.evidence", options, ["cursor", "limit"])
         _ops._validate_own_id("relation", id)
@@ -372,7 +383,7 @@ class Relations(Resource):
         await self._c._ensure_ready()
         return await self._c._write(_ops.end_relation, id, at, cited)
 
-    async def certify(self, id: str, *, by: str, **options: Unpack[_NoOptions]) -> Relation:
+    async def certify(self, id: str, *, by: str, note: str | None = None, **options: Unpack[_NoOptions]) -> Relation:
         """Mark the current version of a relation as verified, in place, without a new version.
 
         A certified relation stays current when a supersede contradiction or insert.text(replace_source=True) would
@@ -381,14 +392,18 @@ class Relations(Resource):
 
         @param id (str): the relation id.
         @param by (str): who verified it.
+        @param note (str | None): why, kept with the mark in certifications.
         @return (Relation): the current version with certified_at and certified_by set.
         """
-        check_options("relations.certify", options, ["by"])
+        check_options("relations.certify", options, ["by", "note"])
         _ops._validate_own_id("relation", id)
-        return await self._c._write(_ops.certify_relation, id, by, now())
+        return await self._c._write(_ops.certify_relation, id, "" if by is None else by, now(), note=note)
 
     async def uncertify(self, id: str, **options: Unpack[_NoOptions]) -> Relation:
         """Remove certification and settle endpoint limits, including retries after a failed settlement.
+
+        In supersede or llm contradiction mode this retires the relation at once when newer facts fill its max_count
+        endpoint.
 
         @param id (str): the relation id.
         @return (Relation): the stored version after removing certification and settling endpoint limits.

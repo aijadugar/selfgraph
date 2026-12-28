@@ -2506,6 +2506,24 @@ describe("write retry", () => {
 describe("store setup errors", () => {
   const err = (code: string, message: string) => Object.assign(new Error(message), { code });
 
+  it("says no credentials were given when a Bolt store without auth fails its login", async () => {
+    const messages: string[] = [];
+    for (const auth of [undefined, "neo4j:pw"]) {
+      const store = new CypherStore("bolt://h:1", { auth });
+      const refused = err("Neo.ClientError.Security.Unauthorized", "invalid credentials");
+      Object.assign(store, {
+        session: () => ({ run: () => ({ keys: () => Promise.reject(refused) }), close: async () => {} }),
+      });
+      const caught = await (store as unknown as { _run(q: string): Promise<unknown> })._run("RETURN 1").catch((e) => e);
+      await store.close();
+      messages.push(`${(caught as StoreError).code}: ${(caught as StoreError).message}`);
+    }
+    expect(messages).toEqual([
+      "store_auth_failed: authentication failed for bolt://h:1: no credentials were given; pass the auth option (or SELFGRAPH_AUTH)",
+      "store_auth_failed: authentication failed for bolt://h:1: check the token/password",
+    ]);
+  });
+
   it("maps Bolt login, missing-database, and unreachable errors to plain messages", () => {
     const auth = err("Neo.ClientError.Security.Unauthorized", "{neo4j_code: ...} invalid credentials");
     expect(boltError(auth, "bolt://h:1", "default")?.message).toBe(

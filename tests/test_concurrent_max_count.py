@@ -4,14 +4,11 @@ import asyncio
 from contextlib import suppress
 
 import pytest
-from helpers import AUTO_COMMIT, FALKORDB, HYDRADB, KUZU, cut_store_write, fresh_graph, run
+from helpers import AUTO_COMMIT, cut_store_write, fresh_graph, run
 
 from selfgraph import ConflictError, ValidationError
 
-SERVER_CYPHER = not (HYDRADB or KUZU or FALKORDB)
-concurrent_only = pytest.mark.skipif(
-    not SERVER_CYPHER, reason="only a server Cypher store runs write transactions concurrently"
-)
+concurrent_only = pytest.mark.skipif(AUTO_COMMIT, reason="an auto-commit store has no write transactions to race")
 
 TO_CAP = {
     "entities": [{"name": "Person"}, {"name": "Company"}],

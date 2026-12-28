@@ -5,7 +5,7 @@ import pytest
 from helpers import mcp_session, run, unique_ns
 
 import selfgraph.mcp.server as srv
-from selfgraph.cli import main
+from selfgraph.cli import build_parser, main
 from selfgraph.errors import ValidationError
 from selfgraph.runtime import GraphSettings, check_settings, settings_from_env
 
@@ -42,6 +42,9 @@ def test_cli_read_only_flag_and_bad_variable(capsys, monkeypatch):
     assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp", "--read-only"]) == 0
     assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 0
     assert [s.read_only for s in seen] == [True, False]
+    monkeypatch.setenv("SELFGRAPH_READ_ONLY", "1")
+    assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp", "--no-read-only"]) == 0
+    assert seen[-1].read_only is False and build_parser().parse_args(["studio", "--no-read-only"]).read_only is False
     monkeypatch.setenv("SELFGRAPH_READ_ONLY", "maybe")
     for command in ("version", "mcp"):
         assert main(["--store", "kuzu", "--uri", "x.kuzu", command]) == 2

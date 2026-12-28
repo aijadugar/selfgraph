@@ -148,7 +148,6 @@ class GraphPrimitives(Protocol):
         *,
         equals: dict | None = None,
         any_of: dict | None = None,
-        order_by: str = "id",
         skip: int = 0,
         limit: int = 1000,
         id_gt: str | None = None,
@@ -222,7 +221,6 @@ class GraphPrimitives(Protocol):
         to_in: list[str] | None = None,
         current_only: bool = False,
         equals: dict | None = None,
-        order_by: str = "id",
         skip: int = 0,
         limit: int = 1000,
         id_gt: str | None = None,
@@ -244,8 +242,6 @@ class GraphPrimitives(Protocol):
         edge_type: str,
         child_label: str,
         /,
-        *,
-        order_by: str | None = None,
     ) -> list[dict]:
         """Read the nodes one parent points to along one edge type."""
         ...

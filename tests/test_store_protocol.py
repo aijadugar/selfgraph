@@ -1,3 +1,4 @@
+import inspect
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from selfgraph import CypherResult, GraphStore, SelfGraph, ValidationError
-from selfgraph.protocols import STORE_METHODS
+from selfgraph.protocols import STORE_METHODS, GraphPrimitives
 from selfgraph.stores._local import LocalHydraDBStore
 from selfgraph.stores.cypher import CypherStore, Neo4jStore
 from selfgraph.stores.falkordb import FalkorDBStore
@@ -52,3 +53,22 @@ def test_the_required_primitives_match_the_typescript_graph_store():
         body = source.split(f"export interface {interface} ", 1)[1].split("\n}\n", 1)[0]
         required += re.findall(r"^  (\w+)(?:<\w+>)?\(", body, re.M)
     assert [re.sub(r"(?<=[a-z])([A-Z])", r"_\1", name).lower() for name in required] == list(STORE_METHODS)
+
+
+def test_match_and_child_reads_take_the_same_options_as_the_typescript_graph_store():
+    source = TS_PROTOCOLS.read_text(encoding="utf-8")
+    for method, options in (("match_nodes", "MatchNodesOptions"), ("match_edges", "MatchEdgesOptions")):
+        body = source.split(f"export interface {options} ", 1)[1].split("\n}\n", 1)[0]
+        keyword = [
+            p.name
+            for p in inspect.signature(getattr(GraphPrimitives, method)).parameters.values()
+            if p.kind == p.KEYWORD_ONLY
+        ]
+        assert keyword == re.findall(r"^  (\w+)\??:", body, re.M)
+    assert list(inspect.signature(GraphPrimitives.child_nodes).parameters)[1:] == [
+        "ns",
+        "parent_label",
+        "parent_id",
+        "edge_type",
+        "child_label",
+    ]

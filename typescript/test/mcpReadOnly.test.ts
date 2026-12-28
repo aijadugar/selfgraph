@@ -180,7 +180,9 @@ describe("read-only MCP server", () => {
       "--tools",
       "all",
     ];
-    await client.connect(new StdioClientTransport({ command: process.execPath, args }));
+    await client.connect(
+      new StdioClientTransport({ command: process.execPath, args, env: { ...process.env } as Record<string, string> }),
+    );
     try {
       expect((await client.listTools()).tools).toHaveLength(30);
       expect(client.getInstructions()).toBe(READ_ONLY_INSTRUCTIONS);
@@ -191,7 +193,12 @@ describe("read-only MCP server", () => {
       const res = runCli(["--store", "kuzu", "--uri", uri, command], { env: { SELFGRAPH_READ_ONLY: "maybe" } });
       expect([res.code, res.err]).toEqual([
         2,
-        cliError("invalid_setting", `${READ_ONLY_MESSAGE} 'maybe'`, `selfgraph ${command}`, "read_only"),
+        cliError(
+          "invalid_setting",
+          `${READ_ONLY_MESSAGE} 'maybe' (from SELFGRAPH_READ_ONLY)`,
+          `selfgraph ${command}`,
+          "read_only",
+        ),
       ]);
     }
   });
@@ -215,7 +222,12 @@ describe("MCP namespace pin", () => {
     const res = runCli(["--store", "kuzu", "--uri", uri, "mcp"], { env: { SELFGRAPH_PIN_NAMESPACE: "maybe" } });
     expect([res.code, res.err]).toEqual([
       2,
-      cliError("invalid_setting", `${PIN_MESSAGE} 'maybe'`, "selfgraph mcp", "pin_namespace"),
+      cliError(
+        "invalid_setting",
+        `${PIN_MESSAGE} 'maybe' (from SELFGRAPH_PIN_NAMESPACE)`,
+        "selfgraph mcp",
+        "pin_namespace",
+      ),
     ]);
   });
 
@@ -304,7 +316,13 @@ describe("MCP namespace pin", () => {
     ] as const) {
       const client = new Client({ name: "test", version: "0" });
       const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-pin-cli-"), "mcp", ...flags];
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [...args, "--tools", "all"] }));
+      await client.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [...args, "--tools", "all"],
+          env: { ...process.env } as Record<string, string>,
+        }),
+      );
       try {
         expect((await client.listTools()).tools).toHaveLength(count);
       } finally {
@@ -447,7 +465,9 @@ describe("MCP tool profiles", () => {
     const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
     const client = new Client({ name: "test", version: "0" });
     const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-tools-cli-"), "mcp", "--tools", "write"];
-    await client.connect(new StdioClientTransport({ command: process.execPath, args }));
+    await client.connect(
+      new StdioClientTransport({ command: process.execPath, args, env: { ...process.env } as Record<string, string> }),
+    );
     try {
       expect((await client.listTools()).tools.map((t) => t.name)).toEqual(
         servedTools(false, "write").map((t) => t.name),
@@ -459,7 +479,7 @@ describe("MCP tool profiles", () => {
       const res = runCli(["--store", "kuzu", "--uri", uri, command], { env: { SELFGRAPH_TOOLS: "every" } });
       expect([res.code, res.err]).toEqual([
         2,
-        cliError("invalid_setting", `${TOOLS_MESSAGE} 'every'`, `selfgraph ${command}`, "tools"),
+        cliError("invalid_setting", `${TOOLS_MESSAGE} 'every' (from SELFGRAPH_TOOLS)`, `selfgraph ${command}`, "tools"),
       ]);
     }
   });

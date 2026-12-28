@@ -88,8 +88,8 @@ async function settle(closing: Promise<unknown>, stalled: boolean): Promise<void
   if (!stalled) await quiet;
 }
 
-const translateCypherError = (exc: unknown, uri: string, database: string | null): StoreError =>
-  queryError(exc, uri, database, "Cypher", cypherTransient);
+const translateCypherError = (exc: unknown, uri: string, database: string | null, hasAuth = true): StoreError =>
+  queryError(exc, uri, database, "Cypher", cypherTransient, hasAuth);
 
 /**
  * The labels carrying an (id, ns) uniqueness constraint, from Neo4j or Memgraph constraint listing rows.
@@ -199,6 +199,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
   protected readonly driver: Driver;
   protected readonly uri: SecretStr;
   protected readonly database: string | null;
+  private readonly hasAuth: boolean;
   private readonly readOnly: boolean;
   private memgraph = false;
 
@@ -221,6 +222,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     this.driver = hiddenDriver(this, uri, auth, withQuietNotifications);
     this.uri = new SecretStr(uri);
     this.database = database ?? null;
+    this.hasAuth = Boolean(auth);
     this.readOnly = read_only;
   }
 
@@ -260,7 +262,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
         throw cypherTimeoutError(timeout, exc);
       }
       throw await confirmLost(
-        translateCypherError(exc, this.uri.getSecretValue(), this.database),
+        translateCypherError(exc, this.uri.getSecretValue(), this.database, this.hasAuth),
         this.driver,
         this.uri.getSecretValue(),
         this.database,
@@ -340,7 +342,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
           await session.run(query);
           break;
         } catch (exc) {
-          const err = translateCypherError(exc, this.uri.getSecretValue(), this.database);
+          const err = translateCypherError(exc, this.uri.getSecretValue(), this.database, this.hasAuth);
           if (err instanceof TransientError && attempt < INIT_ATTEMPTS - 1) {
             await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
             continue;
@@ -475,7 +477,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       } catch (exc) {
         if (exc instanceof SelfGraphError) throw exc;
         throw await confirmLost(
-          translateCypherError(exc, this.uri.getSecretValue(), this.database),
+          translateCypherError(exc, this.uri.getSecretValue(), this.database, this.hasAuth),
           this.driver,
           this.uri.getSecretValue(),
           this.database,

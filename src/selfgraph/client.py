@@ -102,6 +102,7 @@ from .protocols import STORE_METHODS, Extractor, GraphPrimitives, GraphStore, Pr
 from .provenance import link_version, record_source
 from .resolution import (
     EntityResolver,
+    Resolution,
     ResolverMode,
     as_resolver,
     fold_bridges,
@@ -233,6 +234,104 @@ def _restated(
         "event_time": stored.event_time,
     }
     return dec.model_copy(update={k: v for k, v in kept.items() if getattr(dec, k) in (None, [])})
+
+
+def _decision_key(tid: str, dec: DecisionTraceInput) -> tuple[Any, ...]:
+    """The key that finds a resolved decision among the ones a merge rewrote.
+
+    @param tid (str): its id.
+    @param dec (DecisionTraceInput): the decision, with resolved ids.
+    @return (tuple[Any, ...]): its id, outcome, and alternatives.
+    """
+    return tid, dec.outcome_entity, *dec.alternative_entities
+
+
+def _before_merges(resolution: Resolution | None) -> dict[tuple[Any, ...], DecisionTraceInput]:
+    """Read the decisions the merges of this insert rewrote as they were given.
+
+    @param resolution (Resolution | None): the planned resolution, or None without a resolver.
+    @return (dict[tuple[Any, ...], DecisionTraceInput]): each decision before the merges, by _decision_key after them.
+    """
+    rewrites = [rw for rec in (resolution.merges if resolution else ()) for rw in rec.rewrites if rw.kind == "decision"]
+    return {
+        _decision_key(rw.id, DecisionTraceInput.model_validate(rw.rewritten)): DecisionTraceInput.model_validate(
+            rw.original
+        )
+        for rw in rewrites
+    }
+
+
+def _folded(dec: DecisionTraceInput, original: DecisionTraceInput) -> bool:
+    """Report whether a decision's outcome is an alternative only because a merge of this insert joined the two.
+
+    @param dec (DecisionTraceInput): the decision to write, already merged over the stored one.
+    @param original (DecisionTraceInput): the decision as given, before the merges; what it leaves out is unchanged.
+    @return (bool): True when no alternative that is the outcome now was the outcome before.
+    """
+    outcome = original.outcome_entity or dec.outcome_entity
+    before = original.alternative_entities or dec.alternative_entities
+    return all(
+        old != outcome for old, new in zip(before, dec.alternative_entities, strict=True) if new == dec.outcome_entity
+    )
+
+
+def _drop_chosen(
+    dec: DecisionTraceInput, tid: str, stored: DecisionTrace | None, original: DecisionTraceInput | None
+) -> tuple[DecisionTraceInput, list[InsertWarning]]:
+    """Take a decision's outcome out of the alternatives it passed over, with an outcome_in_alternatives warning.
+
+    @param dec (DecisionTraceInput): the decision to write.
+    @param tid (str): its id, which the warning names.
+    @param stored (DecisionTrace | None): the stored trace with the same id, or None when it is new.
+    @param original (DecisionTraceInput | None): the decision before the merges of this insert, or None when none
+        rewrote it.
+    @return (tuple[DecisionTraceInput, list[InsertWarning]]): the decision, whose alternatives leave out its outcome
+        unless a merge folded one into it, which an unmerge puts back; and the warning, if any.
+    """
+    outcome = dec.outcome_entity
+    kept = stored and (stored.outcome_entity, stored.alternative_entities) == (outcome, dec.alternative_entities)
+    if kept or outcome is None or outcome not in dec.alternative_entities:
+        return dec, []
+    if original is not None and _folded(dec, original):
+        return dec, []
+    message = f"decision {tid} listed its outcome {outcome} as an alternative, so that alternative was dropped"
+    left = [a for a in dec.alternative_entities if a != outcome]
+    return (
+        dec.model_copy(update={"alternative_entities": left}),
+        [InsertWarning(code="outcome_in_alternatives", message=message)],
+    )
+
+
+async def _over_stored(
+    tx: GraphPrimitives,
+    ns: str,
+    tid: str,
+    dec: DecisionTraceInput,
+    source_id: str | None,
+    default_event_time: datetime | None,
+    created_at: datetime,
+    original: DecisionTraceInput | None,
+) -> tuple[DecisionTraceInput, list[InsertWarning]]:
+    """Merge an inserted decision over the stored one, keeping one written by hand as it is when a source states it.
+
+    @param tx (GraphPrimitives): the transaction.
+    @param ns (str): the namespace.
+    @param tid (str): the decision id.
+    @param dec (DecisionTraceInput): the decision as inserted.
+    @param source_id (str | None): the insert's source, or None.
+    @param default_event_time (datetime | None): the insert's event_time, for a decision that names none.
+    @param created_at (datetime): the insert's timestamp, which a decision this insert created carries.
+    @param original (DecisionTraceInput | None): the decision before the merges of this insert, or None when none
+        rewrote it.
+    @return (tuple[DecisionTraceInput, list[InsertWarning]]): the decision to write, and its warnings.
+    """
+    stored = await _ops.get_trace(tx, ns, tid)
+    if source_id is not None and stored is not None and stored.created_at != created_at:
+        kept = await _ops.keep_hand_written(tx, ns, source_id, dec, stored)
+        if kept is not None:
+            return kept
+    revived = stored is not None and await _ops.reversed_by_source(tx, ns, stored)
+    return _drop_chosen(_restated(dec, stored, default_event_time, revived), tid, stored, original)
 
 
 class _ConnectionOptions(TypedDict, total=False):
@@ -645,9 +744,12 @@ class SelfGraph:
         Returns:
             the constructed graph.
         """
-        from .runtime import build_graph, settings_from_env
+        from .runtime import build_graph, misspelt_env, misspelt_env_text, settings_from_env
 
-        return build_graph(settings_from_env(**overrides))
+        settings = settings_from_env(**overrides)
+        for name, meant in misspelt_env(settings.llm_api_key_env):
+            _log.warning(misspelt_env_text(name, meant))
+        return build_graph(settings)
 
     @classmethod
     def connect(cls, **settings: Unpack[_ConnectionOptions]) -> SelfGraph:
@@ -1815,6 +1917,7 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
+        held_titles: frozenset[str] = frozenset(),
         held_facts: Sequence[HeldFact] = (),
         sizes: tuple[int, int] | None = None,
         guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
@@ -1842,6 +1945,8 @@ class SelfGraph:
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
             incomplete version keeps; None keeps every fact of an incomplete version.
+        @param held_titles (frozenset[str]): the lowercased titles of the decisions dropped for their actor's name,
+            whose stored decisions an incomplete version keeps too.
         @param held_facts (Sequence[HeldFact]): the extracted facts whose quote failed the check, reported with the
             result; what older versions stated between the same entities is not retired.
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
@@ -2017,12 +2122,14 @@ class SelfGraph:
             preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
 
             decisions = []
+            originals = _before_merges(resolution)
             for dec in resolved.decisions:
                 tid = dec.id or decision_id(dec.actor_entity, dec.title)
                 await tx.lock_node(ns, L_TRACE, tid)
-                stored = await _ops.get_trace(tx, ns, tid)
-                revived = stored is not None and await _ops.reversed_by_source(tx, ns, stored)
-                dec = _restated(dec, stored, default_event_time, revived)
+                dec, notes = await _over_stored(
+                    tx, ns, tid, dec, source_id, default_event_time, created_at, originals.get(_decision_key(tid, dec))
+                )
+                found.extend(notes)
                 decisions.append(
                     await _ops.upsert_trace(
                         tx,
@@ -2067,7 +2174,11 @@ class SelfGraph:
                 stale = prior - produced - stated
                 if stale and not replace_source and not self._finishes_incomplete:
                     withheld = bool(stale - (await _ops._nodes_by_id(tx, ns, L_ENTITY, sorted(stale))).keys())
-                kept = await _ops.held_targets(tx, ns, stale, [held]) if incomplete and held is not None else set()
+                kept = (
+                    await _ops.held_targets(tx, ns, stale, [held], titles=held_titles)
+                    if incomplete and held is not None
+                    else set()
+                )
                 kept |= await _ops.restated_by_held(tx, ns, stale, held_facts)
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
@@ -2124,7 +2235,7 @@ class SelfGraph:
                         *warnings,
                         *dropped,
                         *checked,
-                        *merge_warnings(merges),
+                        *merge_warnings([rec for rec in merges if rec.created_at == created_at]),
                         *(resolution.warnings if resolution is not None else []),
                         *found,
                     )

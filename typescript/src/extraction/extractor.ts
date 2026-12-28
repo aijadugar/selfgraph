@@ -346,8 +346,9 @@ export function logPartialFailures(warnings: InsertWarning[]): void {
  *   relation id, with the schema's types, whose rows give it two event times or two values for one property.
  * @param schema (ParsedSchema | null): endpoint types for resolving ambiguous names, and the types relation ids use.
  * @param lost (string[][]): receives, per relation, preference, or decision dropped with a warning, the names of it that
- *   did resolve.
+ *   did resolve, or for a decision whose actor was dropped its other names, if any.
  * @param stored (ReadonlySet<string>): the lowercased names a stored entity has, which keep the Thing fallback.
+ * @param titles (string[]): receives the title of each decision whose actor was dropped.
  * @return (ParsedExtraction): the assembled facts.
  */
 export function assembleExtraction(
@@ -359,6 +360,7 @@ export function assembleExtraction(
   schema: ParsedSchema | null = null,
   lost: string[][] = [],
   stored: ReadonlySet<string> = new Set(),
+  titles: string[] = [],
 ): ParsedExtraction {
   const registry = new Map<string, RawEntity>();
   const canonical = new Map<boolean, { type: string; names: Map<string, RawEntity[]> }>();
@@ -668,6 +670,13 @@ export function assembleExtraction(
   for (const dec of tagged(rawDecisions)) {
     const mark = journal.length;
     const actorId = resolve(dec.actor_name);
+    const named = [dec.outcome_name, ...(dec.steps ?? []).flatMap((s) => [s.from_name, s.to_name])];
+    if (dec.actor_name != null && actorId === null && rejected.has(norm(dec.actor_name))) {
+      titles.push(dec.title);
+      const others = named.filter((name): name is string => name != null);
+      if (others.length) lost.push(others);
+      continue;
+    }
     let tid = "";
     const valid = admitted(warnings, "decision", () => {
       requireOptionalText("decision summary", dec.summary, true);
@@ -676,8 +685,7 @@ export function assembleExtraction(
     });
     if (!valid) {
       rollback(mark);
-      const ends = [dec.actor_name, dec.outcome_name, ...(dec.steps ?? []).flatMap((s) => [s.from_name, s.to_name])];
-      lost.push(ends.filter((name): name is string => name != null));
+      lost.push([dec.actor_name, ...named].filter((name): name is string => name != null));
       continue;
     }
     const stepIds: string[] = [];
@@ -798,6 +806,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   private readonly schema: ParsedSchema | null;
   private readonly stored: ((names: string[]) => Promise<string[]>) | null;
   held: Set<string> | null = null;
+  heldTitles: Set<string> = new Set();
   heldFacts: HeldFact[] = [];
   private readonly quoted: ReadonlySet<ObjectType>;
 
@@ -1065,6 +1074,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
 
     const failed = this.warnings.length;
     const lost: string[][] = [];
+    const titles: string[] = [];
     const facts = assembleExtraction(
       rawEntities,
       rawRelations,
@@ -1074,9 +1084,11 @@ export class LLMExtractor extends WarningSink implements Extractor {
       this.options.schema,
       lost,
       await this.storedNames(rawEntities, rawRelations, rawDecisions),
+      titles,
     );
     const whole = failed > 0 || lost.some((names) => names.length === 0);
     this.held = whole ? null : new Set(lost.flat().map(norm));
+    this.heldTitles = new Set(titles.map(norm));
     const { entities, relations, preferences, decisions } = facts;
     if (failed && !(entities.length || relations.length || preferences.length || decisions.length)) {
       throw new ExtractionError(

@@ -26,6 +26,7 @@ export {
   type PreferenceUpdateOptions,
 } from "./preferences.js";
 export {
+  type CertifyOptions,
   type EndOptions,
   type RelationCreateOptions,
   type RelationListOptions,

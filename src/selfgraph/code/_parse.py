@@ -1200,7 +1200,7 @@ def _resolution(
             local = one("local.definition.import") or one("import.default")
             name = one("import.name")
             member = "default" if one("import.default") is not None else (text.node(name) if name is not None else "")
-            sep = t["resolve"]["modules"]["separator"]
+            sep = t["resolve"]["modules"].get("separator", "/")
             head = "".join(text.node(path) + sep for path in _group_paths(module))
             written = (
                 _specifier(text.node(module))

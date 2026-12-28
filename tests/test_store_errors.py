@@ -113,7 +113,7 @@ def test_certification_surrogate_is_coded_and_does_not_write():
         run(g.relations.certify(rel.id, by="a\ud83dlonely"))
     assert raised.value.code == "invalid_argument"
     assert raised.value.field == "by"
-    assert str(raised.value) == "certified_by cannot contain unpaired surrogate characters"
+    assert str(raised.value) == "by cannot contain unpaired surrogate characters"
     assert run(g.relations.get(rel.id)).certified_by is None
     assert run(g.relations.certify(rel.id, by="Ada 😀")).certified_by == "Ada 😀"
 

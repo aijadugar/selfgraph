@@ -300,7 +300,9 @@ result full of `dropped_off_schema` warnings.
 | `relation_reasserted` | `relations.create` recreated a relation a contradiction retired, as its next revision. Logged on the `selfgraph` logger. |
 | `dropped_off_schema` | In strict mode, `insert.text` dropped an extracted item that breaks the schema or references a dropped one. |
 | `entity_merged` | Entity resolution folded an entity into another. See [Entity resolution](resolution.md). |
+| `outcome_in_alternatives` | A decision listed its outcome among its alternatives, so that alternative was dropped. |
 | `merge_self_loop` | A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it. |
+| `stored_kept` | A source gave other values to a [decision written by hand](resources.md#decisions), which keeps its own. |
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
 | `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
 | `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |

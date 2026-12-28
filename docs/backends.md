@@ -564,7 +564,9 @@ config from settings. They take the same settings as the
 [CLI](cli.md#connection-flags). `from_env` reads `SELFGRAPH_STORE`,
 `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`,
 and the other `SELFGRAPH_*` variables. Every setting is validated when the graph
-is built.
+is built. `from_env` treats an empty variable as unset, except `SELFGRAPH_URI` and
+`SELFGRAPH_NAMESPACE`, and logs a warning for a `SELFGRAPH_*` name spelt close to a
+setting, as the [CLI](cli.md#validation) does.
 
 ```python
 from selfgraph import SelfGraph
@@ -688,7 +690,11 @@ Implement every `GraphStore` method and pass your store to `SelfGraph`:
 `update_current_edge`, `delete_edges`, `match_edges`, `count_edges_by_ns`,
 `child_nodes`, and `delete_edges_touching_by_type` (camelCase in TypeScript).
 `SelfGraph(store)` raises `ValidationError` with field `store` naming the first
-one missing. The rest are optional, and SelfGraph uses them when present:
+one missing. `match_nodes` returns nodes in `id` order and `match_edges` edges in
+`id` and then `revision` order; `child_nodes` may return children in any order.
+`--store`, `SELFGRAPH_STORE`, and the MCP server open only the built-in stores, so
+a custom store works only through `SelfGraph(store)`. The rest are optional, and
+SelfGraph uses them when present:
 `nodes_exist`, `lock_nodes`, `lock_keys`, `upsert_new_nodes`, `delete_edges_from`,
 `iter_nodes`, `iter_edges`, `edge_versions`, `children_of`, `entities_matching`,
 `seed_candidates`, `read_plan`, `missing_name_indexes`, `check_node_writes`,
@@ -870,6 +876,7 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | Cause | Message |
 |-------|---------|
 | Wrong token or password on a Bolt store | `authentication failed for <uri>: check the token/password` |
+| No `auth` on a Neo4j, Memgraph, or Cypher store whose server needs a login | `authentication failed for <uri>: no credentials were given; pass the auth option (or SELFGRAPH_AUTH)` |
 | Unknown database name | `database '<name>' not found` |
 | Nothing speaks Bolt at the URI | `could not connect to <uri>: ...`, after at most 10 s |
 | No FalkorDB server takes the connection | `failed connecting to FalkorDB at <host>:<port>: ...`, after at most 10 s |
@@ -1115,7 +1122,8 @@ registry, quoted. Each connection starts with `default_transaction_read_only=on`
 and the `statement_timeout`, and the pool runs no reset statement. The URI cannot
 turn these off: the store applies its settings after any `options` in the URI,
 and ignores a `statement_timeout` in the URI. A connection attempt stops after
-60 seconds. The statements
+`connect_timeout` seconds (60 by default, `connectTimeout` in TypeScript) with
+`store_unreachable`, and the message says how long it waited. The statements
 are:
 
 - reads of `hydradb.graphs`, `hydradb.graph_vertex_tables`, and

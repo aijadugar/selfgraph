@@ -27,6 +27,7 @@ from ..errors import (
     mask_uri,
     redact_uri,
     require_encoded_userinfo,
+    setting_hint,
     split_scheme,
 )
 from ..ids import quote_label, quote_reltype, require_identifier
@@ -229,15 +230,21 @@ def bolt_failure(exc: BaseException) -> str | None:
     return None
 
 
-def bolt_error(exc: BaseException, uri: str, database: str | None) -> StoreError | None:
+def bolt_error(exc: BaseException, uri: str, database: str | None, has_auth: bool = True) -> StoreError | None:
     """Map a failed login, missing database, or unreachable server to a StoreError, and a drop to a TransientError.
 
     @param exc (BaseException): the driver exception.
     @param uri (str): the Bolt URI, for the message.
     @param database (str | None): the database name, for the message.
+    @param has_auth (bool): whether the store was given credentials, so a failed login without them says so.
     @return (StoreError | None): the error to raise, or None when the error is something else.
     """
     failure = bolt_failure(exc)
+    if failure == "auth" and not has_auth:
+        return StoreError(
+            f"authentication failed for {mask_uri(uri)}: no credentials were given; pass {setting_hint('auth')}",
+            code="store_auth_failed",
+        )
     if failure == "auth":
         return StoreError(
             f"authentication failed for {mask_uri(uri)}: check the token/password", code="store_auth_failed"
@@ -271,7 +278,12 @@ def syntax_detail(exc: BaseException) -> str | None:
 
 
 def query_error(
-    exc: BaseException, uri: str, database: str | None, engine: str, transient: Callable[[str], bool]
+    exc: BaseException,
+    uri: str,
+    database: str | None,
+    engine: str,
+    transient: Callable[[str], bool],
+    has_auth: bool = True,
 ) -> StoreError:
     """Map a Bolt query error to a connection StoreError, a TransientError for a retryable race, or a StoreError.
 
@@ -281,11 +293,12 @@ def query_error(
     @param database (str | None): the database name, for a missing-database error.
     @param engine (str): the engine name for the message.
     @param transient (Callable[[str], bool]): whether the lowercased error code and message is a retryable race.
+    @param has_auth (bool): whether the store was given credentials.
     @return (StoreError): the library error to raise.
     """
     if isinstance(exc, UnicodeDecodeError):
         exc = ValueError(exc.object.decode("utf-8", "replace"))
-    connection = bolt_error(exc, uri, database)
+    connection = bolt_error(exc, uri, database, has_auth)
     if connection is not None:
         return connection
     if transient(f"{getattr(exc, 'code', '') or ''} {exc}".lower()):
