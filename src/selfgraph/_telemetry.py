@@ -488,6 +488,8 @@ class UsageReporter:
             return int((await reader.readline()).split()[1])
         finally:
             writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
 
     async def _send(self, payload: bytes) -> None:
         """POST one report with bounded retries and no redirects. @return (None): best-effort delivery."""
