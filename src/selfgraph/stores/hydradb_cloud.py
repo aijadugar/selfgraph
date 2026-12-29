@@ -259,24 +259,43 @@ class HydraDBCloudStore(AutoCommitStore, CypherPrimitives):
             pause = min(pause * 2, 1.0)
         state = {"until": sent + _WRITE_LEASE_MS / 1000}
         held = _HELD.set((self, state))
-        renew = asyncio.create_task(self._renew_lease(lease, state))
+        done = asyncio.Event()
+        renew = asyncio.create_task(self._renew_lease(lease, state, done))
         try:
             yield
         finally:
-            renew.cancel()
+            done.set()
             _HELD.reset(held)
-            with suppress(StoreError):
-                await self._send(self._body(_LEASE_FREE, lease))
+            with suppress(Exception):
+                await asyncio.wait_for(self._release_writers(lease, renew), _WRITE_LEASE_MS / 1000)
 
-    async def _renew_lease(self, lease: dict[str, Any], state: dict[str, float]) -> None:
+    async def _release_writers(self, lease: dict[str, Any], renew: asyncio.Task[None]) -> None:
+        """Wait for the last renewal and free the lease; the caller gives up after a lease term, when it is dead anyway.
+
+        The renewal runs in threads, so cancelling it would not stop a request already in flight, which would reach the
+        server after the free; the renewal is told to stop instead, and its last request is drained first.
+
+        @param lease (dict[str, Any]): the lease parameters.
+        @param renew (asyncio.Task[None]): the renewal task, told to stop.
+        @return (None): nothing.
+        """
+        with suppress(Exception):
+            await renew
+        with suppress(StoreError):
+            await self._send(self._body(_LEASE_FREE, lease))
+
+    async def _renew_lease(self, lease: dict[str, Any], state: dict[str, float], done: asyncio.Event) -> None:
         """Extend the write lease while the write runs, moving its expiry only when the server matched the renewal.
 
         @param lease (dict[str, Any]): the lease parameters.
         @param state (dict[str, float]): the confirmed expiry, on the monotonic clock; 0 once the lease is lost.
-        @return (None): nothing; runs until cancelled or the lease is lost.
+        @param done (asyncio.Event): set when the write finishes.
+        @return (None): nothing; returns once done is set, or once the lease is lost.
         """
         while state["until"]:
-            await asyncio.sleep(_WRITE_LEASE_MS / 3000)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(done.wait(), _WRITE_LEASE_MS / 3000)
+                return
             sent = time.monotonic()
             try:
                 held = await self._send(self._body(_LEASE_RENEW, lease))
