@@ -122,6 +122,61 @@ def test_a_write_waits_for_the_lease_and_frees_it(api, monkeypatch):
     assert raised.value.code == "write_conflict"
 
 
+def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch):
+    monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 600)
+    seen, paused = [], threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        log_message = print
+
+        def do_POST(self):
+            sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            query, holder = sent["query"], sent["params"]["holder"]
+            if query.startswith("MERGE (l:_SgLease"):
+                seen.append("take")
+                data = [{"holder": holder}]
+            elif "RETURN l.holder" in query:
+                seen.append("renew_start")
+                paused.wait(5)
+                seen.append("renew_end")
+                data = [{"holder": holder}]
+            else:
+                seen.append("free")
+                data = []
+            body = json.dumps({"data": data}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def answer_the_paused_renewal():
+        deadline = time.monotonic() + 0.5
+        while "free" not in seen and time.monotonic() < deadline:
+            time.sleep(0.005)
+        paused.set()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    threading.Thread(target=answer_the_paused_renewal, daemon=True).start()
+    store = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
+
+    async def write():
+        async with store._hold_writers():
+            while "renew_start" not in seen:
+                await asyncio.sleep(0.005)
+        await store.close()
+
+    try:
+        run(write())
+    finally:
+        paused.set()
+        run(store.close())
+        server.shutdown()
+        server.server_close()
+    assert seen == ["take", "renew_start", "renew_end", "free"]
+
+
 def test_opening_a_ready_collection_takes_one_request(api):
     sent, _, store = api(lambda: rows({"id": "backfilled"}))
     run(store.initialize())
