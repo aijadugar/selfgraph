@@ -1,3 +1,5 @@
+from functools import partial
+
 import pytest
 from helpers import (
     AUTO_COMMIT,
@@ -9,6 +11,7 @@ from helpers import (
     interrupt_write,
     new_graph,
     run,
+    store_calls,
 )
 
 from selfgraph import ConflictError, NotFoundError, StoreError, TransientError, ValidationError, preference_id
@@ -253,7 +256,8 @@ def test_a_preference_update_waits_for_a_write_still_running_in_its_transaction_
         assert "concurrent write" in str(caught.value.__cause__)
         assert [(v.revision, v.is_current) for v in await g.preferences.versions(pref.id)] == [(1, False)]
 
-    interrupt_write(g, write, monkeypatch, while_stuck=concurrent)
+    method = "create_edges" if by == "insert" else "create_edge"
+    interrupt_write(g, write, monkeypatch, method=method, while_stuck=concurrent)
     updated = run(g.preferences.update(pref.id, strength=0.9))
 
     assert (updated.revision, updated.is_current, updated.strength) == (2, True, 0.9)
@@ -787,3 +791,43 @@ def test_correct_any_revision_keeps_the_opposite_stance_retired_from_the_prefere
 
     start = 2021 if revision == 1 else 2022
     assert [stances(y) for y in (2020, start, 2023, 2025)] == [(True, False)] + [(False, True)] * 3
+
+
+def test_many_preferences_are_written_together_as_one_at_a_time_writes_them(monkeypatch):
+    def wants(i, key, value, stance="preference", **fields):
+        ends = {"subject_entity": f"person:p{i}", "key": key, "value_entity": f"person:p{value}"}
+        return {**ends, "stance": stance, **fields}
+
+    def graph(size):
+        g = fresh_graph("prefs_batch")
+        run(g.insert.facts({"entities": [{"type": "Person", "name": f"P{i}"} for i in range(size + 6)]}))
+        old = [wants(i, "lead", i + 1) for i in range(size)]
+        against = [wants(i, "peer", 5, "disinterest", event_time=f"202{i}-01-01") for i in (1, 3)]
+        run(g.insert.facts({"preferences": [*old, *against]}))
+        return g
+
+    def batch(size):
+        return [
+            *(wants(i, "lead", i + 1, strength=0.5) for i in range(size)),
+            *(wants(i, "lead", i + 2, about_entity="person:p0") for i in range(size)),
+            *(wants(i, f"topic{i}", i + 3, properties={"i": i}) for i in range(size)),
+        ]
+
+    facts = [*batch(6), *(wants(i, "peer", value, event_time="2022-01-01") for i in (1, 3) for value in (4, 5))]
+    ids = [preference_id(p["subject_entity"], p["stance"], p["key"], p["value_entity"]) for p in facts]
+
+    def written(parts):
+        g = graph(6)
+        warnings = [w for part in parts for w in run(g.insert.facts({"preferences": part})).warnings]
+        kept = {"revision", "is_current", "strength", "about_entity", "properties", "invalidated_by"}
+        versions = {pid: [v.model_dump(include=kept) for v in run(g.preferences.versions(pid))] for pid in ids}
+        return versions, [(w.code, w.message) for w in warnings]
+
+    together = written([facts])
+    assert together == written([[fact] for fact in facts])
+    assert [code for code, _ in together[1]].count("preference_superseded") == 2
+    counts = []
+    for size in (8, 24):
+        g = graph(size)
+        counts.append(len(store_calls(g, monkeypatch, partial(g.insert.facts, {"preferences": batch(size)}))))
+    assert counts[0] == counts[1]

@@ -2,6 +2,7 @@ import { ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr, pyStr } from "./internal/py.js";
 import { ALNUM_CLASS, lower, upper } from "./internal/unicode.js";
 import { asInput } from "./models.js";
+import { tokenList } from "./retrieval.js";
 import { type ParsedSchema, Schema } from "./schema.js";
 import { spaced, stem } from "./terms.js";
 import { checkOptions, typeName } from "./validate.js";
@@ -193,7 +194,7 @@ export function draftTables(
     entities.push({
       name: etype,
       description: table.description ?? null,
-      synonyms: [...new Set([words(qualified).join(" "), words(etype).join(" ")])],
+      synonyms: [...new Set([words(qualified).join(" "), words(etype).join(" ")])].filter((s) => tokenList(s).length),
       properties,
       mappings: [{ table: tableName }],
     });

@@ -101,10 +101,14 @@ def test_a_nested_go_mod_or_cargo_toml_the_walk_cannot_use_gives_a_notice(tmp_pa
         ("rust/Cargo.toml", "nested_project_file"),
     ]
     assert out.notices[0].message == (
-        "go.mod is read only at the top of a root, so imports through it are not resolved; "
-        "index go as a root of its own"
+        "go.mod cannot be read, is over 262144 bytes, or names no package, so imports through it are not resolved"
     )
     assert [n.path for n in scan(tmp_path, {}, languages=["rust"]).notices] == ["rust/Cargo.toml"]
+    used = {"go/go.mod": "module example.com/go\n", "rust/Cargo.toml": '[package]\nname = "rust"\n'}
+    assert scan(tmp_path, {**used, "all/Cargo.toml": "[workspace]\n"}).notices == []
+    (tmp_path / "web" / "package.json").write_text(" " * 262_145)
+    assert [n.path for n in scan(tmp_path, {}).notices] == ["web/package.json"]
+    (tmp_path / "web" / "package.json").write_text("")
     assert scan(tmp_path, {}, languages=["python"]).notices == []
 
 

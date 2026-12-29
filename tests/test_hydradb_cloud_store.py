@@ -8,6 +8,7 @@ import pytest
 from helpers import run
 
 from selfgraph import HydraDBCloudStore, SelfGraphError, TransientError
+from selfgraph._doctor import doctor_report
 from selfgraph.runtime import GraphSettings, check_settings
 from selfgraph.stores import hydradb_cloud
 
@@ -59,6 +60,14 @@ def test_a_node_read_projects_its_properties_and_keeps_its_own_id(api):
     assert run(store.get_node("default", "Entity", "person:ann")) == {"id": "person:ann", "name": "Ann"}
     assert sent[0]["to"] == ("/byog/query", f"Bearer {KEY}")
     assert (sent[0]["database"], sent[0]["collection"]) == ("acme", "selfgraph")
+
+
+def test_doctor_reads_and_creates_no_index(api):
+    sent, server, _ = api(lambda: rows())
+    uri = f"http://127.0.0.1:{server.server_port}"
+    report = run(doctor_report(GraphSettings(store="hydradb-cloud", uri=uri, database="acme", auth=KEY)))
+    assert {check["name"]: check["status"] for check in report["checks"]}["store"] == "ok"
+    assert sent and not [r["query"] for r in sent if "CREATE" in r["query"] or "MERGE" in r["query"]]
 
 
 def test_a_write_over_the_request_limit_is_split(api):

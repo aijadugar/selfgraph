@@ -186,6 +186,10 @@ export interface DropNamespaceOptions {
 
 const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
 
+export interface ImportSnapshotOptions {
+  replace?: boolean;
+}
+
 export interface SelfGraphOptions {
   telemetry?: boolean | null;
   telemetry_url?: string | null;
@@ -239,6 +243,40 @@ const OPTION_KEYS = keysOf<SelfGraphOptions>({
   redact: true,
 });
 const CYPHER_KEYS = keysOf<CypherLimits>({ timeout: true, max_rows: true });
+
+/** An AbortSignal that stops a read: the read rejects with the signal's reason once it fires. */
+interface Abortable {
+  signal?: AbortSignal;
+}
+
+/**
+ * Run a read with the options left after its signal, rejecting with the signal's reason as soon as the signal fires.
+ *
+ * @param options (T & Abortable): the read's options, which may hold a signal.
+ * @param run ((options: T) => Promise<R>): the read, given the other options.
+ * @return (R): the read's result.
+ */
+async function abortable<T, R>(options: T & Abortable, run: (options: T) => Promise<R>): Promise<R> {
+  if (!isPlainObject(options) || !("signal" in options)) return run(options);
+  const { signal, ...rest } = options;
+  if (signal === undefined) return run(rest as T);
+  if (!(signal instanceof AbortSignal)) {
+    throw new ValidationError(`signal must be an AbortSignal, got ${typeName(signal)}`, { field: "signal" });
+  }
+  signal.throwIfAborted();
+  const work = run(rest as T);
+  let stop = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+    work.catch(() => undefined);
+  }
+}
 
 const asyncDispose: typeof Symbol.asyncDispose =
   (Symbol as { asyncDispose?: typeof Symbol.asyncDispose }).asyncDispose ??
@@ -411,6 +449,7 @@ export class SelfGraph {
     this.insert = new Insert(this.graph, {
       llm,
       passes: models,
+      llm_passes: () => resolvedPasses(tasks, llm, options.llm),
       resolver_llm: resolverLlm,
       resolver,
       resolver_tier: resolution,
@@ -501,7 +540,7 @@ export class SelfGraph {
   }
 
   /**
-   * Wait for running writes, then close the store unless another open SelfGraph uses it; later calls fail with StoreError.
+   * Wait for running reads and writes, then close the store unless another open SelfGraph uses it; later calls fail with StoreError.
    */
   async close(): Promise<void> {
     await this.graph.close();
@@ -516,13 +555,29 @@ export class SelfGraph {
    *
    * @param query (string): the Cypher statement.
    * @param params (Record<string, JsonValue> | null): the query parameters.
-   * @param options (CypherLimits): timeout, the seconds the query may run, and max_rows, the most rows it may return; each defaults to the graph's cypher_timeout or cypher_max_rows.
+   * @param options (CypherLimits & Abortable): timeout, the seconds the query may run, and max_rows, the most rows it may return; each defaults to the graph's cypher_timeout or cypher_max_rows; signal, an AbortSignal that rejects the call with its reason when it fires.
    * @return (CypherResult): the rows and counters.
    */
   async runCypher(
     query: string,
     params?: Record<string, JsonValue> | null,
-    options: CypherLimits = {},
+    options: CypherLimits & Abortable = {},
+  ): Promise<CypherResult> {
+    return abortable(options, (limits) => this.graph.tracked(() => this.cypher(query, params, limits), true));
+  }
+
+  /**
+   * Run one raw Cypher statement for runCypher, once its signal is split off.
+   *
+   * @param query (string): the Cypher statement.
+   * @param params (Record<string, JsonValue> | null | undefined): the query parameters.
+   * @param options (CypherLimits): timeout and max_rows.
+   * @return (CypherResult): the rows and counters.
+   */
+  private async cypher(
+    query: string,
+    params: Record<string, JsonValue> | null | undefined,
+    options: CypherLimits,
   ): Promise<CypherResult> {
     if (typeof query !== "string") throw new ValidationError(`query must be a string, got ${typeName(query)}`);
     checkCypherLimits(query);
@@ -602,14 +657,14 @@ export class SelfGraph {
    * See also search for ranked hits without context, and neighbors for a filtered walk from one entity.
    *
    * @param query - Supply exactly one of query and `options.entity_ids`. Pass null for query when using ids.
-   * @param options - Traversal, time filters, ranking, context budget, and `context_format`, a named or caller-supplied renderer.
+   * @param options - Traversal, time filters, ranking, context budget, `context_format`, a named or caller-supplied renderer, and `signal`, an AbortSignal that rejects the call with its reason when it fires.
    * @returns Ranked seeds, the collected subgraph, assembled context, and hubs reached.
    */
-  async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
+  async retrieve(query: string | null = null, options: RetrieveOptions & Abortable = {}): Promise<RetrievalResult> {
     return traced(
       "selfgraph.retrieve",
       { "selfgraph.namespace": this.graph.namespace },
-      () => retrieve(this.graph, query, options),
+      () => abortable(options, (rest) => this.graph.tracked(() => retrieve(this.graph, query, rest), true)),
       retrieveAttributes,
     );
   }
@@ -617,7 +672,7 @@ export class SelfGraph {
   /**
    * Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
    *
-   * @param answer - The answer, citing context records as [n] or [n, m].
+   * @param answer - The answer, citing context records as [n], [n, m], [n-m], [^n], or 【n】.
    * @param evidence - A numbered retrieval result, its JSON, or a list of numbered evidence records.
    * @returns Unknown numbers, uncited sentences, unsupported cited sentences, and whether the checks passed.
    */
@@ -633,7 +688,7 @@ export class SelfGraph {
    *
    * @param question (string): the question.
    * @param options (CheckAnswerableOptions): terms, the phrases to check (else each run of question words that spells a stored name, and every other content word); as_of, judge the graph as it stood then (no offset means UTC); known_at, judge only what the graph held at that time (alone, it also sets as_of); depth, the most hops between matched entities (default 3).
-   * @return (AnswerabilityReport): the verdict, each term's coverage, the missing terms, the hub-only pairs, the matched stored values, what is missing and why, and the terms several entities match.
+   * @return (AnswerabilityReport): the verdict, each term's coverage, the missing terms, the hops between joined terms, the hub-only pairs, the matched stored values, what is missing and why with a close stored name, and the terms several entities match.
    */
   async checkAnswerable(question: string, options: CheckAnswerableOptions = {}): Promise<AnswerabilityReport> {
     checkOptions("check_answerable", options, ANSWERABLE_KEYS);
@@ -684,14 +739,14 @@ export class SelfGraph {
    * See also entities.find for identity lookup, retrieve for context, and checkAnswerable for coverage rather than ranked relevance.
    *
    * @param query (string): the query.
-   * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type, and a type its subtypes), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of, known_at, valid_from, valid_to, and valid_mode, read as retrieve reads them.
+   * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type, and a type its subtypes), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of, known_at, valid_from, valid_to, and valid_mode, read as retrieve reads them; signal, an AbortSignal that rejects the call with its reason when it fires.
    * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
    */
-  async search(query: string, options: SearchOptions = {}): Promise<SearchResult> {
+  async search(query: string, options: SearchOptions & Abortable = {}): Promise<SearchResult> {
     return traced(
       "selfgraph.search",
       { "selfgraph.namespace": this.graph.namespace },
-      () => search(this.graph, query, options),
+      () => abortable(options, (rest) => this.graph.tracked(() => search(this.graph, query, rest), true)),
       searchAttributes,
     );
   }
@@ -706,7 +761,7 @@ export class SelfGraph {
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
-    const run = () => listNeighbors(this.graph, entityId, options);
+    const run = () => this.graph.tracked(() => listNeighbors(this.graph, entityId, options), true);
     return traced("selfgraph.neighbors", { "selfgraph.namespace": this.graph.namespace }, run, neighborsAttributes);
   }
 
@@ -722,7 +777,7 @@ export class SelfGraph {
     return traced(
       "selfgraph.find_path",
       { "selfgraph.namespace": this.graph.namespace },
-      () => findPath(this.graph, fromId, toId, options),
+      () => this.graph.tracked(() => findPath(this.graph, fromId, toId, options), true),
       pathAttributes,
     );
   }
@@ -732,7 +787,7 @@ export class SelfGraph {
    *
    * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing. A store that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the index lint.
    *
-   * @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
+   * @return (Readiness): ready, reachable, any connection error, the graph's tiers, the counts, and the lint issues.
    */
   async readiness(): Promise<Readiness> {
     const base = { store: this.store.constructor.name, namespace: this.namespace };
@@ -759,6 +814,7 @@ export class SelfGraph {
         error: exc.message,
         error_code: exc.code,
         has_schema: hasSchema,
+        tiers: this.tiers,
         counts: null,
         lint: indexes,
       };
@@ -770,6 +826,7 @@ export class SelfGraph {
       error: null,
       error_code: null,
       has_schema: hasSchema,
+      tiers: this.tiers,
       counts,
       lint: [...lint, ...indexes, ...similar],
     };
@@ -790,6 +847,18 @@ export class SelfGraph {
   ): Promise<ParsedSchema | SchemaSuggestion>;
   async suggestSchema(
     options: SuggestSchemaOptions | SuggestSchemaCountsOptions = {},
+  ): Promise<ParsedSchema | SchemaSuggestion> {
+    return this.graph.tracked(() => this.readSuggestions(options), true);
+  }
+
+  /**
+   * The body of suggestSchema, which close waits for as a whole.
+   *
+   * @param options (SuggestSchemaOptions | SuggestSchemaCountsOptions): as for suggestSchema.
+   * @return (ParsedSchema | SchemaSuggestion): as for suggestSchema.
+   */
+  private async readSuggestions(
+    options: SuggestSchemaOptions | SuggestSchemaCountsOptions,
   ): Promise<ParsedSchema | SchemaSuggestion> {
     checkOptions("suggest_schema", options, SUGGEST_KEYS);
     const extend = options.extend ?? false;
@@ -818,7 +887,7 @@ export class SelfGraph {
   /**
    * List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
    *
-   * Each one carries its entity and current relation counts, read with a few count queries rather than a read of every item. A namespace with nothing stored is not listed.
+   * Each one carries its counts of entities, current relations and preferences, their retired versions, decisions, sources, and passages, read with a few count queries rather than a read of every item. A namespace with nothing stored is not listed.
    *
    * @return (NamespaceInfo[]): the namespaces in name order.
    */
@@ -834,6 +903,7 @@ export class SelfGraph {
    * @return (ExportFacts): the facts, as JSON-ready data.
    */
   async exportFacts(): Promise<ExportFacts> {
+    const exportedAt = now();
     return this.graph.read(async (store, ns) => {
       const evidence = new Map<string, Evidence[]>();
       for (const row of await ops.scan(ops.nodeListing(store, ns, L_EVIDENCE, {}))) {
@@ -847,6 +917,7 @@ export class SelfGraph {
         evidence,
         await ops.scan((skip, limit) => ops.listPreferences(store, ns, { skip, limit })),
         await ops.scan((skip, limit) => ops.listTraces(store, ns, { skip, limit })),
+        exportedAt,
       );
     });
   }
@@ -863,16 +934,28 @@ export class SelfGraph {
   }
 
   /**
-   * Restore an exportSnapshot into this graph's namespace, which must hold no data.
+   * Restore an exportSnapshot into this graph's namespace, which must hold no data unless replace is passed.
    *
    * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none. Rows cut off before the end row, whose end row counts differ, or that a read would reject as malformed throw ValidationError before anything is written.
    *
    * @param rows (readonly (SnapshotRow | Record<string, unknown>)[]): the rows exportSnapshot returned, or their JSON objects.
+   * @param options (ImportSnapshotOptions): replace drops what the namespace holds and restores the snapshot in its place, in one transaction on transactional stores; on an auto-commit store a failed restore leaves the namespace dropped.
    * @return (SnapshotImport): the nodes and edges written.
    */
-  async importSnapshot(rows: readonly (SnapshotRow | Record<string, unknown>)[]): Promise<SnapshotImport> {
+  async importSnapshot(
+    rows: readonly (SnapshotRow | Record<string, unknown>)[],
+    options: ImportSnapshotOptions = {},
+  ): Promise<SnapshotImport> {
+    if (!isPlainObject(options)) {
+      throw new ValidationError(`import_snapshot options must be an object, got ${typeName(options)}`, {
+        field: "options",
+      });
+    }
+    checkOptions("import_snapshot", options, ["replace"]);
+    const replace = options.replace ?? false;
+    requireBool("replace", replace);
     const checked = checkSnapshot(rows);
-    return this.graph.restore((tx, ns) => restoreRows(tx, ns, checked), snapshotSchema(checked));
+    return this.graph.restore((tx, ns) => restoreRows(tx, ns, checked), snapshotSchema(checked), replace);
   }
 
   /**
@@ -947,6 +1030,7 @@ export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null
       schema_mode: (settings.schema_mode || "warn") as SchemaMode,
       resolver: (settings.resolver || null) as ResolverMode | null,
       contradiction: (settings.contradiction || null) as ContradictionMode | null,
+      extraction: (settings.extraction || null) as ExtractionTier | null,
       level: (settings.level || "balanced") as Level,
       max_tier: (settings.max_tier || "max") as Level,
       redact: redactSetting(settings.redact),

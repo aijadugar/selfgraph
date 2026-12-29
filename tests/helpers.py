@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
@@ -16,6 +17,7 @@ from selfgraph import KuzuStore, LadybugStore, Neo4jStore, SelfGraph
 from selfgraph._serde import now
 from selfgraph.client import _UNISOLATED_WARNED
 from selfgraph.errors import HINTS, _agent_guide
+from selfgraph.protocols import STORE_METHODS
 
 
 def _env(*names, default=None):
@@ -29,13 +31,22 @@ def _env(*names, default=None):
 TEST_STORES = ("neo4j", "cypher", "memgraph", "falkordb", "kuzu", "ladybug", "sqlite", "hydradb")
 
 
+def heading_slug(heading: str) -> str:
+    """Return the anchor GitHub derives from one Markdown heading, before any repeat suffix.
+
+    @param heading (str): the heading text.
+    @return (str): the slug.
+    """
+    return re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
+
+
 def selected_store(environ) -> str:
     """Return the test store named by SELFGRAPH_TEST_STORE or the first of SELFGRAPH_TEST_STORES, raising on an unknown name.
 
     @param environ (Mapping[str, str]): the environment to read.
     @return (str): the store name.
     """
-    raw = environ.get("SELFGRAPH_TEST_STORE") or (environ.get("SELFGRAPH_TEST_STORES") or "neo4j").split(",")[0]
+    raw = environ.get("SELFGRAPH_TEST_STORE") or (environ.get("SELFGRAPH_TEST_STORES") or "sqlite").split(",")[0]
     name = raw.strip().lower()
     if name not in TEST_STORES:
         raise ValueError(f"unknown test store {name!r}; use one of: {', '.join(TEST_STORES)}")
@@ -324,6 +335,42 @@ def cut_store_write(g: SelfGraph, monkeypatch: Any, cut: int | None = None) -> I
         for name in STORE_WRITES:
             patch.setattr(g.store, name, counting(name))
         yield calls
+
+
+def store_calls(g: SelfGraph, monkeypatch: Any, work: Callable[[], Awaitable[Any]]) -> list[tuple[str, Any]]:
+    """Run some work and record each store method it calls, but the lock of one node, which embedded stores skip.
+
+    @param g (SelfGraph): the graph.
+    @param monkeypatch (Any): the pytest monkeypatch fixture.
+    @param work (Callable[[], Awaitable[Any]]): the work.
+    @return (list[tuple[str, Any]]): the method and result of each call.
+    """
+    calls: list[tuple[str, Any]] = []
+
+    def recording(name: str, original: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        async def recorded(*args: Any, **kwargs: Any) -> Any:
+            result = await original(*args, **kwargs)
+            calls.append((name, result))
+            return result
+
+        return recorded
+
+    async def go() -> None:
+        async with g.store.transaction() as tx:
+            owners = {type(g.store), type(tx)}
+        with monkeypatch.context() as patch:
+            for name in {*STORE_METHODS, "edge_versions", "nodes_exist", "lock_nodes"} - {
+                "initialize",
+                "transaction",
+                "lock_node",
+            }:
+                for owner in owners:
+                    if hasattr(owner, name):
+                        patch.setattr(owner, name, recording(name, getattr(owner, name)))
+            await work()
+
+    run(go())
+    return calls
 
 
 def overlap_reads(monkeypatch: Any, store: Any, *methods: str) -> dict[str, Any]:

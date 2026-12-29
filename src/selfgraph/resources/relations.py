@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 from typing_extensions import Unpack
 
 from .. import _ops
+from .._execution import _store_call
 from .._serde import now, to_iso
 from ..errors import NotFoundError
 from ..ids import _canonical_id, normalize_rel_type
@@ -23,7 +24,7 @@ from ..models import (
     check_options,
 )
 from ..schema import ContradictionMode, alias_refs, canonical_relation_type, relation_type_forms
-from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
+from ._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Resource, count_of, paginate
 
 __all__ = ["Relations"]
 
@@ -53,7 +54,7 @@ class Relations(Resource):
         **options: Unpack[_NoOptions],
     ) -> Relation:
         """Create a relation; fail if its current id exists, except a retired relation is reasserted. Use
-        content.upsert_facts for idempotent upserts.
+        insert.facts for idempotent upserts.
 
         A reassertion carries exactly the given properties and logs a "relation_reasserted" warning naming the
         retired revision. With placeholders, an endpoint the graph does not hold is stored as a placeholder entity
@@ -88,6 +89,7 @@ class Relations(Resource):
             placeholders=placeholders,
         )
 
+    @_store_call
     async def get(
         self,
         id: str,
@@ -109,6 +111,7 @@ class Relations(Resource):
         at = await self._c._read_at(as_of, known_at)
         return await _ops.get_relation_current(await self._c._reader(), self._c.namespace, id, at)
 
+    @_store_call
     async def list(
         self,
         *,
@@ -241,6 +244,27 @@ class Relations(Resource):
             known_at=known_at,
         )
 
+    @_store_call
+    async def count(self, *, type: str | None = None, **options: Unpack[_NoOptions]) -> int:
+        """Count the current relations list would return, optionally of one type, with one query where the store
+        groups counts.
+
+        @param type (str | None): filter by relation type as list does; with a schema, a type or alias matches the
+            type and every alias of it.
+        @return (int): how many relations match.
+        """
+        check_options("relations.count", options, ["type"])
+        _ops._require_optional_text("type filter", type)
+        catalog = await self._catalog() if await self._c._read_at() is None else None
+        if catalog is None:
+            return await count_of(self.iterate(type=type, limit=MAX_PAGE_LIMIT))
+        counts = catalog[1]
+        if type is None:
+            return sum(counts.values())
+        schema = self._c.schema
+        types = {normalize_rel_type(canonical_relation_type(type, schema)), *relation_type_forms(type, schema)}
+        return sum(n for t, n in counts.items() if t in types)
+
     async def update(
         self,
         id: str,
@@ -342,6 +366,7 @@ class Relations(Resource):
         _ops._validate_own_id("relation", id)
         return await self._page(_ops.list_evidence, id, kind="relation", cursor=cursor, limit=limit)
 
+    @_store_call
     async def versions(self, id: str, *, newest_first: bool = True, **options: Unpack[_NoOptions]) -> list[Relation]:
         """List every version of a relation, retired ones included.
 
@@ -368,14 +393,15 @@ class Relations(Resource):
     ) -> Relation:
         """End a relation at a time with nothing replacing it, retiring its current version and keeping its history.
 
-        Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot. An
-        insert that states it again with a later event time makes it current again.
+        Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot.
+        If a future supersession already ends it earlier, the earlier retirement still applies. An insert that
+        states it again with a later event time makes it current again.
 
         @param id (str): the relation id.
         @param at (date | str | None): when the relation stopped being true, or None for now.
         @param evidence (Iterable[EvidenceInput] | None): evidence for the end, such as the quote saying it ended,
             recorded with the relation's evidence as update records it.
-        @return (Relation): the ended version, with invalidated_at set to the end and no invalidated_by.
+        @return (Relation): the ended version, bounded by an earlier supersession if present.
         """
         check_options("relations.end", options, ["at", "evidence"])
         _ops._validate_own_id("relation", id)

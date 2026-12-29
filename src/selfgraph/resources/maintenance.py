@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from functools import partial
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from typing_extensions import Unpack
 
 from .. import _maintenance as _m
 from .. import _ops, resolution
 from .. import ids as _ids
+from .._execution import _running, _store_call
 from .._serde import aware, json_iso, to_iso
 from .._serde import now as _now
 from ..errors import DECAY_HINT, ValidationError
@@ -21,12 +22,20 @@ from ..models import (
     DeleteResult,
     DuplicateEntityGroup,
     Entity,
+    EntityLabel,
+    InsertWarning,
     MigrateAttributesResult,
+    PruneCriterion,
+    PrunedEntity,
+    PrunedRelation,
     PruneResult,
     Relation,
+    RelationLabel,
     RenameTypeResult,
     _NoOptions,
     check_options,
+    did_you_mean,
+    suggest_key,
 )
 from ..schema import _relation_index, canonical_entity_type, canonical_relation_type, relation_type_forms
 from ._common import Resource
@@ -34,24 +43,11 @@ from ._common import Resource
 __all__ = ["Maintenance"]
 
 _log = logging.getLogger("selfgraph")
-_SKEW = timedelta(minutes=1)
 _UNSCORED = f"no items have a relevance score yet; {DECAY_HINT}"
 _SURVIVOR_RULE = (
     "each group keeps its lowest relation id as the survivor and only the survivor's version history; "
     "every version of each duplicate is deleted (versions_lost)"
 )
-
-
-def _require_not_future(name: str, at: datetime, action: str) -> None:
-    """Reject a reference time more than one minute ahead of now, allowing for clock skew.
-
-    @param name (str): the argument name for the error message.
-    @param at (datetime): the timezone-aware reference time.
-    @param action (str): what the operation does relative to the time, for the error message.
-    @return (None): nothing; raises ValidationError otherwise.
-    """
-    if at > _now() + _SKEW:
-        raise ValidationError(f"{name} {json_iso(at)} is in the future; {action} a past or present time")
 
 
 def check_prune(
@@ -85,11 +81,11 @@ def check_prune(
     older_than = _ops.parse_time(older_than, "older_than")
     cutoff = None if older_than is None else aware(older_than)
     if cutoff is not None:
-        _require_not_future("older_than", cutoff, "prune removes items older than")
+        _ops.require_not_future("older_than", cutoff, "prune removes items older than")
     retired_before = _ops.parse_time(retired_before, "retired_before")
     before = None if retired_before is None else aware(retired_before)
     if before is not None:
-        _require_not_future("retired_before", before, "prune removes versions retired before")
+        _ops.require_not_future("retired_before", before, "prune removes versions retired before")
     for name, value in (("types", types), ("relation_types", relation_types)):
         if value is not None:
             _ops._require_list(name, value)
@@ -109,7 +105,39 @@ def check_prune(
     return cutoff, before, current
 
 
+async def _unstored_type(
+    runner: Any, ns: str, kind: str, asked: str, wanted: str, key: Any = str
+) -> list[InsertWarning]:
+    """Warn that no stored entity or relation has a type, naming the closest stored type when one is close.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param kind (str): "entity" or "relation".
+    @param asked (str): the type the caller named, for the message.
+    @param wanted (str): the asked type in the form stored types are compared in.
+    @param key (Any): maps a stored type to that form.
+    @return (list[InsertWarning]): a type_not_stored warning, or none when a stored item has the type.
+    """
+    scan = _m.scan_entities if kind == "entity" else _m.scan_relations
+    held = {key(item.type): item.type for item in await scan(runner, ns)}
+    if wanted in held:
+        return []
+    close = suggest_key(wanted, sorted(held))
+    message = f"no stored {kind} has type {asked!r}{did_you_mean(close and held[close])}"
+    return [InsertWarning(code="type_not_stored", message=message)]
+
+
+def _plan_relation(relation: Relation) -> RelationLabel:
+    """The endpoints and type of a relation, as a plan lists them.
+
+    @param relation (Relation): the relation version.
+    @return (RelationLabel): its endpoints and type.
+    """
+    return RelationLabel(from_entity=relation.from_entity, type=relation.type, to_entity=relation.to_entity)
+
+
 class Maintenance(Resource):
+    @_running
     async def decay(
         self,
         *,
@@ -137,7 +165,7 @@ class Maintenance(Resource):
         now = _ops.parse_time(now, "now")
         _ops._require_bool("dry_run", dry_run)
         at = aware(now).astimezone(timezone.utc) if now is not None else _now()
-        _require_not_future("now", at, "decay scores items as of")
+        _ops.require_not_future("now", at, "decay scores items as of")
         ns = self._c.namespace
         reader = await self._c._reader()
         relations = await _m.scan_relations(reader, ns)
@@ -157,7 +185,13 @@ class Maintenance(Resource):
             for e in entities
         }
         result = DecayResult(
-            dry_run=dry_run, half_life_days=half_life_days, now=at, entities=ent_scores, relations=rel_scores
+            dry_run=dry_run,
+            half_life_days=half_life_days,
+            now=at,
+            entities=ent_scores,
+            relations=rel_scores,
+            entity_details={e.id: EntityLabel(type=e.type, name=e.name) for e in entities},
+            relation_details={r.id: _plan_relation(r) for r in relations},
         )
         if dry_run:
             return result
@@ -178,6 +212,7 @@ class Maintenance(Resource):
         )
         return result
 
+    @_running
     async def prune(
         self,
         *,
@@ -333,6 +368,7 @@ class Maintenance(Resource):
             merge_ids=[m["id"] for m in merges if gone & {m["survivor_id"], m["absorbed_id"]}],
         )
         history: dict[str, list[dict]] = {}
+        whole: list[str] = []
         if before is not None:
             skip = cascaded | set(direct)
             history = {
@@ -352,8 +388,32 @@ class Maintenance(Resource):
             history = {rid: history[rid] for rid in sorted({*whole, *kept_history, *trimmed})}
         if min_relevance is not None and all(item.relevance is None for item in (*entities, *relations)):
             result.note = _UNSCORED
-        if dry_run:
+        named = {e.id: e for e in entities}
+        ends = {r.id: _plan_relation(r) for r in (*relations, *touching)}
+        ends.update({rid: _plan_relation(_ops._relation_of(edges[0])) for rid, edges in history.items()})
+        given = (
+            ("min_relevance", min_relevance is not None),
+            ("older_than", cutoff is not None),
+            ("orphaned", orphaned),
+        )
+        criteria = cast(list[PruneCriterion], [name for name, on in given if on])
+        reasons = {**dict.fromkeys(direct, criteria), **dict.fromkeys(whole, ["retired_before"])}
+
+        def describe() -> PruneResult:
+            result.entity_details = {
+                eid: PrunedEntity(type=named[eid].type, name=named[eid].name, matched=criteria)
+                for eid in result.entity_ids
+                if eid in named
+            }
+            result.relation_details = {
+                rid: PrunedRelation(**dict(ends[rid]), matched=reasons.get(rid, ["endpoint"]))
+                for rid in result.relation_ids
+                if rid in ends
+            }
             return result
+
+        if dry_run:
+            return describe()
         planned = len(result.entity_ids) + len(result.relation_ids)
         if max_delete is not None and planned > max_delete:
             raise ValidationError(
@@ -408,8 +468,9 @@ class Maintenance(Resource):
             orphaned,
             json_iso(before),
         )
-        return result
+        return describe()
 
+    @_running
     async def dedupe_relations(self, *, dry_run: bool = True, **options: Unpack[_NoOptions]) -> DedupeResult:
         """Collapse parallel current relations with the same endpoints and type but different ids into one.
 
@@ -483,6 +544,7 @@ class Maintenance(Resource):
         )
         return result
 
+    @_store_call
     async def duplicate_entities(
         self,
         *,
@@ -529,6 +591,7 @@ class Maintenance(Resource):
             max_comparisons=None if max_comparisons is None else int(max_comparisons),
         )
 
+    @_running
     async def rename_type(
         self,
         old: str,
@@ -579,9 +642,15 @@ class Maintenance(Resource):
             result = await self._c._write(rename, old, new, True)
             moved = (result.relations, "relations") if kind == "relation" else (result.entities, "entities")
             _log.info("renamed %d %s of type %r to %r in namespace %r", *moved, old, new, self._c.namespace)
+        if not (result.relations if kind == "relation" else result.entities):
+            wanted = result.old if kind == "relation" else _ops.entity_type_key(old)
+            key = str if kind == "relation" else _ops.entity_type_key
+            reader = await self._c._reader()
+            warnings += await _unstored_type(reader, self._c.namespace, kind, result.old, wanted, key)
         result.warnings = warnings
         return result
 
+    @_running
     async def migrate_attributes(
         self,
         type: str,
@@ -619,21 +688,34 @@ class Maintenance(Resource):
             value = cast(dict, _ops._require_json_mapping("properties", {name: value}))[name]
         await self._c._ensure_ready()
         canonical = partial(canonical_entity_type, schema=self._c.schema)
-        type = _ops.entity_type_key(type, canonical=canonical)
-        if self._c.schema is not None and type not in {_ops.entity_type_key(t.name) for t in self._c.schema.entities}:
-            raise ValidationError(f"entity type {type!r} is not in the schema", code="schema_violation", field="type")
+        asked, type = _ops._clean_text(type), _ops.entity_type_key(type, canonical=canonical)
+        if self._c.schema is not None:
+            names = {_ops.entity_type_key(t.name): t.name for t in self._c.schema.entities}
+            if type not in names:
+                close = suggest_key(type, sorted(names))
+                raise ValidationError(
+                    f"entity type {type!r} is not in the schema{did_you_mean(close and names[close])}",
+                    code="schema_violation",
+                    field="type",
+                )
         args = (type, action, from_key, to_key, key, value, not dry_run, canonical, self._c._schema_check)
         if dry_run:
-            return await _m.migrate_attributes(await self._c._reader(), self._c.namespace, *args)
-        result = await self._c._write(_m.migrate_attributes, *args)
-        _log.info(
-            "migrated attributes of %d entities of type %r in namespace %r (action=%r, from_key=%r, to_key=%r, key=%r)",
-            result.entities,
-            type,
-            self._c.namespace,
-            action,
-            from_key,
-            to_key,
-            key,
-        )
+            result = await _m.migrate_attributes(await self._c._reader(), self._c.namespace, *args)
+        else:
+            result = await self._c._write(_m.migrate_attributes, *args)
+            _log.info(
+                "migrated attributes of %d entities of type %r in namespace %r "
+                "(action=%r, from_key=%r, to_key=%r, key=%r)",
+                result.entities,
+                type,
+                self._c.namespace,
+                action,
+                from_key,
+                to_key,
+                key,
+            )
+        if not result.entities:
+            key_of = partial(_ops.entity_type_key, canonical=canonical)
+            reader = await self._c._reader()
+            result.warnings = await _unstored_type(reader, self._c.namespace, "entity", asked, type, key_of)
         return result

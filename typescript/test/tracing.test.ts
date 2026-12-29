@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { MockLanguageModelV4 } from "ai/test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { z } from "zod";
 
@@ -133,6 +134,80 @@ function suite(spec: StoreSpec): void {
     expect(new Set(exporter.getFinishedSpans().map((s) => s.instrumentationScope.name))).toEqual(
       new Set(["selfgraph"]),
     );
+  });
+
+  it("puts LLM token usage on each LLM span and sums it on the insert result", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        const schema = JSON.stringify((options as { responseFormat?: { schema?: unknown } }).responseFormat?.schema);
+        const kind = ["entities", "relations", "preferences", "decisions"].find((k) => schema.includes(`"${k}"`))!;
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify({ [kind]: [] }) }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 7, noCache: 7, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 3, text: 3, reasoning: 0 },
+          },
+          warnings: [],
+        } as never;
+      },
+    });
+    const result = await open({ llm: model }).insert.text("Ann works at Acme.");
+    expect(result.usage).toEqual({ input_tokens: 28, output_tokens: 12 });
+    const llm = exporter.getFinishedSpans().filter((s) => s.name === "selfgraph.llm");
+    expect(
+      llm.map((s) => [s.attributes["gen_ai.usage.input_tokens"], s.attributes["gen_ai.usage.output_tokens"]]),
+    ).toEqual([
+      [7, 3],
+      [7, 3],
+      [7, 3],
+      [7, 3],
+    ]);
+    expect((await open({ llm: EMPTY_LLM }).insert.text("Ann works at Acme.")).usage).toBeNull();
+  });
+
+  it("counts the tokens of replies asked again or refused, and reported zeros", async () => {
+    const KNOWS = [{ from_name: "Ann", type: "KNOWS", to_name: "Bob", properties: {}, event_time: null }];
+    let bad = 1;
+    let tokens = 1;
+    let calls = 0;
+    let entityCalls = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        const schema = JSON.stringify((options as { responseFormat?: { schema?: unknown } }).responseFormat?.schema);
+        const kind = ["entities", "relations", "preferences", "decisions"].find((k) => schema.includes(`"${k}"`))!;
+        calls += 1;
+        const broken = kind === "entities" && ++entityCalls <= bad;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(broken ? { nope: 1 } : { [kind]: kind === "relations" ? KNOWS : [] }),
+            },
+          ],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: tokens, noCache: tokens, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: tokens, text: tokens, reasoning: 0 },
+          },
+          warnings: [],
+        } as never;
+      },
+    });
+    const insert = async () => {
+      [calls, entityCalls] = [0, 0];
+      exporter.reset();
+      const result = await open({ llm: model }).insert.text("Ann works at Acme.");
+      const spans = exporter.getFinishedSpans().filter((s) => s.name === "selfgraph.llm");
+      const total = spans.reduce((sum, s) => sum + Number(s.attributes["gen_ai.usage.input_tokens"]), 0);
+      expect(total).toBe(result.usage!.input_tokens);
+      return result.usage;
+    };
+    expect([await insert(), calls]).toEqual([{ input_tokens: 5, output_tokens: 5 }, 5]);
+    bad = 99;
+    expect(await insert()).toEqual({ input_tokens: calls, output_tokens: calls });
+    bad = tokens = 0;
+    expect([await insert(), calls]).toEqual([{ input_tokens: 0, output_tokens: 0 }, 4]);
   });
 
   it("nests text and LLM spans under sync without text in attributes", async () => {

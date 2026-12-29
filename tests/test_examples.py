@@ -1,10 +1,16 @@
+import asyncio
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from selfgraph import SelfGraph, SQLiteStore
+
 ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skill" / "examples"
 EMBEDDED_EXAMPLES = sorted(
     p for p in (ROOT / "examples").glob("*.py") if "LLMConfig(" not in p.read_text(encoding="utf-8")
 )
@@ -64,6 +70,28 @@ def test_skill_retrieval_example_runs_without_kuzu(tmp_path):
     done = run_example(ROOT / "skill" / "examples" / "retrieval.py", tmp_path, str(tmp_path / "notes.sqlite"))
     assert done.returncode == 0, done.stderr
     assert "Acme" in done.stdout
+
+
+def test_skill_time_maintenance_and_code_examples_run_without_kuzu(tmp_path):
+    pytest.importorskip("tree_sitter_python")
+    db = str(tmp_path / "notes.sqlite")
+    assert run_example(SKILL / "retrieval.py", tmp_path, db).returncode == 0
+
+    async def first_relation():
+        async with SelfGraph(SQLiteStore(db)) as graph:
+            return (await graph.relations.list()).items[0].id
+
+    relation = asyncio.run(first_relation())
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "app.py").write_text("def ping():\n    return 1\n", encoding="utf-8")
+    for args, expected in (
+        (("time.py", db, relation), relation),
+        (("maintenance.py", db), "half_life_days=30.0"),
+        (("code.py", db, str(tmp_path / "repo")), "app.py"),
+    ):
+        done = run_example(SKILL / args[0], tmp_path, *args[1:])
+        assert done.returncode == 0, f"{args[0]}: {done.stderr}"
+        assert expected in done.stdout, f"{args[0]}: {done.stdout}"
 
 
 def test_tutorial_python_steps_print_the_output_the_page_shows(tmp_path):

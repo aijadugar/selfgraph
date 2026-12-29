@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { type GraphPrimitives, type LLMClient, SelfGraph, SQLiteStore } from "../src/index.js";
+import { type GraphPrimitives, type LLMClient, SelfGraph, SQLiteStore, ValidationError } from "../src/index.js";
 import { tempDir } from "./helpers.js";
 
 const sqlite = process.getBuiltinModule?.("node:sqlite");
@@ -155,6 +155,83 @@ it.skipIf(sqlite === undefined)("close waits for a text insert still extracting"
   const again = new SelfGraph(new SQLiteStore(path));
   expect((await again.entities.list()).items.map((e) => e.name)).toEqual(["Ann"]);
   await again.close();
+});
+
+it.skipIf(sqlite === undefined)("close waits for a whole listing, its first-use setup included", async () => {
+  const store = new SQLiteStore(":memory:");
+  const seed = new SelfGraph(store);
+  await seed.entities.create("Ann", "Person");
+  const g = new SelfGraph(store);
+  const held = gate();
+  const initialize = store.initialize.bind(store);
+  store.initialize = async () => {
+    await held.hold();
+    return initialize();
+  };
+  const page = await closeWhileHeld(g, g.entities.list(), held);
+  expect(page).toMatchObject({ items: [{ name: "Ann" }] });
+  await seed.close();
+});
+
+it.skipIf(sqlite === undefined).each(["entities", "relations"] as const)(
+  "close waits for a whole count of %s, its first-use setup included",
+  async (kind) => {
+    const store = new SQLiteStore(":memory:");
+    const seed = new SelfGraph(store);
+    const [ann, bob] = [await seed.entities.create("Ann", "Person"), await seed.entities.create("Bob", "Person")];
+    await seed.relations.create(ann.id, "KNOWS", bob.id);
+    const g = new SelfGraph(store);
+    const held = gate();
+    const initialize = store.initialize.bind(store);
+    store.initialize = async () => {
+      await held.hold();
+      return initialize();
+    };
+    expect(await closeWhileHeld(g, g[kind].count(), held)).toBe(kind === "entities" ? 2 : 1);
+    await seed.close();
+  },
+);
+
+it.skipIf(sqlite === undefined)("a closed graph still reports a bad argument first", async () => {
+  const g = new SelfGraph(new SQLiteStore(":memory:"));
+  await g.close();
+  const calls: Array<[() => Promise<unknown>, () => Promise<unknown>]> = [
+    [() => g.retrieve("Ann", { as_of: "nope" }), () => g.retrieve("Ann")],
+    [() => g.relations.list({ as_of: "nope" }), () => g.relations.list()],
+    [() => g.maintenance.prune({ min_relevance: "x" as never }), () => g.maintenance.prune({ orphaned: true })],
+  ];
+  for (const [bad, good] of calls) {
+    await expect(bad()).rejects.toThrow(ValidationError);
+    await expect(good()).rejects.toMatchObject({
+      code: "graph_closed",
+      message: "this SelfGraph is closed; create a new SelfGraph to keep using the store",
+    });
+  }
+});
+
+it.skipIf(sqlite === undefined)("close past the wait fails the read as graph_closed", async () => {
+  const store = new SQLiteStore(":memory:");
+  const g = new SelfGraph(store);
+  await g.entities.create("Ann", "Person");
+  const held = gate();
+  const getNode = store.getNode.bind(store);
+  store.getNode = async (...args) => {
+    await held.hold();
+    return getNode(...args);
+  };
+  const outcome = g.entities.get("person:ann").catch((exc: unknown) => exc);
+  await held.entered;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const closing = g.close();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await closing;
+  held.open();
+  expect(await outcome).toMatchObject({
+    code: "graph_closed",
+    message:
+      "this SelfGraph was closed while a read was running and the read did not finish; " +
+      "run it again on a new SelfGraph",
+  });
 });
 
 it.skipIf(sqlite === undefined)("a shared store stays open until its last graph closes", async () => {

@@ -38,12 +38,14 @@ export function py(
     | "code_remote"
     | "code_endpoints"
     | "code_self"
+    | "code_workspace"
     | "code_types"
     | "code_narrow"
     | "code_callbacks"
     | "code_cpp"
     | "code_ruby_php"
     | "code_go"
+    | "code_go_methods"
     | "code_rust"
     | "code_jvm"
     | "code_scala_csharp"
@@ -118,6 +120,7 @@ export function roundFloats(value: unknown): unknown {
 }
 
 const MASKED: Record<string, string> = {
+  exported_at: "<ts>",
   created_at: "<ts>",
   updated_at: "<ts>",
   invalidated_known_at: "<ts>",
@@ -130,9 +133,11 @@ const MASKED: Record<string, string> = {
   sync_folder: "<folder>",
   sync_path: "<path>",
   message: "<message>",
+  move_id: "<move>",
+  moved_in: "<move>",
 };
 
-/** Mask what legitimately differs between two runs: wall-clock timestamps, the namespace, and timestamp-hashed source version ids. */
+/** Mask what legitimately differs between two runs: wall-clock timestamps, the namespace, random move ids, and timestamp-hashed source version ids. */
 export function mask(value: unknown): unknown {
   if (typeof value === "string") return value.replace(/sv:[0-9a-f]{24}/g, "sv:<sv>");
   if (Array.isArray(value)) return value.map(mask);

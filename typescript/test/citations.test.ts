@@ -91,8 +91,8 @@ function suite(spec: StoreSpec): void {
       unknown: [9, 99],
       uncited: ["Yes."],
       unsupported: [
-        { sentence: "It is in Berlin [1, 9]!", cited: [1, 9], missing: ["Berlin"] },
-        { sentence: "Bob runs it [1].", cited: [1], missing: ["Bob", "runs"] },
+        { sentence: "It is in Berlin [1, 9]!", cited: [1, 9], missing: ["Berlin"], closest: null },
+        { sentence: "Bob runs it [1].", cited: [1], missing: ["Bob", "runs"], closest: null },
       ],
     });
     const good = `Ann is CEO of Acme since 2019 [${ceo}].\n\nAcme has 40 engineers [1].`;
@@ -137,7 +137,39 @@ it("prints numbered evidence and checks an answer file against it", () => {
   const answer = join(dir, "answer.txt");
   writeFileSync(answer, "Acme hired 40 engineers [1]. Globex did too [1].");
   const report = cli(["check-citations", answer, "--evidence", evidence]).out as { unsupported: unknown };
-  expect(report.unsupported).toEqual([{ sentence: "Globex did too [1].", cited: [1], missing: ["Globex"] }]);
+  expect(report.unsupported).toEqual([
+    { sentence: "Globex did too [1].", cited: [1], missing: ["Globex"], closest: null },
+  ]);
+});
+
+it("passes a refusal and reads ranges, footnotes, and lenticular brackets", () => {
+  const evidence = [
+    { n: 1, kind: "relation", id: "r1", text: "Ann -[WORKS_AT]-> Acme" },
+    { n: 2, kind: "relation", id: "r2", text: "Bob -[WORKS_AT]-> Acme" },
+    { n: 3, kind: "passage", id: "p3", text: "Bob lives in Berlin." },
+  ];
+  for (const [answer, uncited, unsupported] of [
+    ["I don't know.", [], []],
+    ["The graph does not say.", [], []],
+    ["I cannot answer. Nothing is known. None of the sources say.", [], []],
+    ["Ann never answered.", ["Ann never answered."], []],
+    ["Ann does not work at Acme.", ["Ann does not work at Acme."], []],
+    ["Ann and Bob work at Acme [1-2]. Ann works at Acme [^1]. Bob works at Acme 【2】。", [], []],
+    ["It ran in [2021-2022].", ["It ran in [2021-2022]."], []],
+    ["Bob lives in Paris [1, 3].", [], [[[1, 3], ["Paris"], 3]]],
+    ["Ann lives in Rome [1–3].", [], [[[1, 2, 3], ["Rome"], 1]]],
+    ["Carol is in Rome [1].", [], [[[1], ["Carol", "Rome"], null]]],
+  ] as Array<[string, string[], Array<[number[], string[], number | null]>]>) {
+    const report = checkCitations(answer, evidence);
+    const got = report.unsupported.map((u) => [u.cited, u.missing, u.closest]);
+    expect([report.ok, report.uncited, got], answer).toEqual([
+      !uncited.length && !unsupported.length,
+      uncited,
+      unsupported,
+    ]);
+  }
+  expect(checkCitations("Ann works at Acme [1-900].", evidence).unknown).toEqual([900]);
+  expect(checkCitations(`Ann works at Acme [${2n ** 70n}].`, evidence).unknown).toEqual([2 ** 70]);
 });
 
 it("exits 1 when the report is not ok, and an empty answer is not ok", () => {
@@ -171,7 +203,7 @@ it("continues MCP numbering across retrieves and resets it on a namespace switch
     answer: `Ann is CEO of Acme [${last}]. Ann leads Acme [${last}].`,
   });
   expect((leads.result as { unsupported: unknown }).unsupported).toEqual([
-    { sentence: `Ann leads Acme [${last}].`, cited: [last], missing: ["leads"] },
+    { sentence: `Ann leads Acme [${last}].`, cited: [last], missing: ["leads"], closest: last },
   ]);
   expect(await checked()).toMatchObject({ result: { ok: true } });
   await callTool("use_namespace", { namespace: uniqueNs("cite-other") });

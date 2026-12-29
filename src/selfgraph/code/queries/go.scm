@@ -1,5 +1,6 @@
 [(source_file) (function_declaration) (method_declaration) (func_literal) (block) (type_switch_statement)
-  (communication_case)] @local.scope
+  (communication_case) (if_statement) (for_statement) (expression_switch_statement) (expression_case) (type_case)
+  (default_case)] @local.scope
 
 (parameter_declaration name: (identifier) @local.definition type: (_) @local.type)
 (variadic_parameter_declaration name: (identifier) @local.definition type: (_) @local.elems)
@@ -26,13 +27,19 @@
 (field_declaration name: (field_identifier) @local.definition.field type: (_) @local.type)
 (field_declaration !name type: [(type_identifier) @local.definition.field
   (generic_type type: (type_identifier) @local.definition.field)] @local.type)
-(field_declaration !name type: (_) @local.base)
-(interface_type (type_elem . (type_identifier) @local.base .))
-(range_clause left: (expression_list (_) . (identifier) @local.definition.loop .) right: (_) @local.value)
+(type_spec type: (struct_type (field_declaration_list (field_declaration !name type: (_) @local.base))))
+(type_alias type: (struct_type (field_declaration_list (field_declaration !name type: (_) @local.base))))
+(type_spec type: (interface_type
+  (type_elem . [(type_identifier) (qualified_type) (generic_type)] @local.base .)))
+(type_spec type: [(type_identifier) (qualified_type) (generic_type) (pointer_type)] @local.return) @local.owner
+(type_alias type: [(type_identifier) (qualified_type) (generic_type) (pointer_type)] @local.return) @local.owner
+(range_clause left: (expression_list (_) . (identifier) @local.definition.loop .) ":=" right: (_) @local.value)
 
 (function_declaration
   result: [(parameter_list . (parameter_declaration type: (_) @local.return)) (_) @local.return]) @local.owner
 (method_declaration
+  result: [(parameter_list . (parameter_declaration type: (_) @local.return)) (_) @local.return]) @local.owner
+(method_elem
   result: [(parameter_list . (parameter_declaration type: (_) @local.return)) (_) @local.return]) @local.owner
 (return_statement (expression_list . [(unary_expression operand: (_) @local.result) (_) @local.result]))
 

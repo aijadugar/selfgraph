@@ -1,0 +1,8 @@
+catalog:
+  packages: none
+
+packages: # every library
+  - 'libs/*'
+  # the drafts are not published
+  - "!libs/draft"
+  - apps/site # one app

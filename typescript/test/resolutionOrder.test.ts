@@ -163,6 +163,31 @@ function suite(spec: StoreSpec) {
     expect(entityId("Person", "Repsol S.A.")).toBe("person:repsol-s-a");
   });
 
+  it("folds more legal forms and inner apostrophes into one id", () => {
+    for (const name of [
+      "Acme SAS",
+      "Acme Pty Ltd",
+      "Acme KK",
+      "Acme B.V.",
+      "Acme AB",
+      "Acme Oy",
+      "Acme S.R.L.",
+      "Acme SpA",
+    ]) {
+      expect(entityId("Company", name)).toBe("company:acme");
+    }
+    expect(entityId("Company", "Acme Pvt. Ltd.")).toBe("company:acme");
+    for (const name of ["Acme S.p.A.", "Acme S.P.A.", "Acme SpA."]) {
+      expect(entityId("Company", name)).toBe("company:acme");
+    }
+    for (const name of ["Day Spa", "DAY SPA", "day spa"]) expect(entityId("Company", name)).toBe("company:day-spa");
+    expect(entityId("Company", "ACME SPA")).toBe("company:acme-spa");
+    expect(entityId("Person", "Acme SAS")).toBe("person:acme-sas");
+    expect(new Set(["O'Reilly", "OReilly", "O\u{2019}Reilly"].map((n) => entityId("Person", n)))).toEqual(
+      new Set(["person:oreilly"]),
+    );
+  });
+
   it("931: the dotted suffix scan is linear in the dotted run", () => {
     /** A new length on each run, so a retry cannot read the id that the cache kept from a failed run. */
     const n = 100000 + dottedRuns++;

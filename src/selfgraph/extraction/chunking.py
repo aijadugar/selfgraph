@@ -36,6 +36,12 @@ _CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
 _FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 _FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
 _LIST = re.compile(r"( {0,3})(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)")
+_CODE_SPAN = re.compile(r"\x00|(`+)(.+?)\1")
+_CODE_MARK = re.compile(r"\x00([0-9]+)\x00")
+_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_STARS = re.compile(r"(\*{1,3})(?=\S)(.+?)(?<=\S)\1")
+_UNDERSCORES = re.compile(r"(?<![A-Za-z0-9])(_{1,3})(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9])")
+_RUN = re.compile(r"([A-Za-z]+)|([0-9]+)|([\x80-\U0010ffff]+)|(\n)|[!-/:-@\[-`{-~]+")
 
 
 def _encoder() -> Encoding | None:
@@ -70,6 +76,39 @@ def count_tokens(text: str) -> int:
     if enc is None:
         return max(1, len(text) // 4)
     return len(_encode(enc, text))
+
+
+def context_tokens(text: str) -> int:
+    """Count tokens with tiktoken when installed, else by estimate_tokens, as retrieve's budget counts them.
+
+    @param text (str): the text to measure.
+    @return (int): the token count, 0 for empty text.
+    """
+    enc = _encoder()
+    return estimate_tokens(text) if enc is None else len(_encode(enc, text))
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate tokens per run of text so the count stays above tiktoken's on most text.
+
+    A run of ASCII letters counts one token per 4 letters, digits one per 3, punctuation one per 2, a newline one,
+    and other characters one per 2 UTF-8 bytes, an emoji 3.
+
+    @param text (str): the text to measure.
+    @return (int): the estimate, 0 for empty text.
+    """
+    total = 0
+    for m in _RUN.finditer(text):
+        letters, digits, wide, newline = m.groups()
+        if letters:
+            total += ceil(len(letters) / 4)
+        elif digits:
+            total += ceil(len(digits) / 3)
+        elif wide:
+            total += ceil(sum(2 if ord(c) < 0x800 else 3 if ord(c) < 0x10000 else 6 for c in wide) / 2)
+        else:
+            total += 1 if newline else ceil(len(m.group()) / 2)
+    return total
 
 
 def _encode(enc: Encoding, text: str) -> list[int]:
@@ -188,6 +227,29 @@ def chunk_by(text: str, chunking: Chunking, sizes: tuple[int, int] | None = None
     return split(text, max_tokens=sizes[0], overlap_tokens=sizes[1])
 
 
+_MAX_PLAIN_TITLE = 1000
+
+
+def _plain_title(title: str) -> str:
+    """Drop the inline markup of a heading: emphasis keeps its words, a link or image its text, a code span its code.
+
+    @param title (str): the heading text.
+    @return (str): the text without markup, or the text unchanged when it is over 1000 characters.
+    """
+    if len(title) > _MAX_PLAIN_TITLE:
+        return title
+    code: list[str] = []
+
+    def hide(span: re.Match[str]) -> str:
+        code.append(span[2] or span[0])
+        return f"\x00{len(code) - 1}\x00"
+
+    text = _LINK.sub(r"\1", _CODE_SPAN.sub(hide, title))
+    while (plain := _UNDERSCORES.sub(r"\2", _STARS.sub(r"\2", text))) != text:
+        text = plain
+    return _CODE_MARK.sub(lambda mark: code[int(mark[1])], text)
+
+
 def chunk_markdown(text: str, *, max_tokens: int = 512, overlap_tokens: int | None = None) -> list[Chunk]:
     """Split markdown on ATX headings outside front matter and fenced code into bounded section windows.
 
@@ -221,7 +283,7 @@ def chunk_markdown(text: str, *, max_tokens: int = 512, overlap_tokens: int | No
         elif heading := _HEADING.fullmatch(row):
             level = len(heading.group(1))
             path = [(depth, title) for depth, title in path if depth < level]
-            path.append((level, _CLOSING.sub("", heading.group(2) or "").strip(" \t")))
+            path.append((level, _plain_title(_CLOSING.sub("", heading.group(2) or "").strip(" \t"))))
             sections.append((offset, offset + len(line) + 1, " > ".join(title for _, title in path if title)))
         elif "|" in row and "-" in row and number and (span := _pipe_table(rows, number, offset, len(text))):
             tables.setdefault(sections[-1][0], []).append(span)

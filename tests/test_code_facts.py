@@ -78,8 +78,8 @@ def test_call_sites_are_deduplicated_and_relations_keep_line_or_lines():
         ("file:m.py", "CONTAINS", "class:m.py:k", {"line": 3}),
         ("class:m.py:k", "CONTAINS", "method:m.py:k.m", {"line": 4}),
         ("file:m.py", "USES_MODULE", "module:python:os", {"lines": [1, 2]}),
-        ("method:m.py:k.m", "CALL_SITE", "callsite:m.py:go", {"lines": [5, 6]}),
-        ("file:m.py", "CALL_SITE", "callsite:m.py:go", {"lines": [7]}),
+        ("method:m.py:k.m", "CALL_SITE", "callsite:m.py:go", {"lines": [5, 6], "unresolved": 3}),
+        ("file:m.py", "CALL_SITE", "callsite:m.py:go", {"lines": [7], "unresolved": 1}),
     ]
     assert len(facts["relations"][3]["evidence"]) == 3
     assert facts["entities"][2]["aliases"] == ["m"]

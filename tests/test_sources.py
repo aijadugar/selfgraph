@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from helpers import AUTO_COMMIT, WORKS_AT_SPEC, fresh_graph, run
+from helpers import AUTO_COMMIT, WORKS_AT_SPEC, extracting_llm, fresh_graph, run, store_calls
 
 import selfgraph.resources.sources as sources_mod
 from selfgraph import (
@@ -429,6 +429,134 @@ def test_sources_erase_keeps_an_alias_another_source_spells_with_an_invisible_ch
     assert run(g.entities.get("company:acme")).aliases == []
 
 
+OWNS = {"from_entity": "person:ann", "type": "WORKS_ON", "to_entity": "service:billing"}
+
+
+def _billing(owner=None, role=None):
+    return {
+        "entities": [
+            {"type": "Service", "name": "Billing", "properties": {"owner": owner} if owner else {}},
+            {"type": "Person", "name": "Ann"},
+        ],
+        "relations": [{**OWNS, "properties": {"role": role} if role else {}}],
+    }
+
+
+def _held(g, **when):
+    entity = run(g.entities.get("service:billing", **when))
+    relation = run(g.relations.list(**when)).items[0]
+    return entity.properties.get("owner"), relation.properties.get("role")
+
+
+def _withdraw(g, how):
+    if how == "replace":
+        return run(g.insert.text("Ann works on it.", source_id="note", replace_source=True, facts=_billing()))
+    return run(g.sources.retire("note") if how == "retire" else g.insert.sync({"note": ""}))
+
+
+@pytest.mark.parametrize("how", ["replace", "retire", "sync"])
+@pytest.mark.parametrize("before", ["nothing", "source", "hand"])
+def test_a_withdrawn_source_takes_back_the_values_only_it_stated(how, before):
+    g = fresh_graph(f"sources-values-{how}-{before}")
+    was = (None, None) if before == "nothing" else ("Bob", "dev")
+    run(g.insert.text("Ann works on Billing.", source_id="wiki", facts=_billing(*(was if before == "source" else ()))))
+    if before == "hand":
+        run(g.entities.update("service:billing", properties={"owner": "Bob"}))
+        run(g.relations.update(relation_id(**OWNS), set_properties={"role": "dev"}))
+    run(g.insert.text("Ann leads Billing and owns it.", source_id="note", facts=_billing("Ann", "lead")))
+    stated = datetime.now(timezone.utc)
+    result = _withdraw(g, how)
+    assert _held(g) == was
+    assert _held(g, as_of=stated) == ("Ann", "lead")
+    versions = run(g.relations.versions(relation_id(**OWNS)))
+    assert [v.is_current for v in versions].count(True) == 1
+    if how == "replace":
+        assert _held(g, as_of=result.created_at) == was
+        assert result.entities[0].properties.get("owner") == was[0]
+        assert result.relations[0].properties.get("role") == was[1]
+
+
+def test_a_withdrawn_source_leaves_values_others_state_or_wrote_since():
+    g = fresh_graph("sources-values-kept")
+    run(g.entities.create("Billing", "Service", properties={"owner": "Ann"}))
+    run(g.insert.text("Ann leads Billing.", source_id="note", facts=_billing("Ann", "lead")))
+    run(g.insert.text("Ann is the lead.", source_id="wiki", facts=_billing(None, "lead")))
+    _withdraw(g, "retire")
+    assert _held(g) == ("Ann", "lead")
+    run(g.insert.text("Cy owns Billing.", source_id="note", replace_source=True, facts=_billing("Cy", "boss")))
+    run(g.entities.update("service:billing", properties={"owner": "Dee"}))
+    run(g.relations.update(relation_id(**OWNS), set_properties={"role": "chief"}))
+    _withdraw(g, "sync")
+    assert _held(g) == ("Dee", "chief")
+    run(g.insert.text("Eve runs Billing.", source_id="note", facts=_billing("Eve", "head")))
+    _withdraw(g, "retire")
+    assert _held(g) == ("Dee", "chief")
+
+
+def test_a_withdrawn_source_does_not_bring_back_what_an_earlier_one_stated():
+    g = fresh_graph("sources-values-chain")
+    run(g.insert.text("Ann works on Billing.", source_id="wiki", facts=_billing()))
+    run(g.insert.text("Bob owns Billing.", source_id="old", facts=_billing("Bob", "dev")))
+    run(g.insert.text("Cy owns Billing.", source_id="note", facts=_billing("Cy", "ops")))
+    run(g.insert.text("Ann owns it.", source_id="note", replace_source=True, facts=_billing("Ann", "lead")))
+    run(g.sources.retire("old"))
+    assert _held(g) == ("Ann", "lead")
+    _withdraw(g, "retire")
+    assert _held(g) == (None, None)
+
+
+@pytest.mark.parametrize("first", ["wiki", "note", "hand"])
+def test_a_withdrawn_source_leaves_the_past_and_the_scheduled_start_of_a_relation(first):
+    g = fresh_graph(f"sources-values-scheduled-{first}")
+    rid = relation_id(**OWNS)
+    for source, year in (("wiki", 2021), *([("note", 2021)] if first == "hand" else [(first, 2021), ("note", 2099)])):
+        facts = _billing(None, "lead" if source == "note" else None)
+        facts["relations"][0]["event_time"] = f"{year}-01-01"
+        run(g.insert.text(f"{source} on Billing in {year}.", source_id=source, facts=facts))
+    if first == "hand":
+        run(g.relations.update(rid, remove_properties=["role"], event_time="2099-01-01"))
+    run(g.sources.retire("note", at="2025-01-01"))
+    found = [run(g.relations.get(rid, as_of=at)) for at in ("2024-01-01", "2025-02-01", None, "2099-02-01")]
+    held = None if first == "wiki" else "lead"
+    assert [r.properties.get("role") for r in found] == [held, None, None, None]
+    assert [r.event_time.year for r in found[1:]] == [2025 if held else 2021] * 2 + [2099]
+
+
+def test_a_value_that_filled_a_placeholder_goes_with_its_source():
+    g = fresh_graph("sources-values-placeholder")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}], "relations": [OWNS]}, placeholders=True))
+    run(g.insert.text("Ann owns Billing.", source_id="note", facts=_billing("Ann")))
+    _withdraw(g, "retire")
+    assert run(g.entities.get("service:billing")).properties == {}
+
+
+def test_a_certified_relation_keeps_the_values_of_a_withdrawn_source():
+    g = fresh_graph("sources-values-certified")
+    run(g.insert.text("Ann works on Billing.", source_id="wiki", facts=_billing()))
+    run(g.insert.text("Ann leads Billing.", source_id="note", facts=_billing(None, "lead")))
+    rid = relation_id(**OWNS)
+    run(g.relations.certify(rid, by="ops"))
+    message = f"relation {rid} is certified, so it keeps property values source note no longer states"
+    assert [(w.code, w.message) for w in _withdraw(g, "retire").warnings] == [("certified_kept", message)]
+    kept = run(g.relations.get(rid))
+    assert (kept.properties, kept.certified_by) == ({"role": "lead"}, "ops")
+
+
+def test_an_incomplete_version_keeps_the_values_of_the_entities_a_dropped_item_names():
+    name = "University of Texas MD Anderson Cancer Center"
+    llm = extracting_llm([("Person", "Ann"), ("Service", "Billing")], [])
+    g = fresh_graph("sources-values-incomplete", llm=llm)
+    run(g.insert.text("Ann leads Billing and owns it.", source_id="note", facts=_billing("Ann", "lead")))
+    llm.responses = extracting_llm(
+        [("Service", "Billing"), ("Organization", name)], [("Billing", "USES", name)]
+    ).responses
+    run(g.insert.sync({"note": f"Billing uses {name}."}))
+    assert _held(g) == ("Ann", "lead")
+    llm.responses = extracting_llm([("Service", "Billing")], []).responses
+    run(g.insert.sync({"note": "Billing."}))
+    assert run(g.entities.get("service:billing")).properties == {}
+
+
 def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_the_source():
     g = fresh_graph("sources-erase-created")
     run(g.entities.create("Ann", "Person"))
@@ -808,3 +936,22 @@ def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkey
     assert restored is not None
     assert restored.event_time == t1
     assert "prefers Acme" in run(g.retrieve("Ann", as_of=between)).context
+
+
+def test_a_page_of_sources_is_read_together_as_each_source_is_read_alone(monkeypatch):
+    counts = []
+    for size in (4, 16):
+        g = fresh_graph("sources_page")
+        for i in range(size):
+            run(g.insert.facts({"entities": PEOPLE, "relations": [WORKS] if i % 2 else [ADVISES]}, source_id=f"s{i}"))
+        run(g.insert.text("Ann works at Acme.", source_id="s0", facts={"entities": PEOPLE}, replace_source=True))
+        run(g.sources.retire("s1"))
+        pages = []
+
+        async def read(g=g, pages=pages):
+            pages.append(await g.sources.list())
+
+        counts.append(len(store_calls(g, monkeypatch, read)))
+        assert len(pages[0].items) == size
+        assert pages[0].items == [run(g.sources.get(source.source_id)) for source in pages[0].items]
+    assert counts[0] == counts[1]

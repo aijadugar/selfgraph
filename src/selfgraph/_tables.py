@@ -81,6 +81,8 @@ def from_tables(tables: Sequence[Mapping[str, Any]], name: str | None = None) ->
     @param name (str | None): the schema name.
     @return (dict[str, Any]): the schema as a mapping, ready to validate.
     """
+    from .retrieval import _token_list
+
     if isinstance(tables, str | Mapping) or not isinstance(tables, Sequence):
         raise ValidationError(f"tables must be a list of table mappings, got {type_name(tables)}")
     names: dict[str, str] = {}
@@ -146,7 +148,7 @@ def from_tables(tables: Sequence[Mapping[str, Any]], name: str | None = None) ->
             {
                 "name": etype,
                 "description": table.get("description"),
-                "synonyms": list(dict.fromkeys([phrase, " ".join(_words(etype))])),
+                "synonyms": [s for s in dict.fromkeys([phrase, " ".join(_words(etype))]) if _token_list(s)],
                 "properties": properties,
                 "mappings": [{"table": table["name"]}],
             }

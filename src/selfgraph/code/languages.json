@@ -37,6 +37,7 @@
       "extensions": [".ts", ".mts", ".cts"],
       "grammar": {"pypi": "tree-sitter-typescript", "module": "tree_sitter_typescript", "function": "language_typescript", "npm": "tree-sitter-typescript", "wasm": "tree-sitter-typescript.wasm", "version": "0.23.2"},
       "resolve": {"initializers": ["constructor"], "queries": ["typescript/locals.scm", "javascript/locals.scm", "ecmascript", "typescript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "exports": {"statements": true, "hides": "^(?:private|protected)$|^#"},
       "declarations": {
         "function_declaration": "function",
         "generator_function_declaration": "function",
@@ -82,6 +83,7 @@
       "extensions": [".js", ".jsx", ".mjs", ".cjs"],
       "grammar": {"pypi": "tree-sitter-javascript", "module": "tree_sitter_javascript", "function": "language", "npm": "tree-sitter-javascript", "wasm": "tree-sitter-javascript.wasm", "version": "0.25.0"},
       "resolve": {"initializers": ["constructor"], "queries": ["javascript/locals.scm", "ecmascript", "javascript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "exports": {"statements": true, "hides": "^(?:private|protected)$|^#"},
       "declarations": {
         "function_declaration": "function",
         "generator_function_declaration": "function",
@@ -112,6 +114,7 @@
       "grammar": {"pypi": "tree-sitter-python", "module": "tree_sitter_python", "function": "language", "npm": "tree-sitter-python", "wasm": "tree-sitter-python.wasm", "version": "0.25.0"},
       "resolve": {"initializers": ["__init__"], "queries": ["python"], "self": ["self", "cls"], "split": "\\.", "private_class_scope": true, "modules": {"separator": ".", "relative": "dots", "suffixes": ["/__init__.py", "/__init__.pyi", ".py", ".pyi"], "search": ["ancestors", "root", "src"], "local": "first", "packages": ["__init__.py", "__init__.pyi"],
         "stdlib": ["abc", "aifc", "annotationlib", "antigravity", "argparse", "array", "ast", "asynchat", "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "binhex", "bisect", "builtins", "bz2", "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop", "collections", "colorsys", "compileall", "compression", "concurrent", "configparser", "contextlib", "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale", "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder", "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb", "pickle", "pickletools", "pipes", "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket", "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau", "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile", "termios", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing", "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo"]}},
+      "exports": {"names": "^(?!_)|^__.+__$", "list": "__all__(?![A-Za-z0-9_])"},
       "declarations": {"function_definition": "function", "class_definition": "class"},
       "calls": {"call": null, "decorator": {"types": ["identifier", "attribute"]}},
       "stubs": {"decorator": "decorator", "names": ["overload"]},
@@ -127,6 +130,7 @@
       "extensions": [".java"],
       "grammar": {"pypi": "tree-sitter-java", "module": "tree_sitter_java", "function": "language", "npm": "tree-sitter-java", "wasm": "tree-sitter-java.wasm", "version": "0.23.5"},
       "resolve": {"named_initializers": true, "queries": ["java/tags.scm", "java"], "self": ["this"], "super": ["super"], "split": "\\.", "implicit": true, "implicit_fields": true, "overloads": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "exports": {"entry": "^main$", "needs": "^public$", "hides": "^private$"},
       "declarations": {
         "method_declaration": "method",
         "constructor_declaration": "method",
@@ -145,10 +149,12 @@
       "name": "Go",
       "extensions": [".go"],
       "grammar": {"pypi": "tree-sitter-go", "module": "tree_sitter_go", "function": "language", "npm": "tree-sitter-go", "wasm": "tree-sitter-go.wasm", "version": "0.25.0"},
-      "resolve": {"queries": ["go"], "split": "\\.", "package": "directory", "package_vars": true, "modules": {"separator": "/", "directory": true, "configs": ["go.mod"], "local": "last", "version": "^v[0-9]+$"}},
+      "resolve": {"queries": ["go"], "split": "\\.", "package": "directory", "package_vars": true, "structural": {"basic": "bool string int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128 error", "systems": "aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos", "machines": "386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm"}, "modules": {"separator": "/", "directory": true, "configs": ["go.mod"], "local": "last", "version": "^v[0-9]+$"}},
+      "exports": {"entry": "^(?:main|init)$", "upper": true},
       "declarations": {
         "function_declaration": "function",
         "method_declaration": "method",
+        "method_elem": {"kind": "method", "within": ["interface_type", "type_spec"]},
         "type_spec": {"field": "type", "kinds": {"struct_type": "struct", "interface_type": "interface"}, "kind": "type"},
         "type_alias": "type"
       },
@@ -164,6 +170,7 @@
       "extensions": [".rs"],
       "grammar": {"pypi": "tree-sitter-rust", "module": "tree_sitter_rust", "function": "language", "npm": "tree-sitter-rust", "wasm": "tree-sitter-rust.wasm", "version": "0.24.0"},
       "resolve": {"queries": ["rust"], "self": ["self", "Self"], "split": "::|\\.", "private_class_scope": true, "traits": true, "shadows": true, "modules": {"separator": "::", "suffixes": [".rs", "/mod.rs"], "anchors": {"crate": "crate", "self": "module", "super": "parent"}, "markers": ["lib.rs", "main.rs"], "index": ["mod.rs", "lib.rs", "main.rs"], "search": ["module"], "configs": ["Cargo.toml"], "local": "last"}},
+      "exports": {"entry": "^main$", "needs": "^pub$"},
       "declarations": {
         "function_item": "function",
         "function_signature_item": "function",
@@ -186,6 +193,7 @@
       "grammar": {"pypi": "tree-sitter-c", "module": "tree_sitter_c", "function": "language", "npm": "tree-sitter-c", "wasm": "tree-sitter-c.wasm", "version": "0.24.1"},
       "resolve": {"split": "->|\\.", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
       "modules": "c",
+      "exports": {"local": "^static$"},
       "declarations": {
         "function_definition": "function",
         "struct_specifier": {"kind": "struct", "requires": "body"},
@@ -207,6 +215,7 @@
       "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"},
       "resolve": {"named_initializers": true, "queries": ["cpp"], "self": ["this"], "split": "::|->|\\.", "implicit": true, "implicit_fields": true, "namespaces": "open", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
       "modules": "c",
+      "exports": {"local": "^static$"},
       "declarations": {
         "function_definition": "function",
         "class_specifier": {"kind": "class", "requires": "body"},
@@ -227,6 +236,7 @@
       "branches": true,
       "grammar": {"pypi": "tree-sitter-c-sharp", "module": "tree_sitter_c_sharp", "function": "language", "npm": "tree-sitter-c-sharp", "wasm": "tree-sitter-c_sharp.wasm", "version": "0.24.0"},
       "resolve": {"named_initializers": true, "queries": ["c_sharp"], "self": ["this"], "super": ["base"], "split": "\\?\\.|\\.", "implicit": true, "implicit_fields": true, "overloads": true, "extensions": true, "enclosing": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "exports": {"entry": "^Main$", "needs": "^public$", "hides": "^private$"},
       "declarations": {
         "method_declaration": "method",
         "constructor_declaration": "method",
@@ -259,6 +269,7 @@
       "extensions": [".php", ".phtml"],
       "grammar": {"pypi": "tree-sitter-php", "module": "tree_sitter_php", "function": "language_php", "npm": "tree-sitter-php", "wasm": "tree-sitter-php.wasm", "version": "0.24.1"},
       "resolve": {"initializers": ["__construct"], "queries": ["php"], "self": ["$this", "self", "static"], "super": ["parent"], "split": "::|->|\\\\|\\.", "private_class_scope": true, "namespaces": "statement", "absolute": "\\", "package": "global", "modules": {"separator": "\\", "suffixes": [".php"], "search": ["ancestors"], "local": "last"}},
+      "exports": {"hides": "^(?:private|protected)$"},
       "declarations": {
         "function_definition": "function",
         "method_declaration": "method",
@@ -279,6 +290,7 @@
       "closers": ["(?<![^\\n])(?=[^\\n\"'`]*(?![^\\n]))(?=[^\\n{]*?\\b(?:class|interface|object)\\b)[^\\n]*\\{[^\\n]*"],
       "grammar": {"pypi": "tree-sitter-kotlin", "module": "tree_sitter_kotlin", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-kotlin", "wasm": "tree-sitter-kotlin.wasm", "version": "1.1.0"},
       "resolve": {"queries": ["kotlin"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "implicit": true, "implicit_fields": true, "overloads": true, "extensions": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "exports": {"hides": "^(?:private|protected|internal)$"},
       "declarations": {
         "function_declaration": "function",
         "class_declaration": {"kind": "class", "tokens": {"interface": "interface"}},
@@ -307,6 +319,7 @@
       "extensions": [".lua"],
       "grammar": {"pypi": "tree-sitter-lua", "module": "tree_sitter_lua", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-lua", "wasm": "tree-sitter-lua.wasm", "version": "0.4.1"},
       "resolve": {"queries": ["lua/locals.scm", "lua"], "split": "[.:]", "modules": {"separator": ".", "suffixes": [".lua", "/init.lua"], "search": ["file", "root"], "local": "last"}},
+      "exports": {"local": "^local$"},
       "declarations": {"function_declaration": "function"},
       "calls": {"function_call": null},
       "imports": {},
@@ -318,6 +331,7 @@
       "extensions": [".scala", ".sc"],
       "grammar": {"pypi": "tree-sitter-scala", "module": "tree_sitter_scala", "function": "language", "npm": "tree-sitter-scala", "wasm": "tree-sitter-scala.wasm", "version": "0.24.0"},
       "resolve": {"queries": ["scala"], "self": ["this"], "super": ["super"], "split": "\\.", "implicit": true, "implicit_fields": true, "overloads": true, "companions": true, "linearized": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "exports": {"hides": "^(?:private|protected)(?![A-Za-z0-9_])"},
       "declarations": {
         "function_definition": "function",
         "function_declaration": "function",
@@ -337,6 +351,7 @@
       "extensions": [".ex", ".exs"],
       "grammar": {"pypi": "tree-sitter-elixir", "module": "tree_sitter_elixir", "function": "language", "npm": "tree-sitter-elixir", "wasm": "tree-sitter-elixir.wasm", "version": "0.3.5"},
       "resolve": {"split": "\\."},
+      "exports": {"needs": "^(?:def|defmacro)$"},
       "declarations": {},
       "elixir": {"call": "call", "modules": ["defmodule"], "functions": ["def", "defp", "defmacro"]},
       "calls": {"call": null},
@@ -349,6 +364,7 @@
       "extensions": [".sol"],
       "grammar": {"pypi": "tree-sitter-solidity", "module": "tree_sitter_solidity", "function": "language", "npm": "tree-sitter-solidity", "wasm": "tree-sitter-solidity.wasm", "version": "1.2.13"},
       "resolve": {"queries": ["solidity/locals.scm", "solidity/tags.scm"], "self": ["this"], "super": ["super"], "split": "\\.", "implicit": true, "modules": {"search": ["file", "root"], "transitive": true}},
+      "exports": {"needs": "^(?:contract|abstract|library|interface|public|external)$"},
       "declarations": {
         "function_definition": "function",
         "modifier_definition": "function",

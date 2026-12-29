@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -32,6 +32,61 @@ def version_fields(metadata: dict[str, Any] | None, event_time: datetime | None)
     return {"event_time": to_iso(event_time), "metadata_json": json.dumps(metadata or {}, sort_keys=True, default=str)}
 
 
+def applied_fields(stored: Mapping[str, Any]) -> dict[str, str | None]:
+    """Read the event_time and metadata that the last insert of a stored source version gave.
+
+    @param stored (Mapping[str, Any]): the source version node, empty when it is not stored.
+    @return (dict[str, str | None]): the fields as version_fields writes them.
+    """
+    if stored.get("applied_json"):
+        return json.loads(stored["applied_json"])
+    return {key: stored.get(key) for key in ("event_time", "metadata_json")}
+
+
+async def insert_version(
+    runner: GraphPrimitives,
+    ns: str,
+    source_id: str,
+    text: str | None,
+    sizes: tuple[int, int] | None,
+    facts: Extraction,
+    replace_source: bool,
+) -> str:
+    """The version id of an insert: the one of its text, or for insert.facts, which has none, one from its facts.
+
+    Facts that replace the source get the id of their content, whatever order they come in, so other facts are another
+    version as another text is. Facts added to it share one version, or get one of their own once that was replaced, as
+    evidence of a replaced version does not count.
+
+    @param runner (GraphPrimitives): the graph runner.
+    @param ns (str): the namespace.
+    @param source_id (str): the source id.
+    @param text (str | None): the source text, or None for insert.facts.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+    @param facts (Extraction): the facts as given.
+    @param replace_source (bool): the insert is the new content of the source.
+    @return (str): the version id, the same in both SDKs.
+    """
+    if text is not None:
+        return _ids.text_version_id(source_id, text, sizes)
+    from .runtime import dumps, to_jsonable
+
+    rows = {
+        kind: sorted(
+            dumps({k: v for k, v in to_jsonable(item.model_dump()).items() if v not in (None, [], {})})
+            for item in getattr(facts, kind)
+        )
+        for kind in ("entities", "relations", "preferences", "decisions")
+    }
+    digest = _ids.content_hash(dumps(rows).encode("utf-8"))
+    version = _ids.source_version_id(source_id, digest) if replace_source else _ids.text_version_id(source_id, "")
+    count = 0
+    while not replace_source and (await runner.get_node(ns, L_SOURCE_VERSION, version) or {}).get("replaced_by"):
+        version = _ids.source_version_id(source_id, _ids.content_hash(f"{digest}:{count}".encode()))
+        count += 1
+    return version
+
+
 async def record_source(
     runner: GraphPrimitives,
     ns: str,
@@ -45,6 +100,7 @@ async def record_source(
     chunking: Chunking = "tokens",
     incomplete: bool = False,
     sizes: tuple[int, int] | None = None,
+    version: str | None = None,
 ) -> tuple[str, list[Evidence]]:
     """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
@@ -59,9 +115,10 @@ async def record_source(
     @param chunking (Chunking): "tokens", or "markdown" to split on headings and store each chunk's section.
     @param incomplete (bool): a chunk failed extraction, so the version is marked incomplete until link_version.
     @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+    @param version (str | None): the version id from insert_version, or None for the one of the text.
     @return (tuple[str, list[Evidence]]): the source version id and one source-level evidence (chunk_id None).
     """
-    sv = _ids.text_version_id(source_id, parsed_text, sizes)
+    sv = version or _ids.text_version_id(source_id, parsed_text, sizes)
     source_node = _ids.source_node_id(source_id)
 
     await runner.upsert_node(ns, L_SOURCE, source_node, {"id": source_node, "ns": ns, "source_id": source_id})
@@ -119,6 +176,7 @@ async def link_version(
     version: str,
     fingerprint: str | None = None,
     incomplete: bool = False,
+    fields: Mapping[str, str | None] | None = None,
 ) -> None:
     """Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
 
@@ -128,6 +186,8 @@ async def link_version(
     @param version (str): the source version id record_source returned.
     @param fingerprint (str | None): the extraction settings that produced the facts, stored on the version when set.
     @param incomplete (bool): a chunk failed extraction; False clears the incomplete mark a failed chunk left.
+    @param fields (Mapping[str, str | None] | None): the insert's version_fields, stored apart from the version's own
+        when they differ from the last applied ones, so the same insert is seen as unchanged next time.
     """
     stored = await runner.get_node(ns, L_SOURCE_VERSION, version) or {}
     changes = {
@@ -137,6 +197,7 @@ async def link_version(
             else {"extraction_fingerprint": fingerprint}
         ),
         **({"incomplete": None} if stored.get("incomplete") and not incomplete else {}),
+        **({} if fields in (None, applied_fields(stored)) else {"applied_json": json.dumps(fields, sort_keys=True)}),
     }
     if stored and changes:
         await runner.upsert_node(ns, L_SOURCE_VERSION, version, {**stored, **changes})

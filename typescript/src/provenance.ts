@@ -1,7 +1,7 @@
 import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { cpLen, PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr, pyStrip } from "./internal/py.js";
+import { comparePy, cpLen, deepEqual, PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr, pyStrip, utf8 } from "./internal/py.js";
 import { toIso } from "./internal/time.js";
 import { childEdgeId, L_CHUNK, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
 import {
@@ -16,7 +16,8 @@ import {
   type QuoteDrift,
 } from "./models.js";
 import { requireCleanEvidence } from "./ops.js";
-import type { GraphPrimitives, NodeRow } from "./protocols.js";
+import { dumps, toJsonable } from "./output.js";
+import type { GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { evidenceOf } from "./serde.js";
 import { isUnstorable } from "./validate.js";
 
@@ -38,11 +39,53 @@ export function versionFields(
 }
 
 /**
+ * The version id of an insert: the one of its text, or for insert.facts, which has none, one from its facts.
+ *
+ * Facts that replace the source get the id of their content, whatever order they come in, so other facts are another version as another text is. Facts added to it share one version, or get one of their own once that was replaced, as evidence of a replaced version does not count.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param text (string | null): the source text, or null for insert.facts.
+ * @param sizes ([number, number] | null): the chunk size and overlap from chunkSizes, or null for the defaults.
+ * @param facts (ParsedExtraction): the facts as given.
+ * @param replaceSource (boolean): the insert is the new content of the source.
+ * @return (string): the version id, the same in both SDKs.
+ */
+export async function insertVersion(
+  runner: GraphPrimitives,
+  ns: string,
+  sourceId: string,
+  text: string | null,
+  sizes: [number, number] | null,
+  facts: ParsedExtraction,
+  replaceSource: boolean,
+): Promise<string> {
+  if (text !== null) return ids.textVersionId(sourceId, text, sizes);
+  const empty = (v: unknown) => v === null || (typeof v === "object" && Object.keys(v).length === 0);
+  const texts = (items: readonly object[]) =>
+    items
+      .map((item) => Object.entries(toJsonable(item) as JsonObject).filter(([, v]) => !empty(v)))
+      .map((fields) => dumps(Object.fromEntries(fields)))
+      .sort(comparePy);
+  const { entities, relations, preferences, decisions } = facts;
+  const rows = [entities, relations, preferences, decisions].map(texts);
+  const digest = ids.contentHash(
+    utf8(dumps({ entities: rows[0], relations: rows[1], preferences: rows[2], decisions: rows[3] })),
+  );
+  if (replaceSource) return ids.sourceVersionId(sourceId, digest);
+  let version = ids.textVersionId(sourceId, "");
+  for (let count = 0; (await runner.getNode(ns, L_SOURCE_VERSION, version))?.replaced_by; count++)
+    version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(`${digest}:${count}`)));
+  return version;
+}
+
+/**
  * Write the source, content-addressed version, and chunks, leaving the version unlinked until linkVersion.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, and the chunk size and overlap from chunkSizes, or null for the defaults.
+ * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, and the version id from insertVersion, or null for the one of the text.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -50,7 +93,7 @@ export async function recordSource(
   ns: string,
   args: {
     source_id: string;
-    parsed_text: string;
+    parsed_text: string | null;
     media_type: string;
     metadata: JsonObject | null;
     created_at: Date;
@@ -58,10 +101,12 @@ export async function recordSource(
     chunking?: Chunking;
     incomplete?: boolean;
     sizes?: [number, number] | null;
+    version?: string | null;
   },
 ): Promise<[string, Evidence[]]> {
-  const { source_id: sourceId, parsed_text: text } = args;
-  const sv = ids.textVersionId(sourceId, text, args.sizes ?? null);
+  const sourceId = args.source_id;
+  const text = args.parsed_text ?? "";
+  const sv = args.version ?? ids.textVersionId(sourceId, text, args.sizes ?? null);
   const sourceNode = ids.sourceNodeId(sourceId);
 
   await runner.upsertNode(ns, L_SOURCE, sourceNode, { id: sourceNode, ns, source_id: sourceId });
@@ -109,6 +154,17 @@ export async function recordSource(
 }
 
 /**
+ * Read the event_time and metadata that the last insert of a stored source version gave.
+ *
+ * @param stored (Props | null): the source version node, or null when it is not stored.
+ * @return ({ event_time: string | null; metadata_json: string | null }): the fields as versionFields writes them.
+ */
+export function appliedFields(stored: Props | null): { event_time: string | null; metadata_json: string | null } {
+  const from = stored?.applied_json ? JSON.parse(stored.applied_json as string) : stored;
+  return { event_time: from?.event_time ?? null, metadata_json: from?.metadata_json ?? null };
+}
+
+/**
  * Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
  *
  * @param runner (GraphPrimitives): the graph runner.
@@ -117,6 +173,7 @@ export async function recordSource(
  * @param version (string): the source version id recordSource returned.
  * @param fingerprint (string | null): the extraction settings that produced the facts, stored on the version when set.
  * @param incomplete (boolean): a chunk failed extraction; false clears the incomplete mark a failed chunk left.
+ * @param fields (object | null): the insert's versionFields, stored apart from the version's own when they differ from the last applied ones, so the same insert is seen as unchanged next time.
  */
 export async function linkVersion(
   runner: GraphPrimitives,
@@ -125,6 +182,7 @@ export async function linkVersion(
   version: string,
   fingerprint: string | null = null,
   incomplete = false,
+  fields: ReturnType<typeof versionFields> | null = null,
 ): Promise<void> {
   const stored = await runner.getNode(ns, L_SOURCE_VERSION, version);
   const changes = {
@@ -132,6 +190,9 @@ export async function linkVersion(
       ? {}
       : { extraction_fingerprint: fingerprint }),
     ...(stored?.incomplete && !incomplete ? { incomplete: null } : {}),
+    ...(fields === null || deepEqual(fields, appliedFields(stored))
+      ? {}
+      : { applied_json: pyJsonDumps(fields, { sortKeys: true }) }),
   };
   if (stored !== null && Object.keys(changes).length) {
     await runner.upsertNode(ns, L_SOURCE_VERSION, version, { ...stored, ...changes });

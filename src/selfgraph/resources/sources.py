@@ -6,6 +6,7 @@ from functools import partial
 from typing_extensions import Unpack
 
 from .. import _ops
+from .._execution import _running, _store_call
 from .._redact import Redact, redactor
 from .._serde import now
 from ..errors import ValidationError
@@ -22,7 +23,6 @@ from ..models import (
 )
 from ..provenance import quote_check
 from ._common import DEFAULT_PAGE_LIMIT, Resource
-from .maintenance import _require_not_future
 
 __all__ = ["Sources"]
 
@@ -40,6 +40,7 @@ class Sources(Resource):
         check_options("sources.list", options, ["cursor", "limit"])
         return await self._page(_ops.list_sources, cursor=cursor, limit=limit, by_id="source")
 
+    @_store_call
     async def get(self, source_id: str, **options: Unpack[_NoOptions]) -> SourceInfo | None:
         """Look up a stored source by its id.
 
@@ -50,6 +51,7 @@ class Sources(Resource):
         _ops._require_text("source_id", source_id)
         return await _ops.get_source(await self._c._reader(), self._c.namespace, source_id)
 
+    @_store_call
     async def check_quotes(
         self, source_id: str, text: str, *, redact: Redact | None = None, **options: Unpack[_NoOptions]
     ) -> QuoteCheck:
@@ -87,7 +89,7 @@ class Sources(Resource):
         _ops._require_text("source_id", source_id)
         known = now()
         when = _ops.parse_time(at, "at") or known
-        _require_not_future("at", when, "retire a source at")
+        _ops.require_not_future("at", when, "retire a source at")
         mode, caps = self._c._contradiction_for(None, self._c._schema)
         settle = caps if mode in ("supersede", "llm") else None
         op = partial(_ops.retire_source, ns=self._c.namespace, source_id=source_id, at=when, known=known, caps=settle)
@@ -98,6 +100,7 @@ class Sources(Resource):
         warnings = [w.model_copy(update={"source_id": source_id}) for w in notes]
         return SourceRetireResult(source_id=source_id, source_diff=SourceDiff(retired=retired), warnings=warnings)
 
+    @_running
     async def erase(self, source_id: str, *, dry_run: bool = False, **options: Unpack[_NoOptions]) -> SourceEraseResult:
         """Erase a source for good: its versions, passages, and evidence, and the facts no other source backs.
 

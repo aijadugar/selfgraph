@@ -1,6 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "../src/index.js";
 import { servedTools, TOOLS } from "../src/mcp.js";
@@ -178,6 +181,24 @@ it("reads the nested docs folders in the drift checks", () => {
   );
 });
 
+it("names every export of the package on a docs page", () => {
+  const index = ts.createSourceFile("index.ts", read("typescript/src/index.ts"), ts.ScriptTarget.Latest);
+  const exported = index.statements.filter(ts.isExportDeclaration).flatMap((node) => {
+    const clause = node.exportClause;
+    if (clause === undefined) return [];
+    return ts.isNamespaceExport(clause) ? [clause.name.text] : clause.elements.map((e) => e.name.text);
+  });
+  const pages = [...docFiles().filter((f) => f.startsWith("docs/")), "README.md", "typescript/README.md"];
+  const shown = new Set(pages.flatMap((page) => read(page).match(/\w+/g) ?? []));
+  expect(exported.length).toBeGreaterThan(100);
+  expect(exported.filter((name) => !shown.has(name)).sort()).toEqual([]);
+  const rows = read("docs/reference/exports.md").matchAll(/^\| (`.+?`)(?: \((Python|TypeScript)\))? \|/gm);
+  const names = Array.from(rows).flatMap(([, cell, mark]) =>
+    Array.from(cell!.matchAll(/`(\w+)`/g), (match) => [match[1]!, mark] as const),
+  );
+  expect(names.filter(([name, mark]) => exported.includes(name) === (mark === "Python"))).toEqual([]);
+});
+
 it("keeps the README examples plain JavaScript that every supported Node parses", () => {
   const failed = [...read("typescript/README.md").matchAll(/^```ts\n(.*?)^```/gms)]
     .map(([, code]) =>
@@ -200,4 +221,23 @@ it.skipIf(SQLITE === undefined)("runs the tutorial's TypeScript steps and prints
   });
   expect(run.stderr).toBe("");
   expect(run.stdout).toBe([...tutorial.matchAll(/^```text\n(.*?)^```/gms)].map(([, out]) => out).join(""));
+});
+
+it.skipIf(SQLITE === undefined)("runs every TypeScript example that needs no LLM", () => {
+  const dir = new URL("../examples/", import.meta.url);
+  const failed = readdirSync(dir)
+    .filter((f) => f.endsWith(".mjs") && !/\bllm:/.test(readFileSync(new URL(f, dir), "utf8")))
+    .flatMap((f) => {
+      const cwd = mkdtempSync(join(tmpdir(), "selfgraph-example-"));
+      try {
+        const run = spawnSync(process.execPath, ["--no-warnings", fileURLToPath(new URL(f, dir))], {
+          cwd,
+          encoding: "utf8",
+        });
+        return run.status === 0 ? [] : [`${f}: ${run.stderr}`];
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+  expect(failed).toEqual([]);
 });

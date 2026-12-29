@@ -20,6 +20,7 @@ import { checkOptions, requireInt, typeName } from "../validate.js";
 import { ignored, parseRules, type Rule } from "./ignore.js";
 import { DATA, languageFor } from "./languages.js";
 import type { SourceFile } from "./model.js";
+import { CONFIG_FILES, extended, namesCode } from "./projects.js";
 
 export const MAX_ROOTS = 8;
 export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
@@ -43,10 +44,10 @@ export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
 ]);
 const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
 export const SKIPPED_RULES = parseRules([...SKIPPED_NAMES].join("\n"), "");
-const NESTED_CONFIGS: Record<string, string> = { "go.mod": "go", "Cargo.toml": "rust" };
 const GENERATED = /(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$/i;
 const IGNORE_FILE_BYTES = 65_536;
 const GIT_CONFIG_BYTES = 4 << 20;
+const CONFIG_BYTES = 262_144;
 const LIMIT_KEYS = Object.keys(CODE_LIMITS);
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const LENIENT = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -60,6 +61,7 @@ export interface Walk {
   bytes: number;
   context: number;
   context_bytes: number;
+  configs: Record<string, string>[];
 }
 
 /**
@@ -393,12 +395,94 @@ function addContext(out: Walk, path: string, source: SourceFile, limits: CodeLim
 }
 
 /**
+ * Count the bytes of a file read into a walk.
+ *
+ * @param out (Walk): the walk.
+ * @param size (number): the file's bytes.
+ * @param limits (CodeLimits): the bounds.
+ * @return (void): nothing; throws ValidationError past the total_bytes limit.
+ */
+function addBytes(out: Walk, size: number, limits: CodeLimits): void {
+  out.bytes += size;
+  if (out.bytes > limits.total_bytes) {
+    throw new ValidationError(
+      `code index exceeds ${limits.total_bytes} bytes of source; index a narrower folder, ` +
+        "add .selfgraphignore rules, or raise the total_bytes limit",
+    );
+  }
+}
+
+/**
+ * Read a project file into the last root of a walk, as empty text when it cannot be read.
+ *
+ * @param out (Walk): the walk.
+ * @param path (string): the file path.
+ * @param sourceId (string): the source id the file would have.
+ * @param child (string): the file's path relative to its root.
+ * @param limits (CodeLimits): the bounds.
+ * @param languages (readonly string[] | null): the languages, or null for all, that get a notice when nothing can be imported through the file.
+ * @return (void): nothing; throws ValidationError past the total_bytes limit.
+ */
+function addConfig(
+  out: Walk,
+  path: string,
+  sourceId: string,
+  child: string,
+  limits: CodeLimits,
+  languages: readonly string[] | null,
+): void {
+  const name = basename(path);
+  let data: Uint8Array | null = null;
+  let text: string | null = null;
+  try {
+    data = readBounded(path, CONFIG_BYTES);
+    text = data === null ? null : UTF8.decode(data).replace(/^\ufeff/, "");
+  } catch {
+    data = null;
+  }
+  addBytes(out, data?.length ?? 0, limits);
+  out.configs.at(-1)![child] = text ?? "";
+  const wanted = languages === null || CONFIG_FILES.get(name)?.some((reader) => languages.includes(reader));
+  if (wanted && (text === null || !namesCode(name, text))) {
+    out.notices.push({
+      path: sourceId,
+      line: null,
+      code: "nested_project_file",
+      message:
+        `${name} cannot be read, is over ${CONFIG_BYTES} bytes, or names no package, so imports ` +
+        "through it are not resolved",
+    });
+  }
+}
+
+/**
+ * Read the files that the tsconfig.json files of a walk's last root extend, directly or through others.
+ *
+ * @param out (Walk): the walk.
+ * @param root (string): the real root path.
+ * @param plain (ReadonlySet<string>): the files the walk found and no rule ignores, relative to the root.
+ * @param limits (CodeLimits): the bounds.
+ * @return (void): nothing; throws ValidationError past the total_bytes limit.
+ */
+function addExtended(out: Walk, root: string, plain: ReadonlySet<string>, limits: CodeLimits): void {
+  const configs = out.configs.at(-1)!;
+  const pending = Object.keys(configs).filter((path) => /(?:ts|js)config\.json$/.test(path));
+  for (const path of pending) {
+    for (const target of extended(path, configs[path]!)) {
+      if (!plain.has(target) || Object.hasOwn(configs, target)) continue;
+      addConfig(out, join(root, target), "", target, limits, []);
+      pending.push(target);
+    }
+  }
+}
+
+/**
  * Find and read the source files under each root, skipping what the ignore rules, bounds, and languages exclude.
  *
  * @param roots (string[]): the real root paths.
  * @param prefixes (string[]): the source id prefix of each root.
  * @param options (WalkOptions): the language ids to index (null for all), extra ignore patterns applied at each root after its ignore files, the bounds, a check that a language's grammar is installed, and the source ids an earlier run indexed; one of a language not selected is read as context, which the files and total_bytes limits count apart.
- * @return (Promise<Walk>): the files in path order, the skipped files with reasons, the notices, and the ignored count.
+ * @return (Promise<Walk>): the files in path order, the skipped files with reasons, the notices, the ignored count, and each root's project files by path.
  */
 export async function walk(roots: string[], prefixes: string[], options: WalkOptions): Promise<Walk> {
   const { languages, limits, available } = options;
@@ -411,9 +495,11 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
     bytes: 0,
     context: 0,
     context_bytes: 0,
+    configs: [],
   };
   const skip = (path: string, reason: string, message: string) => out.skipped.push({ path, reason, message });
   const notice = (path: string, code: string, message: string) => out.notices.push({ path, line: null, code, message });
+  let plain = new Set<string>();
   const visit = async (
     index: number,
     directory: string,
@@ -454,6 +540,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         continue;
       }
       const isDir = info.isDirectory();
+      if (!rel && CONFIG_FILES.has(name) && info.isFile()) addConfig(out, path, name, name, limits, []);
       if (info.isSymbolicLink() || name.startsWith(".") || ignored(local, at + child, isDir)) {
         out.ignored++;
         continue;
@@ -464,15 +551,8 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       }
       if (!info.isFile()) continue;
       const sourceId = prefix + child;
-      const reader = Object.hasOwn(NESTED_CONFIGS, name) ? NESTED_CONFIGS[name]! : null;
-      if (rel && reader !== null && (languages === null || languages.includes(reader))) {
-        notice(
-          sourceId,
-          "nested_project_file",
-          `${name} is read only at the top of a root, so imports through it are not resolved; ` +
-            `index ${prefix + rel} as a root of its own`,
-        );
-      }
+      plain.add(child);
+      if (rel && CONFIG_FILES.has(name)) addConfig(out, path, sourceId, child, limits, languages);
       const lang = languageFor(name);
       if (lang === null) {
         skip(sourceId, "unsupported", "no language is indexed for this file type");
@@ -529,17 +609,13 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         skip(sourceId, "not_utf8", "the file is not valid UTF-8 text");
         continue;
       }
-      out.bytes += data.length;
-      if (out.bytes > limits.total_bytes) {
-        throw new ValidationError(
-          `code index exceeds ${limits.total_bytes} bytes of source; index a narrower folder, ` +
-            "add .selfgraphignore rules, or raise the total_bytes limit",
-        );
-      }
+      addBytes(out, data.length, limits);
       out.files.push({ root: index, path: child, source_id: sourceId, language: lang.id, text });
     }
   };
   for (let index = 0; index < roots.length; index++) {
+    plain = new Set();
+    out.configs.push({});
     const [lead, outer, excluded, unread] = outerRules(roots[index]!);
     const prefix = prefixes[index]!;
     for (const name of unread) {
@@ -562,6 +638,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
     }
     const extra = parseRules(options.patterns.join("\n"), lead);
     await visit(index, roots[index]!, "", [...SKIPPED_RULES, ...outer, ...extra], lead ? `${lead}/` : "", extra);
+    addExtended(out, roots[index]!, plain, limits);
   }
   headers(out.files, available);
   return out;

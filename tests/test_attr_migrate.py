@@ -19,7 +19,7 @@ def test_migrate_attributes_preserves_values_clashes_scope_and_idempotence():
     args = {"from_key": "old", "to_key": "new"}
     before = run(g.entities.get("person:a"))
     plan = run(g.maintenance.migrate_attributes("person", "rename", **args))
-    assert plan.model_dump() == {"dry_run": True, "entities": 1, "conflicts": ["person:b"]}
+    assert plan.model_dump() == {"dry_run": True, "entities": 1, "conflicts": ["person:b"], "warnings": []}
     assert run(g.entities.get("person:a")) == before
     with pytest.raises(
         ConflictError, match="^cannot rename property 'old' to 'new': entity 'person:b' already has 'new'$"
@@ -78,6 +78,24 @@ def test_migrate_attributes_validates_arguments_and_schema_aliases():
             sync.maintenance.migrate_attributes("Human", "default", key="x", value=False, dry_run=False).entities == 1
         )
     assert run(g.entities.get("person:a")).properties == {"x": False}
+
+
+def test_migrate_attributes_names_the_closest_type_when_none_is_stored():
+    g = fresh_graph("attr")
+    run(g.entities.create("A", "Person", properties={"old": 1}))
+    plan = run(g.maintenance.migrate_attributes("Persn", "drop", key="old"))
+    assert (plan.entities, [(w.code, w.message) for w in plan.warnings]) == (
+        0,
+        [("type_not_stored", "no stored entity has type 'Persn'; did you mean 'Person'?")],
+    )
+    assert run(g.maintenance.migrate_attributes("person", "drop", key="missing")).warnings == []
+    typed = fresh_graph("attr", schema={"entities": [{"name": "Person"}]}, schema_mode="warn")
+    with pytest.raises(ValidationError) as err:
+        run(typed.maintenance.migrate_attributes("Persn", "drop", key="old"))
+    assert (str(err.value), err.value.code) == (
+        "entity type 'persn' is not in the schema; did you mean 'Person'?",
+        "schema_violation",
+    )
 
 
 def test_migrate_attributes_cli_and_mcp_default_to_dry_run(capsys):

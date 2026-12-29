@@ -92,6 +92,13 @@ SOURCE = {
     "versions": [],
 }
 DROPPED = {"namespace": "default", "dry_run": False, "entities": 2, "relations": 1, "sources": 1, "source_versions": 1}
+DOCTOR = {
+    "ok": False,
+    "checks": [
+        {"name": "settings", "status": "ok", "detail": "every setting is valid", "fix": None},
+        {"name": "store", "status": "fail", "detail": "refused", "fix": "start it"},
+    ],
+}
 DELETED = {"deleted_entities": 1, "deleted_relation_versions": 0, "warnings": []}
 
 
@@ -136,6 +143,8 @@ DELETED = {"deleted_entities": 1, "deleted_relation_versions": 0, "warnings": []
         (DELETED, {"quiet": True}, ""),
         (SOURCE, {}, None),
         (SOURCE, {"quiet": True}, "source:s1"),
+        (DOCTOR, {}, "ok    settings: every setting is valid\nfail  store: refused\n      fix: start it"),
+        (DOCTOR, {"quiet": True}, "fail  store: refused\n      fix: start it"),
         (DROPPED, {}, None),
         (DROPPED, {"quiet": True}, ""),
     ],

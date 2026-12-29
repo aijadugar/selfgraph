@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import ast
+import functools
 import json
 import os
 import re
@@ -63,7 +64,7 @@ class Report:
         """Record one check's outcome.
 
         @param name (str): the check name.
-        @param status (str): "pass", "warn", or "fail".
+        @param status (str): "pass", "warn", "fail", or "info".
         @param lines (list[str]): detail lines to print under the check.
         @return (None): nothing.
         """
@@ -96,21 +97,40 @@ def resolve_base(base):
     @param base (str): the requested base ref.
     @return (tuple[str, str]): the base commit and the merge base commit.
     """
-    for candidate in (base, base.split("/", 1)[-1], "main", "master"):
-        probe = run_git(["rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"], check=False)
-        if probe.returncode == 0:
-            base_commit = probe.stdout.strip()
-            mb = run_git(["merge-base", base_commit, "HEAD"], check=False)
-            merge_base = mb.stdout.strip() if mb.returncode == 0 else base_commit
-            return base_commit, merge_base
-    sys.exit(f"precheck: cannot resolve base ref '{base}'. Pass --base <ref> for a ref that exists locally.")
+    probe = run_git(["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], check=False)
+    if probe.returncode != 0:
+        sys.exit(f"precheck: cannot resolve base ref '{base}'. Pass --base <ref> for a ref that exists locally.")
+    base_commit = probe.stdout.strip()
+    mb = run_git(["merge-base", base_commit, "HEAD"], check=False)
+    return base_commit, mb.stdout.strip() if mb.returncode == 0 else base_commit
+
+
+@functools.lru_cache(maxsize=1)
+def untracked_files():
+    """List the untracked files git does not ignore.
+
+    @return (frozenset[str]): the repo-relative paths.
+    """
+    return frozenset(filter(None, run_git(["ls-files", "-z", "--others", "--exclude-standard"]).stdout.split("\0")))
+
+
+def diff_file(merge_base, path, *options):
+    """Diff one file against the merge base, or against nothing when git does not track it yet.
+
+    @param merge_base (str): the merge base commit.
+    @param path (str): the repo-relative path.
+    @param options (str): extra git diff options.
+    @return (str): the diff output.
+    """
+    target = ["--no-index", os.devnull, path] if path in untracked_files() else [merge_base, "--", path]
+    return run_git(["diff", *options, *target], check=False).stdout
 
 
 def changed_files(merge_base):
-    """List files that differ between the merge base and the working tree.
+    """List files that differ between the merge base and the working tree, untracked files included.
 
     @param merge_base (str): the merge base commit.
-    @return (list[tuple[str, str]]): (status, path) pairs, renames reduced to the new path.
+    @return (list[tuple[str, str]]): (status, path) pairs, renames reduced to the new path, "?" for untracked.
     """
     out = run_git(["diff", "--name-status", "-M", merge_base]).stdout
     files = []
@@ -119,7 +139,7 @@ def changed_files(merge_base):
         status = parts[0][0]
         path = parts[-1]
         files.append((status, path))
-    return files
+    return files + [("?", path) for path in sorted(untracked_files())]
 
 
 def added_lines(merge_base, path):
@@ -129,7 +149,7 @@ def added_lines(merge_base, path):
     @param path (str): the repo-relative path.
     @return (dict[int, str]): new line number to added line text.
     """
-    out = run_git(["diff", "--unified=0", "--no-color", merge_base, "--", path], check=False).stdout
+    out = diff_file(merge_base, path, "--unified=0", "--no-color")
     result = {}
     new_line = 0
     for line in out.splitlines():
@@ -467,7 +487,11 @@ def check_size(merge_base):
     @return (tuple[str, list[str]]): the status and detail lines.
     """
     total = 0
-    for line in run_git(["diff", "--numstat", merge_base]).stdout.splitlines():
+    numstat = run_git(["diff", "--numstat", merge_base]).stdout.splitlines()
+    numstat += [
+        line for path in sorted(untracked_files()) for line in diff_file(merge_base, path, "--numstat").splitlines()
+    ]
+    for line in numstat:
         added, removed, path = line.split("\t", 2)
         if not LOCKFILE.search(path) and added != "-":
             total += int(added) + int(removed)
@@ -623,6 +647,7 @@ def check_core_deps(merge_base):
     @return (tuple[str, list[str]]): the status and detail lines.
     """
     messages = []
+    skipped = []
     for path, read, where in (
         (PYPROJECT, _py_core_deps, "[project] dependencies; move it to [project.optional-dependencies]"),
         (TS_PACKAGE, _ts_core_deps, "dependencies or optionalDependencies; move it to peerDependencies"),
@@ -633,14 +658,19 @@ def check_core_deps(merge_base):
         old = run_git(["show", f"{merge_base}:{path}"], check=False).stdout
         try:
             added = read(new) - (read(old) if old else set())
-        except (ValueError, AttributeError, ImportError):
+        except ImportError:
+            skipped.append(f"{path}: not checked, reading it needs tomllib (Python 3.11 or later)")
+            continue
+        except (ValueError, AttributeError):
             continue
         messages.extend(f"{path}: new core dependency '{name}' in {where}" for name in sorted(added))
     if not messages:
-        return "pass", ["no new core dependency"]
+        return ("warn", skipped) if skipped else ("pass", ["no new core dependency"])
     if "deps-ok" in os.environ.get("PR_LABELS", "").split(","):
-        return "warn", ["allowed for this PR (deps-ok)"] + messages
-    return "fail", messages + ["the core stays small (AGENTS.md); a maintainer can allow it with the deps-ok label"]
+        return "warn", ["allowed for this PR (deps-ok)"] + messages + skipped
+    return "fail", messages + skipped + [
+        "the core stays small (AGENTS.md); a maintainer can allow it with the deps-ok label"
+    ]
 
 
 def check_merge(base_commit):
@@ -727,8 +757,8 @@ def _changed_ts_tests(files, merge_base):
         source = read_worktree(path)
         if source is None:
             continue
-        adds = set(added_lines(merge_base, path))
         lines = source.splitlines()
+        adds = {n for n in added_lines(merge_base, path) if lines[n - 1].strip()}
         markers = _ts_markers(lines)
         titles = []
         for idx, (lineno, kind, title) in enumerate(markers):
@@ -757,41 +787,58 @@ def _materialize_base(base_commit):
     return dest
 
 
-def _junit_passed(xml_path):
-    """Read a junit xml file and return the names of tests that passed.
+def _needs_extra(problem):
+    """Whether a test failed because an optional package of pyproject.toml is not installed here.
+
+    @param problem (xml.etree.ElementTree.Element): the failure or error element of the junit report.
+    @return (bool): True when the missing module is one pyproject.toml names, or selfgraph asked for an extra.
+    """
+    message = problem.get("message", "")
+    if message == "collection failure":
+        message = problem.text or ""
+    if re.match(r"(selfgraph\.errors\.)?SetupError: ", message):
+        return True
+    module = re.search(r"^(?:E +)?ModuleNotFoundError: No module named '(?!selfgraph')(\w+)'", message, re.M)
+    name = module and re.escape(module[1].replace("_", "-"))
+    return bool(name and re.search(rf'"{name}[=<>!~;\["]', read_worktree(PYPROJECT) or ""))
+
+
+def _junit_cases(xml_path):
+    """Read a junit xml file into the name and outcome of each testcase.
 
     @param xml_path (str): the junit report path.
-    @return (set[str]): names of passing testcases.
+    @return (list[tuple[str, str]] | None): (name, outcome) per testcase, None with no report.
     """
-    passed = set()
     try:
         tree = ET.parse(xml_path)
     except (ET.ParseError, FileNotFoundError):
-        return passed
+        return None
+    cases = []
     for case in tree.iter("testcase"):
-        bad = any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
-        if not bad:
-            passed.add(case.get("name", ""))
-    return passed
+        problems = [*case.iter("failure"), *case.iter("error")]
+        if case.find("skipped") is not None:
+            state = "skipped"
+        elif problems:
+            state = "missing" if all(map(_needs_extra, problems)) else "failed"
+        else:
+            state = "passed"
+        cases.append((case.get("name", ""), state))
+    return cases
 
 
-def _run_py_on_base(base_tree, nodes, python, env):
-    """Run changed pytest node ids against the base source and report which pass.
+def _run_pytest(cwd, node_ids, python, env, xml):
+    """Run pytest node ids in one tree.
 
-    @param base_tree (str): the extracted base tree.
-    @param nodes (list[tuple[str, str, str]]): (file, node_id, function) per test.
+    @param cwd (str): the tree to run in.
+    @param node_ids (list[str]): the node ids.
     @param python (str): the interpreter.
     @param env (dict): the subprocess environment.
-    @return (list[str]): messages for tests that pass on main.
+    @param xml (str): where pytest writes its junit report.
+    @return (list[tuple[str, str]] | str): the testcases, or the reason pytest made no report.
     """
-    for path, _, _ in nodes:
-        src = os.path.join(REPO, path)
-        dst = os.path.join(base_tree, path)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(src, dst)
-    xml = os.path.join(base_tree, "precheck-py.xml")
-    node_ids = [n for _, n, _ in nodes]
-    subprocess.run(
+    if not shutil.which(python):
+        return f"pytest did not run: no interpreter at {python}"
+    done = subprocess.run(
         [
             python,
             "-m",
@@ -806,59 +853,159 @@ def _run_py_on_base(base_tree, nodes, python, env):
             "--junitxml",
             xml,
         ],
-        cwd=base_tree,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
     )
-    passed = _junit_passed(xml)
+    cases = _junit_cases(xml)
+    return cases if cases is not None else _no_report("pytest", python, done)
+
+
+def _title_pattern(title):
+    """Turn a vitest title as written into a regex for the title as run.
+
+    @param title (str): the source text of the title, such as "rejects %j".
+    @return (str): the pattern, where each it.each placeholder matches any text.
+    """
+    parts = re.split(r"%[sdifjoOc#$]|\$[\w.]+", title)
+    return ".*".join(re.escape(re.sub(r"\\(.)", r"\1", part)) for part in parts)
+
+
+def _run_vitest(cwd, path, titles, env, xml):
+    """Run vitest titles of one test file in one tree.
+
+    @param cwd (str): the typescript folder of the tree.
+    @param path (str): the repo-relative test file.
+    @param titles (list[str]): the test titles.
+    @param env (dict): the subprocess environment.
+    @param xml (str): where vitest writes its junit report.
+    @return (list[tuple[str, str]] | str): the testcases, or the reason vitest made no report.
+    """
+    name_filter = "(" + "|".join(map(_title_pattern, titles)) + ")"
+    rel = os.path.relpath(path, "typescript")
+    if os.path.exists(xml):
+        os.remove(xml)
+    args = ["npx", "vitest", "run", rel, "-t", name_filter, "--reporter=junit", "--outputFile", xml, "--no-color"]
+    done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
+    cases = _junit_cases(xml)
+    return cases if cases is not None else _no_report("vitest", "npx", done)
+
+
+def _no_report(tool, command, done):
+    """Describe a test run that wrote no junit report.
+
+    @param tool (str): pytest or vitest.
+    @param command (str): the command that ran it.
+    @param done (subprocess.CompletedProcess): the finished run.
+    @return (str): the reason with the last line of its output.
+    """
+    last = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or ["no output"]
+    return f"{tool} did not run with {command} (exit {done.returncode}): {last[0]}"
+
+
+def _judge(path, name, base, head, match):
+    """Classify one changed test from its outcomes on main and on the branch.
+
+    @param path (str): the test file path.
+    @param name (str): the test function or title.
+    @param base (list[tuple[str, str]]): the testcases run on main.
+    @param head (list[tuple[str, str]]): the testcases run on the branch.
+    @param match (Callable[[str, str], bool]): whether a testcase name belongs to the test.
+    @return (tuple[str, str]): "ok", "fail", or "note", with the message.
+    """
+    where = f"{path}:{_line_of(path, name)}: test '{name}'"
+    states = {state for case, state in head if match(case, name)}
+    if not states:
+        return "fail", f"{where} did not run on this branch; fix its import or collection error"
+    if "failed" in states:
+        return "fail", f"{where} fails on this branch; make it pass before checking that it guards the fix"
+    if "passed" not in states and "missing" in states:
+        return "note", f"{where} needs a package that is not installed here, so it was not checked"
+    if "passed" not in states:
+        return "note", f"{where} skips here, so it was not checked on main"
+    if any(state == "passed" and match(case, name) for case, state in base):
+        return "fail", f"{where} passes on main, so it does not guard the fix; assert the new behaviour or stored state"
+    return "ok", ""
+
+
+def _py_match(case, name):
+    """Whether a pytest testcase name is the function or one of its parameters.
+
+    @param case (str): the testcase name.
+    @param name (str): the test function name.
+    @return (bool): True on a match.
+    """
+    return case == name or case.startswith(name + "[")
+
+
+def _ts_match(case, name):
+    """Whether a vitest testcase name is the title, after its suites, with the values it.each filled in.
+
+    @param case (str): the testcase name.
+    @param name (str): the test title.
+    @return (bool): True on a match.
+    """
+    return re.fullmatch(rf"(?:.* > )?{_title_pattern(name)}", case, re.S) is not None
+
+
+def _run_py_tests(base_tree, nodes, python, env):
+    """Run changed pytest node ids on the base source and on the branch, and judge each.
+
+    @param base_tree (str): the extracted base tree.
+    @param nodes (list[tuple[str, str, str]]): (file, node_id, function) per test.
+    @param python (str): the interpreter.
+    @param env (dict): the subprocess environment.
+    @return (list[tuple[str, str]]): the verdict per test, or one failure per file pytest did not run.
+    """
+    for path, _, _ in nodes:
+        dst = os.path.join(base_tree, path)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, path), dst)
+    head_env = {**env, "KUZU_PATH": os.path.join(base_tree, "precheck-head.kuzu")}
     out = []
-    for path, _node_id, fn in nodes:
-        hits = [name for name in passed if name == fn or name.startswith(fn + "[")]
-        if hits:
-            out.append(_not_guarding(path, fn))
+    for i, path in enumerate(dict.fromkeys(p for p, _, _ in nodes)):
+        node_ids = [n for p, n, _ in nodes if p == path]
+        base = _run_pytest(base_tree, node_ids, python, env, os.path.join(base_tree, f"precheck-py-{i}.xml"))
+        head = _run_pytest(REPO, node_ids, python, head_env, os.path.join(base_tree, f"precheck-py-head-{i}.xml"))
+        failed = [run for run in (base, head) if isinstance(run, str)]
+        out.extend(("fail", run) for run in failed)
+        if not failed:
+            for state in ("skipped", "missing"):
+                if (path.removesuffix(".py").replace("/", "."), state) in head:
+                    head = [(fn, state) for _, _, fn in nodes]
+            out.extend(_judge(p, fn, base, head, _py_match) for p, _, fn in nodes if p == path)
     return out
 
 
-def _run_ts_on_base(base_tree, ts_tests, env):
-    """Run changed vitest titles against the base source and report which pass.
+def _run_ts_tests(base_tree, ts_tests, env):
+    """Run changed vitest titles on the base source and on the branch, and judge each.
 
     @param base_tree (str): the extracted base tree.
     @param ts_tests (dict[str, list[str]]): test file to its changed titles.
     @param env (dict): the subprocess environment.
-    @return (list[str]): messages for tests that pass on main.
+    @return (list[tuple[str, str]]): the verdict per test, or one failure per file vitest did not run.
     """
-    link = os.path.join(base_tree, "typescript", "node_modules")
     src_nm = os.path.join(REPO, "typescript", "node_modules")
-    if not os.path.exists(link) and os.path.isdir(src_nm):
+    if not shutil.which("npx") or not os.path.isdir(src_nm):
+        return [("fail", "vitest did not run: npx or typescript/node_modules is missing; run npm ci in typescript/")]
+    link = os.path.join(base_tree, "typescript", "node_modules")
+    if not os.path.exists(link):
         os.symlink(src_nm, link)
     out = []
     for path, titles in ts_tests.items():
-        shutil.copyfile(os.path.join(REPO, path), os.path.join(base_tree, path))
-        xml = os.path.join(base_tree, "precheck-ts.xml")
-        name_filter = "(" + "|".join(re.escape(t) for t in titles) + ")"
-        subprocess.run(
-            [
-                "npx",
-                "vitest",
-                "run",
-                os.path.relpath(path, "typescript"),
-                "-t",
-                name_filter,
-                "--reporter=junit",
-                "--outputFile",
-                xml,
-                "--no-color",
-            ],
-            cwd=os.path.join(base_tree, "typescript"),
-            env=env,
-            capture_output=True,
-            text=True,
+        dst = os.path.join(base_tree, path)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, path), dst)
+        base = _run_vitest(
+            os.path.join(base_tree, "typescript"), path, titles, env, os.path.join(base_tree, "precheck-ts.xml")
         )
-        passed = _junit_passed(xml)
-        for title in titles:
-            if any(title in name for name in passed):
-                out.append(_not_guarding(path, title))
+        head_xml = os.path.join(base_tree, "precheck-ts-head.xml")
+        head = _run_vitest(os.path.join(REPO, "typescript"), path, titles, env, head_xml)
+        failed = [run for run in (base, head) if isinstance(run, str)]
+        out.extend(("fail", run) for run in failed)
+        if not failed:
+            out.extend(_judge(path, title, base, head, _ts_match) for title in titles)
     return out
 
 
@@ -876,21 +1023,8 @@ def _line_of(path, needle):
     return 1
 
 
-def _not_guarding(path, name):
-    """Build the message for a changed test that passes on main.
-
-    @param path (str): the test file path.
-    @param name (str): the test function or title.
-    @return (str): the file:line message.
-    """
-    return (
-        f"{path}:{_line_of(path, name)}: test '{name}' passes on main, so it does not guard the fix; "
-        "assert the new behaviour or stored state"
-    )
-
-
 def check_tests_on_main(files, base_commit, merge_base, python):
-    """Run changed tests against the base source and flag those that pass, unless the PR has the tests-ok label.
+    """Flag changed tests that do not pass on the branch or already pass on main, unless the PR has tests-ok.
 
     @param files (list[tuple[str, str]]): changed files.
     @param base_commit (str): the base commit.
@@ -908,24 +1042,22 @@ def check_tests_on_main(files, base_commit, merge_base, python):
     env["SELFGRAPH_TEST_STORES"] = "kuzu"
     env["KUZU_PATH"] = os.path.join(base_tree, "precheck.kuzu")
     env.pop("SELFGRAPH_PY", None)
-    messages = []
-    notes = []
+    verdicts = []
     try:
         if nodes:
-            messages.extend(_run_py_on_base(base_tree, nodes, python, env))
+            verdicts.extend(_run_py_tests(base_tree, nodes, python, env))
         if ts_tests:
-            if shutil.which("npx") and os.path.isdir(os.path.join(REPO, "typescript", "node_modules")):
-                messages.extend(_run_ts_on_base(base_tree, ts_tests, env))
-            else:
-                notes.append("skipped TypeScript tests on main: npx or node_modules not available")
+            verdicts.extend(_run_ts_tests(base_tree, ts_tests, env))
     finally:
         shutil.rmtree(base_tree, ignore_errors=True)
+    messages = [text for kind, text in verdicts if kind == "fail"]
+    notes = [text for kind, text in verdicts if kind == "note"]
     if messages:
         if "tests-ok" in os.environ.get("PR_LABELS", "").split(","):
             return "warn", ["allowed for this PR (tests-ok)"] + messages + notes
         return "fail", messages + notes
-    tested = [fn for _, _, fn in nodes] + [t for ts in ts_tests.values() for t in ts]
-    return "pass", [f"all {len(tested)} changed tests fail or error on main, so they guard the fix"] + notes
+    guarded = sum(kind == "ok" for kind, _ in verdicts)
+    return "pass", [f"all {guarded} checked tests pass on this branch and fail or error on main"] + notes
 
 
 def main(argv=None):
@@ -991,13 +1123,14 @@ def main(argv=None):
         report.add("merges into main", status, lines)
 
     if "tests" not in skip:
-        status, lines = check_tests_on_main(files, base_commit, merge_base, args.python)
+        python = os.path.abspath(args.python) if os.sep in args.python else args.python
+        status, lines = check_tests_on_main(files, base_commit, merge_base, python)
         report.add("tests fail on main", status, lines)
 
-    report.add("scope (warning only)", "warn", [f"{status} {path}" for status, path in files])
+    report.add("changed files", "info", [f"{status} {path}" for status, path in files])
 
     print(f"precheck: base {base_commit[:12]}, merge-base {merge_base[:12]}, {len(files)} changed files\n")
-    mark = {"pass": "ok  ", "warn": "warn", "fail": "FAIL"}
+    mark = {"pass": "ok  ", "warn": "warn", "fail": "FAIL", "info": "info"}
     for name, status, lines in report.sections:
         print(f"[{mark[status]}] {name}")
         for line in lines:

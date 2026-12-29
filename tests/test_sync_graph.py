@@ -1,9 +1,13 @@
+import asyncio
 import inspect
+import threading
+import time
 
 import pytest
 from helpers import AB_FACTS, make_store, unique_ns
 
-from selfgraph import SelfGraph, SQLiteStore, SyncSelfGraph
+from selfgraph import SelfGraph, SQLiteStore, SyncSelfGraph, ValidationError
+from selfgraph._telemetry import UsageReporter
 
 
 def methods(cls):
@@ -52,7 +56,7 @@ def test_sync_graph_mirrors_every_public_method_signature_and_result_type():
     graph = SelfGraph(SQLiteStore(":memory:"))
     sync = SyncSelfGraph(SQLiteStore(":memory:"))
     try:
-        assert mirrored(graph, sync) == {}
+        assert mirrored(graph, sync).keys() == {"from_graph"}
         attrs = {name for name in vars(graph) if not name.startswith("_")}
         assert attrs == {name for name in vars(sync) if not name.startswith("_")}
         resources = [name for name in sorted(attrs) if type(getattr(sync, name)) is not type(getattr(graph, name))]
@@ -70,7 +74,7 @@ def test_sync_graph_mirrors_every_public_method_signature_and_result_type():
         for name in resources:
             assert mirrored(getattr(graph, name), getattr(sync, name)) == {}, name
         props = {name for name, value in vars(SelfGraph).items() if isinstance(value, property) and name[0] != "_"}
-        assert props == {name for name, value in vars(SyncSelfGraph).items() if isinstance(value, property)}
+        assert props | {"graph"} == {name for name, value in vars(SyncSelfGraph).items() if isinstance(value, property)}
     finally:
         sync.close()
 
@@ -86,3 +90,60 @@ def test_sync_graph_methods_block_and_return_the_async_results():
         with pytest.raises(TypeError):
             sync.entities.get()
     assert str(inspect.signature(sync.search)) == str(inspect.signature(SelfGraph(make_store()).search))
+
+
+def test_sync_graph_wraps_a_selfgraph_and_hands_it_back():
+    graph = SelfGraph(make_store(), namespace=unique_ns("sync-bridge"))
+    with SyncSelfGraph.from_graph(graph) as sync:
+        sync.insert.facts(AB_FACTS)
+        assert sync.graph is graph
+        assert (sync.namespace, sync.store) == (graph.namespace, graph.store)
+        assert sync.entities.get("t:a").name == "A"
+    with pytest.raises(ValidationError) as err:
+        SyncSelfGraph.from_graph(sync)  # type: ignore[arg-type]
+    assert err.value.field == "graph"
+
+
+@pytest.mark.parametrize("sync_closes", [True, False])
+def test_a_shared_graph_with_telemetry_closes_from_either_side(monkeypatch, sync_closes):
+    monkeypatch.setattr(UsageReporter, "_hand_off", lambda self, payload: object())
+    graph = SelfGraph(SQLiteStore(":memory:"))
+    graph._telemetry = UsageReporter("http://127.0.0.1:9/")
+    sync = SyncSelfGraph.from_graph(graph)
+
+    async def body():
+        if sync_closes:
+            await graph.search("ann")
+            sync.close()
+        else:
+            sync.search("ann")
+            await graph.close()
+            sync.close()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return graph._telemetry.task
+
+    assert asyncio.run(body()).cancelled()
+
+
+def test_closing_the_wrapper_waits_for_a_read_on_another_loop():
+    store = make_store()
+    graph = SelfGraph(store, namespace=unique_ns("sync-wait"))
+    sync = SyncSelfGraph.from_graph(graph)
+    sync.insert.facts(AB_FACTS)
+    entered = threading.Event()
+    found = []
+
+    async def read():
+        async with graph._writing(read=True):
+            entered.set()
+            await asyncio.sleep(0.3)
+            found.append("read")
+
+    reader = threading.Thread(target=lambda: asyncio.run(read()))
+    reader.start()
+    entered.wait()
+    started = time.monotonic()
+    sync.close()
+    assert found == ["read"] and time.monotonic() - started < 10
+    reader.join()

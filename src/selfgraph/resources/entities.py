@@ -11,6 +11,7 @@ from typing_extensions import Unpack
 from .. import _maintenance as _m
 from .. import _ops, resolution
 from .. import ids as _ids
+from .._execution import _store_call
 from ..errors import ValidationError
 from ..models import (
     DeleteResult,
@@ -30,7 +31,7 @@ from ..models import (
 from ..protocols import GraphPrimitives
 from ..retrieval import entity_at
 from ..schema import alias_refs, canonical_entity_ref, canonical_entity_type, entity_type_spellings
-from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
+from ._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Resource, count_of, paginate
 
 __all__ = ["Entities"]
 
@@ -58,7 +59,7 @@ class Entities(Resource):
         **options: Unpack[_NoOptions],
     ) -> Entity:
         """Create one entity; fail if its id exists, except a placeholder is filled. Use
-        content.upsert_facts for idempotent upserts.
+        insert.facts for idempotent upserts.
 
         A placeholder with the same id becomes this entity, keeping its relations.
 
@@ -92,6 +93,7 @@ class Entities(Resource):
             schema_check=self._c._schema_check,
         )
 
+    @_store_call
     async def get(
         self,
         id: str,
@@ -116,6 +118,39 @@ class Entities(Resource):
         entity = await _ops.get_entity(reader, ns, (await alias_refs(reader, ns, [id], self._c.schema))[0])
         return entity if entity is None or at is None else await entity_at(self._c, entity, at)
 
+    @_store_call
+    async def get_many(self, ids: list[str], **options: Unpack[_NoOptions]) -> list[Entity | None]:
+        """Look up many entities by id or schema type alias in one read, as get does for one.
+
+        @param ids (list[str]): the entity ids.
+        @return (list[Entity | None]): each entity in the order given, or None where it is absent.
+        """
+        check_options("entities.getMany", options, [])
+        _ops._require_list("ids", ids)
+        reader, ns = await self._c._reader(), self._c.namespace
+        return await _ops.get_entities(reader, ns, await alias_refs(reader, ns, ids, self._c.schema))
+
+    @_store_call
+    async def count(self, *, type: str | None = None, **options: Unpack[_NoOptions]) -> int:
+        """Count the entities list would return, optionally of one type, with one query where the store groups counts.
+
+        @param type (str | None): filter by type as list does: ignoring letter case, with a schema an alias matches
+            its type, and a type its subtypes.
+        @return (int): how many entities match.
+        """
+        check_options("entities.count", options, ["type"])
+        _ops._require_optional_text("type filter", type)
+        catalog = await self._catalog()
+        if catalog is None:
+            return await count_of(self.iterate(type=type, limit=MAX_PAGE_LIMIT))
+        counts = catalog[0]
+        if type is None:
+            return sum(counts.values())
+        key = partial(_ops.entity_type_key, canonical=partial(canonical_entity_type, schema=self._c.schema))
+        wanted = {key(t) for t in entity_type_spellings(_ops._clean_text(type), self._c.schema)}
+        return sum(n for t, n in counts.items() if key(t) in wanted)
+
+    @_store_call
     async def list(
         self,
         *,
@@ -175,6 +210,7 @@ class Entities(Resource):
         limit: int = 10,
     ) -> list[EntityMatch]: ...
 
+    @_store_call
     async def find(
         self,
         name: str | None = None,
@@ -254,9 +290,9 @@ class Entities(Resource):
     async def merges(
         self, id: str, *, cursor: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, **options: Unpack[_NoOptions]
     ) -> Page[MergeRecord]:
-        """List the merge records of entities that entity resolution folded into this one.
+        """List the merge records of entities folded into this one, or of the merges that absorbed it when it is gone.
 
-        @param id (str): the surviving entity id.
+        @param id (str): the surviving entity id, or the id of an absorbed entity.
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
         @return (Page[MergeRecord]): records ordered by merge id; raises NotFoundError for an unknown entity.
@@ -264,15 +300,31 @@ class Entities(Resource):
         check_options("entities.merges", options, ["cursor", "limit"])
         return await self._page(resolution.list_merges, id, cursor=cursor, limit=limit)
 
-    async def merge(self, survivor_id: str, absorbed_id: str, **options: Unpack[_NoOptions]) -> InsertResult:
+    async def merge(
+        self,
+        survivor_id: str,
+        absorbed_id: str,
+        *,
+        dry_run: bool = False,
+        note: str | None = None,
+        actor: str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> InsertResult:
         """Merge a stored entity into another as entity resolution would, with reason manual, so unmerge reverses it.
 
         @param survivor_id (str): the entity that keeps its id, name, type, and values.
         @param absorbed_id (str): the entity whose names, references, and evidence move to the survivor.
+        @param dry_run (bool): write nothing; return the survivor as it would be and the unstored merge record, whose
+            rewrites list every relation, preference, and decision that would move.
+        @param note (str | None): why the merge is made, kept on the merge record.
+        @param actor (str | None): who makes the merge, kept on the merge record.
         @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and
             the entity_merged, merge_self_loop, and contradiction warnings.
         """
-        check_options("entities.merge", options, [])
+        check_options("entities.merge", options, ["dry_run", "note", "actor"])
+        _ops._require_bool("dry_run", dry_run)
+        _ops._require_optional_text("note", note, lines=True)
+        _ops._require_optional_text("actor", actor)
         await self._c._ensure_ready()
         schema = self._c.schema
         contradiction, caps = self._c._contradiction_for(None, schema)
@@ -283,10 +335,22 @@ class Entities(Resource):
             """Merge, then stamp its writes. @param tx (GraphPrimitives): writer. @return (InsertResult): result."""
             since = _ops.now()
             result = await resolution.merge_entities(
-                tx, ns, survivor_id, absorbed_id, schema, contradiction=contradiction, caps=caps
+                tx,
+                ns,
+                survivor_id,
+                absorbed_id,
+                schema,
+                contradiction=contradiction,
+                caps=caps,
+                note=note,
+                actor=actor,
+                dry_run=dry_run,
             )
             return _ops.insert_outcomes(result, [], since)
 
+        if dry_run:
+            async with _ops.claim_scope():
+                return await self._c._noted(await self._c._reader(), merge)
         return await self._c._write(merge)
 
     async def unmerge(self, merge_id: str, **options: Unpack[_NoOptions]) -> UnmergeResult:
@@ -299,7 +363,7 @@ class Entities(Resource):
         await self._c._ensure_ready()
         return await self._c._write(resolution.unmerge, merge_id, self._c._caps())
 
-    async def retype(self, id: str, type: str, **options: Unpack[_NoOptions]) -> RetypeResult:
+    async def retype(self, id: str, type: str, *, dry_run: bool = False, **options: Unpack[_NoOptions]) -> RetypeResult:
         """Give one entity a new type and the id type:<name part>, keeping its relations and their history.
 
         Its relations move with every version; relation, preference, and decision ids derived from it are derived
@@ -312,13 +376,15 @@ class Entities(Resource):
         Args:
             id: the entity id.
             type: the new type.
+            dry_run: write nothing; return the entity as it would be and what would move, or raise the same error.
 
         Returns:
             the entity under its new id, its old id and type, the relations, preferences, and decisions that moved,
-            and schema warnings.
+            each of their ids mapped to its new id, and schema warnings.
         """
-        check_options("entities.retype", options, [])
+        check_options("entities.retype", options, ["dry_run"])
         _ops._require_text("type", type)
+        _ops._require_bool("dry_run", dry_run)
         await self._c._ensure_ready()
         schema = self._c.schema
         type = canonical_entity_type(_ops._clean_text(type), schema)
@@ -326,7 +392,10 @@ class Entities(Resource):
         declared = schema is None or type in {t.name for t in schema.entities}
         warnings = self._type_warnings("entity", type, declared, "type")
         check = self._c._schema_check if schema is not None and declared else None
-        result = await self._c._write(_m.retype_entity, id, type, check)
+        if dry_run:
+            result = await self._c._noted(await self._c._reader(), _m.retype_entity, id, type, check, False)
+        else:
+            result = await self._c._write(_m.retype_entity, id, type, check)
         result.warnings = [*warnings, *result.warnings]
         return result
 

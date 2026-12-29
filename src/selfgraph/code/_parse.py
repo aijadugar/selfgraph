@@ -3,14 +3,16 @@ from __future__ import annotations
 import importlib
 import posixpath
 import re
+import unicodedata
 from bisect import bisect_left
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import cache, partial
 from importlib import resources
 from typing import TYPE_CHECKING, Any, cast
 
 from ..ids import _has_control
 from ..models import CodeNotice
+from ._go import read_types
 from ._languages import DATA, LANGUAGES, tables
 from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Reference, Request, Route, SourceFile, Span
 from ._resolve import clean_type, shape_type
@@ -25,9 +27,11 @@ _BLOCKS = ("block", "statement_block")
 _SPREADS = ("spread_element", "list_splat", "dictionary_splat", "keyword_argument")
 _LIMITS = DATA["excerpts"]
 _METHOD_OWNERS = frozenset(DATA["method_owners"])
+_EXPORTS = re.compile(r"(?:module\.)?exports(?=$|[.\[])")
 _NAME_TYPES = ("identifier", "simple_identifier", "type_identifier", "word", "object_reference")
 _DECLARATOR_NAMES = ("identifier", "field_identifier", "operator_name")
 _WS = re.compile(r"\s+")
+_DOTS = re.compile(r" ?(\?\.|\.|::|->) ?")
 _GENERICS = re.compile(r"<[^<>]*>")
 _QUOTES = {'"': '"', "'": "'", "`": "`", "<": ">"}
 _FILE_NOTICES = 20
@@ -336,6 +340,11 @@ def _declaration(t: dict[str, Any], node: Node, text: _Text) -> tuple[str, str, 
         return None
     if isinstance(spec, str):
         spec = cast(dict[str, Any], {"kind": spec})
+    outer: Node | None = node
+    for within in spec.get("within", []):
+        outer = outer.parent if outer is not None else None
+        if outer is None or outer.type != within:
+            return None
     if "requires" in spec and node.child_by_field_name(spec["requires"]) is None:
         return None
     kind = spec.get("kind")
@@ -367,6 +376,126 @@ def _declaration(t: dict[str, Any], node: Node, text: _Text) -> tuple[str, str, 
     return kind, spec.get("prefix", "") + text.node(name) if name is not None else "", call
 
 
+def _listed_exports(t: dict[str, Any], root: Node, text: _Text) -> set[str] | None:
+    """Read the names a file exports away from their declarations: Python's __all__, or export {a} and module.exports.
+
+    @param t (dict[str, Any]): the language tables, whose "exports" entry says what the language lists.
+    @param root (Node): the file's root node.
+    @param text (_Text): the file text.
+    @return (set[str] | None): the names, or None when the file has no list or one that is not all string literals.
+    """
+    rule = t.get("exports", {})
+    names: set[str] = set()
+    if "list" in rule:
+        found = False
+        for statement in root.named_children:
+            if statement.type != "expression_statement" or not re.match(rule["list"], text.node(statement)):
+                continue
+            change = statement.named_children[0]
+            held = change.child_by_field_name("right")
+            items = [c for c in held.named_children if c.type != "comment"] if held is not None else []
+            if held is None or held.type not in ("list", "tuple") or any(c.type != "string" for c in items):
+                return None
+            found = True
+            if change.type == "assignment":
+                names.clear()
+            names.update(text.node(c).strip("\"'") for c in items)
+        return names if found else None
+    for statement in root.named_children if rule.get("statements") else []:
+        if statement.type == "export_statement" and statement.child_by_field_name("source") is None:
+            for child in statement.named_children:
+                if child.type == "identifier":
+                    names.add(text.node(child))
+                for spec in child.named_children if child.type == "export_clause" else []:
+                    local = spec.child_by_field_name("name")
+                    names.update([text.node(local)] if local is not None else [])
+        elif statement.type == "expression_statement" and statement.named_children:
+            held = statement.named_children[0]
+            shared = False
+            while held is not None and held.type == "assignment_expression":
+                shared = shared or _to_exports(held, text)
+                held = held.child_by_field_name("right")
+            if shared and held is not None:
+                values = [c.child_by_field_name("value") or c for c in held.named_children]
+                names.update(
+                    text.node(c)
+                    for c in ([held] if held.type == "identifier" else values if held.type == "object" else [])
+                    if c.type in ("identifier", "shorthand_property_identifier")
+                )
+    return names or None
+
+
+def _to_exports(node: Node, text: _Text) -> bool:
+    """Tell whether an assignment sets a CommonJS module's exports.
+
+    @param node (Node): the assignment.
+    @param text (_Text): the file text.
+    @return (bool): True for module.exports, exports, or a member of either.
+    """
+    left = node.child_by_field_name("left")
+    return left is not None and _EXPORTS.match(text.node(left)) is not None
+
+
+def _in_export(node: Node, text: _Text) -> bool:
+    """Tell whether a JavaScript declaration sits in an export statement or in a value assigned to module.exports.
+
+    @param node (Node): the declaration node.
+    @param text (_Text): the file text.
+    @return (bool): True when the innermost block or the file exports it where it stands.
+    """
+    held: Node | None = node
+    while held is not None and held.type != "statement_block":
+        if held.type == "export_statement" or (held.type == "assignment_expression" and _to_exports(held, text)):
+            return True
+        held = held.parent
+    return False
+
+
+def _exported(
+    t: dict[str, Any],
+    node: Node,
+    text: _Text,
+    named: tuple[str, str],
+    owner: Declaration | None,
+    listed: set[str] | None,
+) -> bool:
+    """Tell whether code outside a declaration's file or package can use it by its language's rule, or it is a main.
+
+    @param t (dict[str, Any]): the language tables, whose "exports" entry holds the rule.
+    @param node (Node): the declaration node.
+    @param text (_Text): the file text.
+    @param named (tuple[str, str]): the declaration's kind and plain name.
+    @param owner (Declaration | None): the declaration it is nested in, or None.
+    @param listed (set[str] | None): the names the file exports in a list, from _listed_exports.
+    @return (bool): True when it is exported.
+    """
+    rule = t.get("exports", {})
+    kind, name = named
+    if owner is not None and owner.kind in ("function", "method"):
+        return False
+    if "entry" in rule and re.search(rule["entry"], name):
+        return True
+    member = owner is not None and owner.kind in _METHOD_OWNERS
+    if member and not cast(Declaration, owner).visible:
+        return False
+    parts = [p for child in node.children for p in (child, *(child.children if child.type == "modifiers" else []))]
+    words = [text.data[p.start_byte : min(p.end_byte, p.start_byte + 32)].decode("utf-8", "ignore") for p in parts]
+    hides = [rule[key] for key in ("hides", *(["local"] if kind == "function" else [])) if key in rule]
+    if any(re.search(pattern, word) for pattern in hides for word in words):
+        return False
+    if rule.get("statements"):
+        return member or _in_export(node, text) or (owner is None and name in (listed or ()))
+    if not member and "list" in rule and listed is not None:
+        return name in listed
+    if rule.get("upper"):
+        return unicodedata.category(name[0]) == "Lu"
+    if "names" in rule:
+        return re.search(rule["names"], name) is not None
+    if "needs" not in rule or (owner is not None and owner.kind == "interface"):
+        return True
+    return any(re.search(rule["needs"], word) for word in words)
+
+
 def _stub(t: dict[str, Any], node: Node, text: _Text) -> bool:
     """Whether a declaration carries a decorator that marks it a stub, such as Python's @overload.
 
@@ -386,37 +515,118 @@ def _stub(t: dict[str, Any], node: Node, text: _Text) -> bool:
     )
 
 
-def _callee(spec: dict[str, Any] | None, node: Node, text: _Text) -> str:
+def _called_part(spec: dict[str, Any] | None, node: Node) -> Node | None:
+    """The child of a call node that names what it calls; what follows it in the call is arguments.
+
+    @param spec (dict[str, Any] | None): the call table entry, None for the general rule.
+    @param node (Node): the call node.
+    @return (Node | None): the child, or None when the node has none.
+    """
+    if spec is not None and "field" in spec:
+        return node.child_by_field_name(spec["field"])
+    for field in ("function", "method", "target", "name"):
+        target = node.child_by_field_name(field)
+        if target is not None:
+            return target
+    named = node.named_children
+    return named[0] if named else None
+
+
+class _Labels:
+    def __init__(self, t: dict[str, Any], calls: Iterable[Node], text: _Text) -> None:
+        """Collect where the file's calls are and what the label of a chained call leaves out.
+
+        That is each call's arguments, and the comments before them.
+
+        @param t (dict[str, Any]): the language tables.
+        @param calls (Iterable[Node]): the file's call nodes.
+        @param text (_Text): the file text.
+        @return (None): nothing.
+        """
+        self.text = text
+        self.chained = False
+        cuts: dict[int, tuple[int, str]] = {}
+        self.ends: dict[int, int] = {}
+        for call in calls:
+            self.ends[call.start_byte] = min(call.end_byte, self.ends.get(call.start_byte, call.end_byte))
+            part = _called_part(t["calls"][call.type], call)
+            if part is None:
+                continue
+            if part.end_byte < call.end_byte:
+                cuts[part.end_byte] = (call.end_byte, "()")
+            head = text.data[call.start_byte : part.end_byte]
+            if not any(mark in head for mark in (b"//", b"/*", b"#", b"--")):
+                continue
+            stack = [c for c in call.children if c.start_byte < part.end_byte]
+            while stack:
+                child = stack.pop()
+                if child.type.endswith("comment"):
+                    cuts[child.start_byte] = (child.end_byte, "")
+                elif child.type not in t["calls"]:
+                    stack.extend(child.children)
+        self.starts = sorted(cuts)
+        self.cuts = cuts
+        self.calls = sorted(self.ends)
+
+    def read(self, node: Node) -> str:
+        """The start of the text a node covers, long enough for a label, with each cut left out.
+
+        @param node (Node): the node.
+        @return (str): the text, "()" in place of a call's arguments; chained is set when it holds a call.
+        """
+        first = bisect_left(self.calls, node.start_byte)
+        held = self.calls[first : first + 2]
+        self.chained = self.chained or any(at < node.end_byte and self.ends[at] <= node.end_byte for at in held)
+        out: list[str] = []
+        at, size = node.start_byte, 0
+        while at < node.end_byte and size <= 4 * _LIMITS["callee"]:
+            i = bisect_left(self.starts, at)
+            cut = self.starts[i] if i < len(self.starts) else node.end_byte
+            end, shown = self.cuts[cut] if cut < node.end_byte else (node.end_byte, "")
+            piece = _WS.sub(" ", self.text.data[at : min(cut, node.end_byte)].decode("utf-8")) + shown
+            size += len(piece)
+            out.append(piece)
+            at = end
+        return "".join(out)
+
+    def of(self, spec: dict[str, Any] | None, node: Node) -> str:
+        """The label of a call: its callee, without the arguments and comments of the calls it is chained on.
+
+        @param spec (dict[str, Any] | None): the call table entry, None for the general rule.
+        @param node (Node): the call node.
+        @return (str): the label, or "" when the callee holds no other call.
+        """
+        self.chained = False
+        label = _DOTS.sub(r"\1", _WS.sub(" ", _callee(spec, node, self.text, self.read)).strip())
+        return label[: _LIMITS["callee"]] if self.chained else ""
+
+
+def _callee(spec: dict[str, Any] | None, node: Node, text: _Text, read: Callable[[Node], str] | None = None) -> str:
     """The callee expression of a call node as written, or "" when the node is not a call to report.
 
     @param spec (dict[str, Any] | None): the call table entry, None for the general rule.
     @param node (Node): the call node.
     @param text (_Text): the file text.
+    @param read (Callable[[Node], str] | None): reads the text of a node for the result, None for text.node.
     @return (str): the callee text.
     """
+    read = read or text.node
     if spec is not None and "field" in spec:
         target = node.child_by_field_name(spec["field"])
         if target is None or ("types" in spec and target.type not in spec["types"]):
             return ""
         name = text.node(target)
         capitalized = spec.get("capitalized") or (spec.get("element") and target.type == "identifier")
-        return "" if capitalized and not re.match(r"[A-Z]", _last_segment(name)) else name
+        return "" if capitalized and not re.match(r"[A-Z]", _last_segment(name)) else read(target)
     if spec is not None and "until" in spec:
         mark = _first_of(node, (spec["until"],))
         return text.data[node.start_byte : mark.end_byte].decode("utf-8") if mark is not None else ""
-    target = None
-    for field in ("function", "method", "target", "name"):
-        target = node.child_by_field_name(field)
-        if target is not None:
-            break
-    if target is None:
-        named = node.named_children
-        target = named[0] if named else None
+    target = _called_part(None, node)
     if target is None or (spec is not None and target.type not in spec.get("types", [target.type])):
         return ""
     if spec is not None and target.type in spec.get("prefix", []):
         target = target.child_by_field_name("argument") or target
-    name = text.node(target)
+    name = read(target)
     receiver = None
     for field in ("receiver", "object", "scope"):
         receiver = node.child_by_field_name(field)
@@ -426,7 +636,7 @@ def _callee(spec: dict[str, Any] | None, node: Node, text: _Text) -> str:
     if receiver is not None and method is not None and target.start_byte == method.start_byte:
         owner = text.node(receiver)
         if owner and ("\n" not in owner or (spec or {}).get("chains")):
-            name = owner + "." + text.node(method)
+            name = read(receiver) + "." + read(method)
     if spec is not None and spec.get("prefix"):
         name = re.sub(r"^[!+\-~]+", "", name)
     parent = node.parent
@@ -1507,6 +1717,7 @@ def parse_file(source: SourceFile) -> FileModel:
     directory = posixpath.dirname(source.path)
     relative = re.compile(t["relative"]) if "relative" in t else None
     require = t.get("require")
+    labels = _Labels(t, (node for node, kinds in ordered if "call" in kinds), text)
 
     def called(node: Node) -> str:
         return _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
@@ -1525,8 +1736,10 @@ def parse_file(source: SourceFile) -> FileModel:
             )
         return bool(spec)
 
+    listed = _listed_exports(t, root, text)
     stack: list[tuple[int, int]] = []
     heads: set[int] = set()
+    specs: list[tuple[Node, int]] = []
     for node, kinds in ordered:
         while stack and stack[-1][1] <= node.start_byte:
             stack.pop()
@@ -1563,8 +1776,10 @@ def parse_file(source: SourceFile) -> FileModel:
                         excerpt=body[: _LIMITS["declaration"]],
                         stub=_stub(t, node, text),
                         exported=isinstance(spec, dict) and "patterns" in spec,
+                        visible=_exported(t, node, text, (kind, name), owner, listed),
                     )
                 )
+                specs.append((node, len(model.declarations) - 1))
                 if kind == "class":
                     mapping = _table(node, text, model)
                     if mapping is not None:
@@ -1594,6 +1809,7 @@ def parse_file(source: SourceFile) -> FileModel:
                     span=text.span(node),
                     excerpt=text.node(node)[: _LIMITS["call"]],
                     args=_arity(t, node),
+                    label=labels.of(t["calls"][node.type], node),
                 )
             )
         if "import" in kinds:
@@ -1605,4 +1821,6 @@ def parse_file(source: SourceFile) -> FileModel:
             for raw in raws:
                 module(raw, bool(relative and relative.search(raw.strip())), node)
     _resolution(source.language, t, root, text, model, called)
+    if source.language == "go":
+        model.go = read_types(root, specs, source.path, text.node)
     return model

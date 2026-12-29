@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from types import ModuleType
 from typing import Any, TypeVar, cast
 
@@ -18,6 +19,7 @@ from .models import (
 )
 
 __all__ = [
+    "add_usage",
     "code_index_attributes",
     "insert_attributes",
     "neighbors_attributes",
@@ -31,6 +33,31 @@ __all__ = [
 
 T = TypeVar("T")
 Attributes = Mapping[str, str | bool | int]
+
+_usage: ContextVar[list[int] | None] = ContextVar("selfgraph_llm_usage", default=None)
+
+
+def add_usage(input_tokens: int | None, output_tokens: int | None) -> None:
+    """Count the tokens one LLM call reports toward its span and the insert that made it.
+
+    @param input_tokens (int | None): the prompt tokens, or None when the provider sent none.
+    @param output_tokens (int | None): the reply tokens, or None when the provider sent none.
+    @return (None): nothing.
+    """
+    sink = _usage.get()
+    if sink is not None and (input_tokens is not None or output_tokens is not None):
+        sink[0] += input_tokens or 0
+        sink[1] += output_tokens or 0
+        sink[2] = 1
+
+
+def _used(sink: list[int]) -> dict[str, int]:
+    """The token counts a span gathered.
+
+    @param sink (list[int]): the input tokens, output tokens, and 1 when any call reported them.
+    @return (dict[str, int]): input_tokens and output_tokens, or empty when no call reported them.
+    """
+    return {"input_tokens": sink[0], "output_tokens": sink[1]} if sink[2] else {}
 
 
 @functools.cache
@@ -59,6 +86,31 @@ async def traced(
     """
     if name == "selfgraph.llm":
         call = count_llm(cast(str, attributes.get("selfgraph.llm.task")), call)
+    outer, sink = _usage.get(), [0, 0, 0]
+    token = _usage.set(sink)
+    try:
+        result = await _spanned(name, attributes, call, describe, sink)
+    finally:
+        _usage.reset(token)
+        if outer is not None and sink[2]:
+            outer[:] = [outer[0] + sink[0], outer[1] + sink[1], 1]
+    if isinstance(result, InsertResult) and sink[2]:
+        result.usage = _used(sink)
+    return result
+
+
+async def _spanned(
+    name: str, attributes: Attributes, call: Awaitable[T], describe: Callable[[T], Attributes] | None, sink: list[int]
+) -> T:
+    """Await a call inside a span, as traced does, adding the tokens an LLM call reports to its span.
+
+    @param name (str): the span name.
+    @param attributes (Attributes): the attributes known before the call.
+    @param call (Awaitable[T]): the call to await.
+    @param describe (Callable[[T], Attributes] | None): the attributes of its result.
+    @param sink (list[int]): the token counts the call gathers.
+    @return (T): the call's result.
+    """
     trace = _api()
     if trace is None:
         return await call
@@ -72,6 +124,9 @@ async def traced(
             span.set_attributes({"selfgraph.error.code": code, "error.type": code})
             span.set_status(trace.Status(trace.StatusCode.ERROR, code))
             raise
+        finally:
+            if name == "selfgraph.llm":
+                span.set_attributes({f"gen_ai.usage.{k}": v for k, v in _used(sink).items()})
         if describe is not None:
             span.set_attributes(dict(describe(result)))
         return result

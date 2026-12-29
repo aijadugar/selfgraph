@@ -2,9 +2,10 @@ import random
 from contextlib import suppress
 from datetime import datetime, timezone
 
+import pytest
 from helpers import fresh_graph, run
 
-from selfgraph import SelfGraph, _ops, retrieval
+from selfgraph import SelfGraph, ValidationError, _ops, retrieval
 
 WORDS = ["card", "cards", "charge", "charging", "ann", "acme", "billing", "x", "q", "río", "東京", "payments", "pay"]
 TYPES = ["Person", "Company", "Function"]
@@ -158,8 +159,8 @@ def test_seed_index_serves_as_of_and_known_at_reads(monkeypatch):
         return [
             (await g.search("ann card", as_of=at)).model_dump(),
             (await g.search("billing", as_of=at, types=["Person"])).model_dump(),
-            (await g.search("ann", known_at=at)).model_dump(),
-            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at)).model_dump(),
+            (await g.search("ann", known_at=at if at < "2999" else None)).model_dump(),
+            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at if at < "2999" else None)).model_dump(),
         ]
 
     async def check():
@@ -186,6 +187,8 @@ def test_seed_index_serves_as_of_and_known_at_reads(monkeypatch):
         assert [h.id for h in (await g.search("ann")).hits] == ["person:ann", "person:ann-card"]
         indexed = [await reads(at) for at in times]
         assert len(scans) == 1
+        with pytest.raises(ValidationError, match="in the future"):
+            await g.search("ann", known_at="2999-01-01")
         with monkeypatch.context() as m:
             m.setattr(retrieval, "_seed_index", _no_index)
             assert [await reads(at) for at in times] == indexed
@@ -207,8 +210,8 @@ def test_seed_index_drops_histories_over_their_byte_budget(monkeypatch):
         return [
             (await g.search("ann card", as_of=at)).model_dump(),
             (await g.search("billing", as_of=at, types=["Person"])).model_dump(),
-            (await g.search("ann", known_at=at)).model_dump(),
-            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at)).model_dump(),
+            (await g.search("ann", known_at=at if at < "2999" else None)).model_dump(),
+            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at if at < "2999" else None)).model_dump(),
         ]
 
     async def check():
@@ -233,5 +236,7 @@ def test_seed_index_drops_histories_over_their_byte_budget(monkeypatch):
         assert [entry[5] for entry in g._seed_index[g.namespace][1]] == [None] * 4
         assert [await reads(at) for at in times] == kept
         assert len(scans) > 1
+        with pytest.raises(ValidationError, match="in the future"):
+            await g.search("ann", known_at="2999-01-01")
 
     run(check())

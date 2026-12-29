@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from itertools import groupby
 from typing import TypeVar
 
 from .errors import ErrorCode, ValidationError
@@ -49,8 +50,35 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"\bdapi[a-f0-9]{32}", "[redacted]"),
     ("", r"\bgsk_[A-Za-z0-9]{40,}", "[redacted]"),
     ("", r"\blin_(?:api|oauth)_[A-Za-z0-9]{32,}", "[redacted]"),
+    ("", r"\bGOCSPX-[A-Za-z0-9_-]{20,}", "[redacted]"),
+    ("", r"\bhv[brs]\.[A-Za-z0-9_-]{24,}", "[redacted]"),
+    ("", r"\bATATT3[A-Za-z0-9_=-]{20,}", "[redacted]"),
+    ("", r"\bntn_[A-Za-z0-9]{40,}", "[redacted]"),
+    ("", r"\bsecret_[A-Za-z0-9]{43}\b", "[redacted]"),
+    ("", r"\bsbp_[a-f0-9]{40}", "[redacted]"),
+    ("", r"\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}", "[redacted]"),
+    ("", r"\br8_[A-Za-z0-9]{30,}", "[redacted]"),
+    ("", r"\bSK[a-f0-9]{32}\b", "[redacted]"),
+    ("", r"\bsk\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]"),
+    ("", r"\b[MNO][DTJZ][A-Z][W-Z0-5][A-Za-z0-9_-]{19,24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}", "[redacted]"),
+    ("", r"\bAGE-SECRET-KEY-1[A-Z0-9]{50,}", "[redacted]"),
+    ("", r"\bdp\.(?:st|pt|ct|sa|scim|audit)\.(?:[a-z0-9_-]{2,35}\.)?[A-Za-z0-9]{40,}", "[redacted]"),
+    ("", r"(?<![A-Za-z0-9_-])key-(?=[A-Za-z]*[0-9])[A-Za-z0-9]{32}(?![A-Za-z0-9_-])", "[redacted]"),
     (r"\bhttps?://hooks\.slack\.com/services/", r"[A-Za-z0-9_/-]{20,}", "[redacted]"),
     (r"\bhttps?://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/", r"[0-9]+/[A-Za-z0-9_-]{20,}", "[redacted]"),
+    (
+        r"""\bAuthorization["']?:[ \t]*["']?Token[ \t]+""",
+        r"(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}",
+        "[redacted]",
+    ),
+    (
+        r"""["']auth["'][ \t\r\n]*:[ \t\r\n]*["']""",
+        r"""(?=[A-Za-z]*[0-9+/=]|[A-Za-z]{24})"""
+        r"""(?=(?:[A-Za-z0-9+/]{4})*?(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6))"""
+        r"""(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?=["'])""",
+        "[redacted]",
+    ),
+    (r"[?&;]sig=", r"(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"),
     (
         _NAME + r"=[ \t]*",
         _QUOTED + rf"""|(?![=>\[])(?={_VALUE}*[0-9])(?={_VALUE}*[A-Za-z]){_VALUE}{{6,}}(?![^ \t\r\n"'`,;&)])""",
@@ -59,6 +87,23 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_VALUE}*[0-9]){_VALUE}{{8,}}", "[redacted]"),
 )
 _FLAGS = re.ASCII | re.IGNORECASE
+
+
+def _branches() -> list[tuple[str, str, str]]:
+    """Join each run of prefix patterns under one word boundary, so a scan tests the boundary once per position.
+
+    @return (list[tuple[str, str, str]]): the shared patterns to compile, in the same order of preference.
+    """
+    out: list[tuple[str, str, str]] = []
+    for prefixed, rows in groupby(PATTERNS, lambda row: not row[0] and row[1].startswith(r"\b")):
+        if prefixed:
+            out.append(("", r"\b(?:" + "|".join(secret[2:] for _, secret, _ in rows) + ")", "[redacted]"))
+        else:
+            out.extend(rows)
+    return out
+
+
+_BRANCHES = _branches()
 
 
 def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
@@ -83,7 +128,7 @@ class Redactor:
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
-        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in PATTERNS), _FLAGS)
+        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES), _FLAGS)
         self._patterns = [shared, *(re.compile(f"(?:{p})", _FLAGS) for p in extra)]
 
     def mask(self, text: str) -> tuple[str, int, int]:
@@ -151,7 +196,7 @@ def _replace(match: re.Match[str], index: int, counts: list[int]) -> str:
     @return (str): the text that replaces the match.
     """
     if index == 0:
-        for group, (_, _, mask) in enumerate(PATTERNS):
+        for group, (_, _, mask) in enumerate(_BRANCHES):
             if match.group(2 * group + 2) is not None:
                 counts[group == 0] += 1
                 return match.group(2 * group + 1) + mask

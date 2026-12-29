@@ -3,6 +3,7 @@ import json
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -194,6 +195,12 @@ def test_studio_install_command_turns_a_branch_namespace_off(store, tmp_path, mo
 def test_studio_answers_an_empty_result_with_an_object(store):
     with client(store) as http:
         assert http.post("/api/tool", json={"name": "list_decisions"}).json() == {}
+
+
+def test_studio_does_not_enable_address_reuse_on_windows(monkeypatch):
+    monkeypatch.setattr(studio.sys, "platform", "win32")
+    with studio._listen(0) as bound:
+        assert bound.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 0
 
 
 def test_studio_reports_a_taken_port():

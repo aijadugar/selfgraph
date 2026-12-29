@@ -655,9 +655,9 @@ def test_applied_prune_does_not_read_the_history_of_unrelated_scheduled_relation
     run(g.preferences.create("t:c", "tool", "t:d", about_entity="t:e", event_time=_later(30)))
     real, read = _ops._relation_versions, []
 
-    async def versions(runner, ns, rids):
+    async def versions(runner, ns, rids, *kind):
         read.extend(rids)
-        return await real(runner, ns, rids)
+        return await real(runner, ns, rids, *kind)
 
     monkeypatch.setattr(_ops, "_relation_versions", versions)
     done = run(g.maintenance.prune(orphaned=True, dry_run=False))
@@ -718,3 +718,29 @@ def test_prune_max_delete_fails_an_apply_past_the_limit_and_deletes_nothing(tmp_
     assert kuzu_main(tmp_path, *argv) == 1
     assert capsys.readouterr().err.startswith("error[delete_limit]: prune would delete 1 entities")
     assert kuzu_main(tmp_path, "entity", "get", "t:a") == 0
+
+
+def test_decay_and_prune_plans_name_each_item_and_print_short_text():
+    from selfgraph._human import summary
+    from selfgraph.runtime import to_jsonable
+
+    g = employment_graph("mt_plan", contradiction="supersede")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2000-01-01"))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2001-01-01"))
+    decay = run(g.maintenance.decay())
+    assert decay.entity_details["person:ann"].model_dump() == {"type": "Person", "name": "Ann"}
+    ends = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    assert {k: v.model_dump() for k, v in decay.relation_details.items()} == {globex.id: ends}
+    lines = summary(to_jsonable(decay)).splitlines()
+    assert lines[0].endswith("half life 30 days: 3 entities, 1 relation scored")
+    assert lines[-1].endswith(f"  {globex.id}  person:ann -[WORKS_AT]-> company:globex")
+    retired = run(g.maintenance.prune(retired_before=datetime.now(timezone.utc)))
+    assert retired.relation_details[acme.id].matched == ["retired_before"]
+    plan = run(g.maintenance.prune(older_than=datetime.now(timezone.utc)))
+    assert {k: v.matched for k, v in plan.entity_details.items()} == dict.fromkeys(plan.entity_ids, ["older_than"])
+    assert plan.entity_details["company:acme"].name == "Acme"
+    assert plan.relation_details[globex.id].model_dump() == {**ends, "matched": ["endpoint"]}
+    lines = summary(to_jsonable(plan)).splitlines()
+    assert lines[0] == "prune would remove 3 entities, 2 relations"
+    assert "- company:acme  Acme  (Company)  [older_than]" in lines
+    assert f"- {globex.id}  person:ann -[WORKS_AT]-> company:globex  [endpoint]" in lines

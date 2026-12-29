@@ -92,6 +92,7 @@ def test_namespaces_pages_the_edge_count_on_a_server_that_times_out_a_full_edge_
         "Entity": ["a", "b", "a", "a", "b", "a", "a"],
         "Source": ["c", "a"],
         "DecisionTrace": [],
+        "Chunk": [],
     }
     edges = [
         ("a", 8, "Entity", "Entity", True),
@@ -125,4 +126,5 @@ def test_namespaces_pages_the_edge_count_on_a_server_that_times_out_a_full_edge_
             await store.close()
 
     listed = asyncio.run(go())
-    assert [(n.namespace, n.entities, n.relations) for n in listed] == [("a", 5, 3), ("b", 2, 1), ("c", 0, 0)]
+    counts = [(n.namespace, n.entities, n.relations, n.relation_history, n.sources) for n in listed]
+    assert counts == [("a", 5, 3, 1, 1), ("b", 2, 1, 0, 0), ("c", 0, 0, 0, 1)]

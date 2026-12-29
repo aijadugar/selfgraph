@@ -6,6 +6,7 @@ from helpers import make_store
 from selfgraph import Schema, SelfGraph, ValidationError
 from selfgraph.errors import HINTS
 from selfgraph.ids import entity_id, normalize_rel_type
+from selfgraph.terms import _IRREGULAR, stem
 
 
 def test_306_schema_rejects_empty_normalized_relation_types():
@@ -46,6 +47,17 @@ def test_1531_from_tables_ignores_type_words_inside_quoted_values():
     columns = [{"name": f"c{i}", "type": sql_type} for i, sql_type in enumerate(types)]
     schema = Schema.from_tables([{"name": "orders", "columns": columns}])
     assert [prop.type for prop in schema.entities[0].properties] == list(types.values())
+
+
+def test_2004_from_tables_names_irregular_plurals_in_the_singular():
+    tables = [{"name": name} for name in ("People", "children", "app.indices", "matrices", "orders")]
+    assert [e.name for e in Schema.from_tables(tables).entities] == ["Person", "Child", "Index", "Matrix", "Order"]
+
+
+def test_every_form_of_an_irregular_plural_has_one_stem():
+    for plural, singular in _IRREGULAR.items():
+        words = [plural, f"{plural}s", singular, f"{singular}s"]
+        assert {word: stem(word) for word in words} == dict.fromkeys(words, singular)
 
 
 def test_1606_from_tables_reads_type_names_as_whole_words():
@@ -160,3 +172,11 @@ def test_656_from_tables_rejects_an_ambiguous_short_reference():
     with pytest.raises(ValidationError) as exc:
         Schema.from_tables([{"name": "orders", "columns": [{"name": "customer_id", "references": "customers"}]}])
     assert str(exc.value) == "tables[0].columns[0].references: unknown table 'customers'"
+
+
+def test_from_tables_leaves_out_a_synonym_of_only_stopwords():
+    schema = Schema.from_tables([{"name": n, "columns": [{"name": "id"}]} for n in ("it", "the_orders")])
+    assert [(e.name, e.synonyms, e.mappings[0].table) for e in schema.entities] == [
+        ("It", [], "it"),
+        ("TheOrder", ["the orders", "the order"], "the_orders"),
+    ]

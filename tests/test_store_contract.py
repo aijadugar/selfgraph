@@ -42,3 +42,22 @@ def test_a_store_that_breaks_the_contract_fails_it():
     broken = store_contract(lambda: Forgetful(":memory:"))
     with pytest.raises(AssertionError):
         broken["deletes_remove_only_the_named_nodes"]()
+
+
+def test_a_store_that_stays_open_after_close_fails_the_contract():
+    from selfgraph.stores.sqlite import SQLiteStore
+
+    class StaysOpen(SQLiteStore):
+        async def close(self):
+            return None
+
+    with pytest.raises(AssertionError, match="store_closed"):
+        store_contract(lambda: StaysOpen(":memory:"))["a_closed_store_refuses_calls"]()
+
+
+def test_a_store_without_close_passes_the_closed_store_case():
+    class NoClose:
+        async def initialize(self):
+            return None
+
+    store_contract(NoClose)["a_closed_store_refuses_calls"]()

@@ -88,7 +88,7 @@ import { LadybugStore } from "./stores/ladybug.js";
 import { LocalHydraDBStore } from "./stores/localHydradb.js";
 import { PgHydraDBStore } from "./stores/pgHydradb.js";
 import { SQLiteStore } from "./stores/sqlite.js";
-import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
+import { clamp, type Level, PRESETS, requireLevel, requireTier } from "./tiers.js";
 import {
   checkOptions,
   didYouMean,
@@ -122,12 +122,15 @@ export interface GraphSettings {
   llm_timeout: number | string | null;
   llm_concurrency: number | string | null;
   llm_max_tokens: number | string | null;
+  llm_max_retries: number | string | null;
+  llm_requests_per_minute: number | string | null;
   schema: string | Schema | ParsedSchema | null;
   instructions: string | ExtractionInstructions | null;
   prompts: string | ExtractionPrompts | null;
   schema_mode: string | null;
   resolver: string | null;
   contradiction: string | null;
+  extraction: string | null;
   level: string | null;
   max_tier: string | null;
   read_only: boolean | string | null;
@@ -159,12 +162,15 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   llm_timeout: null,
   llm_concurrency: null,
   llm_max_tokens: null,
+  llm_max_retries: null,
+  llm_requests_per_minute: null,
   schema: null,
   instructions: null,
   prompts: null,
   schema_mode: null,
   resolver: null,
   contradiction: null,
+  extraction: null,
   level: null,
   max_tier: null,
   read_only: null,
@@ -882,7 +888,7 @@ async function candidateNames(store: GraphStore, ns: string, literals: readonly 
  */
 async function noteCatalog(
   graph: SelfGraph,
-  catalog: ((ns: string) => Promise<[string[], string[]]>) | undefined,
+  catalog: ((ns: string) => Promise<[Map<string, number>, Map<string, number>]>) | undefined,
   ns: string,
   at: AsOf | null,
   literals: readonly string[],
@@ -890,8 +896,8 @@ async function noteCatalog(
   if (catalog && at === null) {
     const [types, relations] = await catalog.call(graph.store, ns);
     return {
-      entityTypes: [...types].sort(comparePy),
-      storedTypes: [...relations].sort(comparePy),
+      entityTypes: [...types.keys()].sort(comparePy),
+      storedTypes: [...relations.keys()].sort(comparePy),
       names: await candidateNames(graph.store, ns, literals),
     };
   }
@@ -918,7 +924,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
     relationEdge?: string;
     typeMatch?: string;
     typeLabel?: RegExp;
-    catalog?: (ns: string) => Promise<[string[], string[]]>;
+    catalog?: (ns: string) => Promise<[Map<string, number>, Map<string, number>]>;
   };
   const edge = store.relationEdge;
   const etypes = edge ? cypherEtypes(query) : [];
@@ -1471,12 +1477,14 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
   if (!readOnly) privateDefault(folder, "hydradb");
+  const start = startLocalSetting(settings.start_local);
   const local = new LocalHydraDBStore(
     folder,
     settings.database,
-    startLocalSetting(settings.start_local),
+    start,
     settings.tenant,
     settings.sub_tenant,
+    !readOnly || start !== false,
   );
   if (!settings.store && !readOnly) {
     const opened = local.initialize.bind(local);
@@ -1640,15 +1648,18 @@ export function toolsSetting(value: string | null): string {
  * @param field (string): the setting's name for the error.
  * @return (number | null): the integer, or null when unset.
  */
-function positiveInteger(value: number | string | null, field: string): number | null {
+function positiveInteger(value: number | string | null, field: string, least = 1): number | null {
   if (value === null || value === "") return null;
   const text = typeof value === "string" ? pyStrip(value) : value;
   const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
-    throw new ValidationError(`${field} must be a positive integer, got ${pyRepr(value)}`, {
-      code: "invalid_setting",
-      field,
-    });
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < least) {
+    throw new ValidationError(
+      `${field} must be a ${least ? "positive" : "non-negative"} integer, got ${pyRepr(value)}`,
+      {
+        code: "invalid_setting",
+        field,
+      },
+    );
   }
   return n;
 }
@@ -1671,6 +1682,26 @@ export function llmConcurrency(value: number | string | null): number {
  */
 export function llmMaxTokens(value: number | string | null): number | null {
   return positiveInteger(value, "llm_max_tokens");
+}
+
+/**
+ * Parse the LLM max_retries setting: how many times a failed call is retried, a non-negative integer, default 3.
+ *
+ * @param value (number | string | null): the setting, or null for the default.
+ * @return (number): the number of retries.
+ */
+export function llmMaxRetries(value: number | string | null): number {
+  return positiveInteger(value, "llm_max_retries", 0) ?? LLM_DEFAULTS.max_retries;
+}
+
+/**
+ * Parse the LLM requests_per_minute setting: the most requests to start in a minute, a positive integer.
+ *
+ * @param value (number | string | null): the setting, or null when unset.
+ * @return (number | null): the limit, or null for no limit.
+ */
+export function llmRequestsPerMinute(value: number | string | null): number | null {
+  return positiveInteger(value, "llm_requests_per_minute");
 }
 
 /**
@@ -1715,6 +1746,8 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
   const timeout = llmTimeout(settings.llm_timeout);
   const concurrency = llmConcurrency(settings.llm_concurrency);
   const max_tokens = llmMaxTokens(settings.llm_max_tokens);
+  const max_retries = llmMaxRetries(settings.llm_max_retries);
+  const requests_per_minute = llmRequestsPerMinute(settings.llm_requests_per_minute);
   try {
     return LLMConfig.parse({
       provider,
@@ -1724,6 +1757,8 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
       timeout,
       concurrency,
       max_tokens,
+      max_retries,
+      requests_per_minute,
     });
   } catch (exc) {
     if (exc instanceof ValidationError && exc.field) {
@@ -1775,6 +1810,29 @@ export function reporting(settings: GraphSettings): Reporting {
 }
 
 /**
+ * Copy every namespace of one store, history included, into another store that holds none of those namespaces.
+ *
+ * Each namespace goes through exportSnapshot and importSnapshot. A failure removes the rows already copied that nothing changed since. Both stores are closed afterwards unless an open SelfGraph still holds them.
+ *
+ * @param source (GraphStore): the store to copy from.
+ * @param target (GraphStore): the store to copy into; a namespace it already holds data in fails before anything is written.
+ * @return (Promise<Record<string, unknown>[]>): the namespace and the nodes and edges written, for each namespace copied.
+ */
+export async function migrate(source: GraphStore, target: GraphStore): Promise<Record<string, unknown>[]> {
+  const { copyGraph } = await import("./copyGraph.js");
+  return copyGraph(
+    source,
+    target,
+    target.constructor.name,
+    "drop each there first, or copy into another store",
+    undefined,
+    true,
+    {},
+    false,
+  );
+}
+
+/**
  * Validate every setting, naming the SELFGRAPH_* variable a bad value came from.
  *
  * @param settings (GraphSettings): the resolved settings.
@@ -1809,9 +1867,12 @@ function checkEachSetting(settings: GraphSettings): GraphSettings {
   requireLevel("max_tier", settings.max_tier || "max");
   if (settings.contradiction != null) requireContradictionMode(settings.contradiction);
   if (settings.resolver != null) requireResolver(settings.resolver);
+  if (settings.extraction != null) requireTier("extraction", settings.extraction);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
   llmMaxTokens(settings.llm_max_tokens);
+  llmMaxRetries(settings.llm_max_retries);
+  llmRequestsPerMinute(settings.llm_requests_per_minute);
   sqliteBusyTimeout(settings.sqlite_busy_timeout);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
@@ -1837,6 +1898,9 @@ function checkEachSetting(settings: GraphSettings): GraphSettings {
     }
     if (clamp("contradiction", settings.contradiction || preset.contradiction, cap) === "llm") {
       throw needsLlm("contradiction 'llm'");
+    }
+    if (settings.extraction != null && clamp("extraction", settings.extraction, cap) === "llm") {
+      throw needsLlm("extraction 'llm'");
     }
   }
   const schema = namingVariable(

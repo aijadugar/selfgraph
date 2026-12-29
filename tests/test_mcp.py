@@ -89,6 +89,20 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
         assert run(srv.list_namespaces())["active"] == first
 
 
+@needs_mcp
+def test_the_extraction_tier_is_known_before_the_first_write(server):
+    ready = run(server.call_tool("check_readiness", {})).structured_content
+    assert (ready["ready"], ready["tiers"]["extraction"] in ("regex", "spacy")) == (False, True)
+    [tool] = [t for t in run(server.list_tools()) if t.name == "check_readiness"]
+    assert "tiers.extraction is not llm" in tool.description
+    told = (
+        "Before the first insert_text, read tiers.extraction from check_readiness; when it is not llm, pass facts on "
+        "every insert_text."
+    )
+    assert server.instructions.endswith(told)
+    assert "insert_text" not in srv.READ_ONLY_INSTRUCTIONS
+
+
 def test_use_namespace_leaves_the_namespace_of_the_worktree(tmp_path, monkeypatch):
     (tmp_path / "repo/.git").mkdir(parents=True)
     monkeypatch.chdir(tmp_path / "repo")
@@ -430,7 +444,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 63
+    assert len(names) == len(TOOL_NAMES) == 69
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -753,8 +767,9 @@ def test_1317_insert_facts_schema_is_typed_and_takes_endpoints_by_type_and_name(
     bare = {"from_entity": "Ann", "type": "WORKS_AT", "to_entity": "Acme"}
     failure = tool_failure(server, "insert_facts", {"facts": {"relations": [bare]}})
     assert failure["error"] == (
-        "relation endpoints not found (from='Ann', to='Acme'); endpoints must be entity ids ('type:name') or "
-        "{type, name} objects naming an entity in these facts or already in the graph"
+        "unknown references (relations[0].from_entity='Ann', relations[0].to_entity='Acme'); entity references must "
+        "be entity ids ('type:name') or {type, name} objects naming an entity in these facts or already in the graph, "
+        "and placeholders stores a placeholder for each missing entity instead"
     )
 
 
@@ -1070,8 +1085,11 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     sdk = run(srv._state.graph.retrieve("A", budget_tokens=50))
     result = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50}))
     assert json.loads(result.content[0].text) == result.structured_content
-    assert list(result.structured_content) == ["query", "strategy", "seeds", "context", "tiers"]
-    assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
+    keys = ["query", "strategy", "seeds", "context", "tiers", "context_tokens", "omitted_records"]
+    assert list(result.structured_content) == keys
+    assert result.structured_content["seeds"] == [
+        {"id": s.id, "score": s.score, "matched": s.matched} for s in sdk.seeds
+    ]
     assert result.structured_content["context"] == sdk.context
     diagram = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "format": "mermaid"}))
     assert "diagram" in diagram.structured_content and "subgraph" not in diagram.structured_content
@@ -1282,3 +1300,15 @@ def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unles
     assert again["counts"]["relations"] == 0 and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
     forced = run(server.call_tool("insert_text", {**args, "force": True})).structured_content
     assert forced["counts"]["relations"]
+
+
+def test_bulk_tools_update_and_delete_several_items():
+    with mcp_session(prefix="bulk"):
+        run(srv.insert_facts(AB_FACTS))
+        updated = run(srv.update_entities([{"id": "t:a", "aliases": ["Ay"]}, {"id": "t:b", "aliases": ["Bee"]}]))
+        assert [e["aliases"] for e in updated] == [["Ay"], ["Bee"]]
+        relations = run(srv.update_relations([{"id": "relation:ab", "set_properties": {"since": 2020}}]))
+        assert relations[0]["properties"]["since"] == 2020
+        assert run(srv.delete_relations(["relation:ab"]))["deleted_relation_versions"] == 2
+        assert run(srv.delete_entities(["t:a", "t:b", "t:zz"]))["deleted_entities"] == 2
+    assert {"update_entities", "delete_entities", "update_relations", "delete_relations"} <= srv._ADMIN

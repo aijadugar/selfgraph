@@ -7,6 +7,7 @@ from typing import Any
 from typing_extensions import Unpack
 
 from .. import _ops
+from .._execution import _store_call
 from ..errors import NotFoundError
 from ..ids import _canonical_id, preference_key
 from ..models import (
@@ -46,7 +47,7 @@ class Preferences(Resource):
 
         The preference retires its current opposite stance on the same subject, key, and value with a
         "preference_superseded" warning, and gets a "preference_value_changed" warning when the subject's key holds
-        other values with the same stance. Use content.upsert_facts for idempotent upserts.
+        other values with the same stance. Use insert.facts for idempotent upserts.
 
         @param options (Any): extra option names to reject.
         @return (Preference): the created preference.
@@ -79,6 +80,7 @@ class Preferences(Resource):
         log_schema_warnings(found)
         return pref
 
+    @_store_call
     async def get(
         self,
         id: str,
@@ -99,6 +101,7 @@ class Preferences(Resource):
         at = await self._c._read_at(as_of, known_at)
         return await _ops.get_preference(await self._c._reader(), self._c.namespace, id, at)
 
+    @_store_call
     async def list(
         self,
         subject_entity: str | None = None,
@@ -147,6 +150,7 @@ class Preferences(Resource):
         check_options("preferences.iterate", options, ["key", "stance", "limit"])
         return paginate(self.list, subject_entity=subject_entity, key=key, stance=stance, limit=limit)
 
+    @_store_call
     async def versions(self, id: str, *, newest_first: bool = True, **options: Unpack[_NoOptions]) -> list[Preference]:
         """List every version of a preference, retired ones included.
 

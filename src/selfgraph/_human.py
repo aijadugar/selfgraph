@@ -7,6 +7,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from .errors import ValidationError
+from .ids import number_text
 
 OUTPUTS = ("auto", "json", "text")
 COLORS = ("auto", "always", "never")
@@ -23,6 +24,7 @@ _STATUS_STYLES = {
 _STATUSES = ("added", "updated", "removed", "failed", "unchanged")
 _CHANGES = ("created", "updated", "unchanged")
 _RECORDS = ("entities", "relations", "preferences", "decisions")
+_LOWEST = 10
 
 
 def write_stderr(line: str) -> None:
@@ -137,9 +139,13 @@ def _sync(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
     if quiet:
         return [s["source_id"] for s in changed]
     statuses = {k: sum(s["status"] == k for s in data["sources"]) for k in _STATUSES}
-    total = _count(len(data["sources"]), "source")
+    statuses["unchanged"] += (data.get("counts") or {}).get("unchanged", 0)
+    count = sum(statuses.values())
     lines = [_changed(s["status"], s["source_id"], _diff_counts(s), color) for s in changed]
-    return [*lines, f"{total}: {_tally(statuses, _STATUSES, color)}" if data["sources"] else total]
+    return [
+        *lines,
+        f"{_count(count, 'source')}: {_tally(statuses, _STATUSES, color)}" if count else _count(0, "source"),
+    ]
 
 
 def _code(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
@@ -172,17 +178,25 @@ def _readiness(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
     return [head, *(f"lint {issue['code']}: {issue['count']}" for issue in data.get("lint") or [])]
 
 
+def _doctor(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a doctor report: one line per check with its fix below; quiet lists only the checks that failed."""
+    lines = []
+    for row in data["checks"]:
+        if quiet and row["status"] != "fail":
+            continue
+        status = paint(row["status"].ljust(4), {"ok": "green", "warn": "yellow", "fail": "red"}[row["status"]], color)
+        lines += [f"{status}  {row['name']}: {row['detail']}", *([f"      fix: {row['fix']}"] if row["fix"] else [])]
+    return lines
+
+
 def _changes(items: list[dict[str, Any]], at: str) -> dict[str, int]:
-    """Count the records an insert created, updated, and left unchanged, from their timestamps."""
+    """Count the records created, updated, and left unchanged, from their timestamps when a merge set no outcome."""
     counts: dict[str, int] = dict.fromkeys(_CHANGES, 0)
     for item in items:
         new = item.get("created_at") == at
-        if new and item.get("revision", 1) == 1:
-            counts["created"] += 1
-        elif new or item.get("updated_at") == at:
-            counts["updated"] += 1
-        else:
-            counts["unchanged"] += 1
+        edited = new or item.get("updated_at") == at
+        stamped = "created" if new and item.get("revision", 1) == 1 else "updated" if edited else "unchanged"
+        counts[item.get("outcome") or stamped] += 1
     return counts
 
 
@@ -199,6 +213,57 @@ def _insert(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
         lines.append(f"held: {_count(len(data['held']), 'fact')} whose quote failed the check")
     retired = (data.get("source_diff") or {}).get("retired") or []
     return lines + ([f"retired: {_count(len(retired), 'relation')}"] if retired else [])
+
+
+def _plan_item(item_id: str, detail: dict[str, Any] | None, color: bool) -> str:
+    """One entity or relation of a maintenance plan: its id, then its name and type or its endpoints and type."""
+    if detail is None:
+        return paint(item_id, "cyan", color)
+    if "from_entity" in detail:
+        return f"{paint(item_id, 'cyan', color)}  {detail['from_entity']} -[{detail['type']}]-> {detail['to_entity']}"
+    return f"{paint(item_id, 'cyan', color)}  {detail['name']}  ({detail['type']})"
+
+
+def _decay(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a decay result: the counts scored and written, then the lowest scored entities and relations."""
+    entities, relations = data["entities"], data["relations"]
+    head = f"decay as of {data['now']}, half life {number_text(data['half_life_days'])} days: "
+    head += f"{_count(len(entities), 'entity')}, {_count(len(relations), 'relation')} scored"
+    if not data["dry_run"]:
+        head += f", {data['updated_entities']} entity and {data['updated_relations']} relation scores written"
+    lines = [head]
+    if quiet:
+        return lines
+    for key, noun in (("entities", "entity"), ("relations", "relation")):
+        scores, details = data[key], data.get(f"{noun}_details") or {}
+        lowest = sorted(scores, key=lambda i: (scores[i], i))[:_LOWEST]
+        if lowest:
+            lines.append(f"lowest {key}:")
+        lines += [f"  {_score(scores[i])}  {_plan_item(i, details.get(i), color)}" for i in lowest]
+    return lines
+
+
+def _prune(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a prune result: what it removes or would remove and why, then what it keeps and trims."""
+    entities, relations = data["entity_ids"], data["relation_ids"]
+    if quiet:
+        return [*entities, *relations]
+    verb = "would remove" if data["dry_run"] else "removed"
+    lines = [f"prune {verb} {_count(len(entities), 'entity')}, {_count(len(relations), 'relation')}"]
+    for key, ids in (("entity_details", entities), ("relation_details", relations)):
+        details = data.get(key) or {}
+        for i in ids:
+            matched = (details.get(i) or {}).get("matched")
+            tail = f"  [{', '.join(matched)}]" if matched else ""
+            lines.append(f"- {_plan_item(i, details.get(i), color)}{tail}")
+    kept = (
+        (len(data["certified"]), "certified relation", "kept"),
+        (len(data["decision_steps"]), "decision step relation", "kept"),
+        (len(data["merge_ids"]), "merge record", "lost"),
+        (len(data["retired_versions"]), "relation", "trimmed"),
+    )
+    lines += [f"{_count(n, noun)} {done}" for n, noun, done in kept if n]
+    return lines + ([f"note: {data['note']}"] if data.get("note") else [])
 
 
 def _records(data: object, quiet: bool, color: bool) -> list[str] | None:
@@ -226,8 +291,14 @@ def summary(data: object, *, verbose: int = 0, quiet: bool = False, color: bool 
         lines = _code(data, quiet, color)
     elif isinstance(data, dict) and "ready" in data and "reachable" in data:
         lines = _readiness(data, quiet, color)
+    elif isinstance(data, dict) and set(data) == {"ok", "checks"}:
+        lines = _doctor(data, quiet, color)
     elif isinstance(data, dict) and "source_version" in data and isinstance(data.get("entities"), list):
         lines = _insert(data, quiet, color)
+    elif isinstance(data, dict) and "half_life_days" in data and isinstance(data.get("entities"), dict):
+        lines = _decay(data, quiet, color)
+    elif isinstance(data, dict) and "entity_ids" in data and "retired_versions" in data:
+        lines = _prune(data, quiet, color)
     else:
         lines = _records(data, quiet, color)
     if lines is None:

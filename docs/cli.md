@@ -61,6 +61,8 @@ When both forms come from the same place, `--llm-api-key-env` wins.
 | `--llm-timeout` | Seconds to wait for each LLM call, default 120. A positive decimal or exponent number in ASCII digits, such as `30`, `1.5`, or `1e1`; no underscores, no `0x` prefix. |
 | `--llm-concurrency` | Chunks `insert text` extracts at once, default 4, each running four LLM calls. A positive integer in ASCII digits, at most 9007199254740991. Results merge in chunk order. |
 | `--llm-max-tokens` | Most output tokens each LLM call may use, default 8192. A positive integer in ASCII digits, at most 9007199254740991. |
+| `--llm-max-retries` | Times to retry a failed LLM call, default 3. A non-negative integer in ASCII digits. |
+| `--llm-requests-per-minute` | Most LLM requests to start in a minute, default no limit. A positive integer in ASCII digits. |
 | `--schema` | A [schema](schema.md) JSON file applied to every insert and stored for the namespace, or inline JSON when the value starts with `{`. Without it, the namespace's stored schema applies. |
 | `--instructions`, `--prompts` | Extraction instructions and prompt templates, as a JSON file or inline JSON ([custom prompts](inserting.md#custom-prompts)). |
 | `--schema-mode` | `warn` (default), `strict`, or `off`. |
@@ -68,6 +70,7 @@ When both forms come from the same place, `--llm-api-key-env` wins.
 | `--max-tier` | A cost cap no capability climbs past: `light`, `balanced`, or `max` (default). |
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
+| `--extraction` | Text extraction: `off`, `regex`, `spacy`, or `llm`. Default: by level. See [tiers](tiers.md). |
 | `--redact` | Mask secrets and `<private>` blocks in inserted and synced text before it is stored or sent to the LLM: `true` (default), `false`, or a JSON list of extra regular expressions ([redacting secrets](inserting.md#redacting-secrets)). `SELFGRAPH_REDACT` takes the same values; an empty one keeps the default. |
 | `--start-local`, `--no-start-local` | Start this project's [local HydraDB node](backends.md#the-local-hydradb-node) with `graph-node` or Docker when the store is HydraDB with no `--uri` and no node answers, with one line on stderr. On by default. `SELFGRAPH_START_LOCAL` takes the same words as `SELFGRAPH_READ_ONLY`, or `volume` to keep a new store in a Docker volume ([details](backends.md#the-local-hydradb-node)). |
 | `--sqlite-busy-timeout` | Seconds a SQLite statement waits for another writer's lock before `write_conflict`, default 5. A non-negative decimal or exponent number in ASCII digits, such as `30`, `1.5`, or `1e1`; 0 waits not at all. Only the SQLite store reads it ([SQLite](backends.md#sqlite)). |
@@ -136,6 +139,8 @@ Text mode summarizes these results, the same way in both CLIs:
 | `sync` and `code commits` | One line per changed source, such as `added notes.md (2 added, 0 kept, 0 retired)`, then a total such as `3 sources: 1 added, 2 unchanged`. |
 | `code index` | One line per changed file, then a total with the file statuses, skipped files, entities, and relations. |
 | `readiness` | `ready:` with the namespace, store, and counts, or `not ready:` with why, then one `lint CODE: COUNT` line per lint issue. |
+| `maintenance decay` | `decay as of NOW, half life N days: ...` with the counts scored and written, then the ten lowest scored entities and relations: score, id, and name and type or endpoints. With `-q`, the first line alone. |
+| `maintenance prune` | `prune would remove N entities, M relations` (`removed` once applied), one `- ID ...  [CRITERIA]` line per item, then the certified and decision step relations kept, merge records lost, and relations trimmed, and any note. |
 | An entity, a relation, or a list or page of them | One line each: `ID  NAME  (TYPE)` or `ID  FROM -[TYPE]-> TO`, then `next cursor: ...` when there is one. |
 
 Any other result, and every result in `json` mode, prints the JSON. Errors print
@@ -178,16 +183,17 @@ last line break.
 |---------|------|
 | `init` | Checks the connection, creates the store's indexes or constraints where the backend has them, and prints the store and namespace in use. |
 | `version` | Prints the installed version as JSON. `--version` or `-V` prints it bare. |
+| `doctor` | Checks the version, settings, extras, store, and agent configs, each with a fix, and writes nothing. Exits 1 when a check fails. See [`doctor`](#doctor). |
 | `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags, or over streamable HTTP with `--transport http`, `--host`, `--port`, `--token`, `--token-file`, `--allowed-host`, and `--access-log` ([over HTTP](mcp.md#over-http)). `--tools` picks the [tool profile](mcp.md#tool-profiles), `--read-only` serves only its read tools, `--pin-namespace` keeps it in one namespace, and `--allow-remote-code` lets `index_code` fetch remote git URLs. |
 | `studio` | Opens [Studio](studio.md), a web app on `127.0.0.1` to browse and repair the graph, with `--port`, `--no-open`, and `--read-only`. Needs the `mcp` extra; Python only. |
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
 | `analyze` | Indexes this folder's code and docs, sets up an agent, and prints a first query. See [`analyze`](#analyze). |
-| `schema codegen FILE` | Emits [typed models](schema.md#generating-typed-models) in the CLI's SDK language. `-` reads schema JSON from stdin. |
+| `schema codegen FILE [--check OUT]` | Emits [typed models](schema.md#generating-typed-models) in the CLI's SDK language. `-` reads schema JSON from stdin. `--check OUT` prints nothing and fails when `OUT` is not what it would emit. |
 | `schema from-tables FILE` | Drafts schema JSON from table metadata, reading no rows and opening no connection. `-` reads stdin. |
 | `schema` | Prints the active schema, `--schema` or else the namespace's stored one, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export-and-import), and `schema import --from ossie FILE` reads one. `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, `--counts`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
 | `readiness` | Prints whether the store is reachable and the namespace holds data, with counts (also by entity and relation type) and lint ([readiness](trust.md#readiness)). Exits 1 when not ready. |
-| `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
-| `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
+| `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its counts of entities, current relations and preferences, their retired versions (`relation_history`, `preference_history`), decisions, sources, and passages. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
+| `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, and then the question may be left out, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault and prints the directory, the number of notes written, the number of stale notes removed, and the edited stale notes kept ([Export to Obsidian](retrieval.md#export-to-obsidian)). It refuses a non-empty `DIR` unless `--force` is given. |
 | `export mermaid [FILE]`, `export dot [FILE]` | Writes a bounded namespace diagram, or a subgraph selected by `--type` and `--depth` or `--query`, to `FILE` or stdout. `--max-nodes` caps graph size (default 200). |
 | `view --out FILE` | Writes a self-contained HTML graph view that runs offline. `--query` or `--entity` selects a subgraph; `--as-of` and `--known-at` select a historical read. Click a record to inspect its properties, marks, evidence quotes, source ids, and timestamps. `--max-nodes` caps graph size (default 200). |
@@ -202,14 +208,16 @@ last line break.
 | `search` | Prints the ranked entities and passages for a query as JSON. See [`search`](#search). |
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
 | `upsert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. `--chunking markdown` splits it on [headings](inserting.md#markdown), and `--chunk-size` and `--chunk-overlap` set the [chunk size](inserting.md#chunk-size). `--facts FILE` stores the facts in that JSON file with the text instead of extracting ([facts with their text](inserting.md#facts-with-their-text)); `--no-restate` with `--replace-source` finishes a version written over several calls. `--force` extracts text that `--source-id` already holds [again](inserting.md#inserting-the-same-text-again). |
-| `upsert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. `insert text` and `insert facts` still work as compatibility aliases. |
+| `upsert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. `--replace-source` makes the facts [replace](inserting.md#from-facts) what `--source-id` stated before. `--jsonl` reads one facts object per line and writes `--batch-size` lines per call, 100 by default ([batch size](inserting.md#batch-size)). `insert text` and `insert facts` still work as compatibility aliases. |
 | `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. Without `--watch`, exits 1 when a source failed. See [`sync`](#sync). |
 | `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
 | `code commits [DIR...]` | Records the commits of git folders as sources linked to the code they change. See [`code commits`](#code-commits). |
 | `code hook install [DIR...]` | Writes git hooks that index the code again after each commit, merge, and checkout. See [`code hook install`](#code-hook-install). |
 | `code impact ID` | Follows calls from a code entity, or with `--diff [RANGE]` from what a git range changes, transitively. See [`code impact`](#code-impact). |
-| `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `retype ID TYPE`, `update`, `delete`. `list --placeholder` lists only placeholders. |
-| `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME [--note TEXT]`, `uncertify`, `delete`. |
+| `code unused` | Lists the functions and methods nothing calls, constructs, or references. See [`code unused`](#code-unused). |
+| `code endpoints ID` | Lists the endpoints whose handlers reach a code entity. See [`code endpoints`](#code-endpoints). |
+| `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `retype ID TYPE`, `update`, `update-many FILE`, `delete`, `delete-many ID...`. `list --placeholder` lists only placeholders. See [listing](#listing) and [bulk updates and deletes](#bulk-updates-and-deletes). |
+| `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `update-many FILE`, `certify ID --by NAME [--note TEXT]`, `uncertify`, `delete`, `delete-many ID...`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `source` | `list`, `get ID`, `check ID FILE`, `retire ID [--at TIME]`, `erase ID --yes` ([Sources](resources.md#sources)). `erase` needs `--yes`, or `--dry-run` to print what it would delete and write nothing. `check` compares the stored evidence quotes with the text in `FILE`, or `-` for stdin, and prints the ones that drifted. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
@@ -245,9 +253,55 @@ also goes to stderr as `selfgraph: CODE: message`. An LLM insert of more than on
 chunk prints `selfgraph: extracting chunk N/M` on stderr. Hints name CLI flags
 rather than library settings ([errors](errors.md#messages)).
 
+### `doctor`
+
+`doctor` prints `ok` and `checks`. Each check has a `name`, a `status` (`ok`, `warn`, or `fail`), a `detail`,
+and a `fix`, the next command or change, or `null`. It still runs when a setting is not valid, takes the
+[connection flags](#connection-flags), and starts no local node. `-q` prints only the checks that failed.
+
+| Check | What it looks at |
+|-------|------------------|
+| `version` | The selfgraph version and the Python or Node that runs it. |
+| `settings` | Every flag and `SELFGRAPH_*` variable is valid, and no variable is misspelt. |
+| `extras` | Which optional packages are installed. Warns when the configured LLM lacks its package, and in Python when `mcp` is missing. |
+| `store` | The store opens read-only and answers one read. A store file not created yet, a local node that is not running but can be started, and a file another process holds are warnings; a missing store package is a failure. Left out when a setting is not valid. |
+| `writable` | The process may write the SQLite, Kuzu, or Ladybug file and its folder. Warns when `SELFGRAPH_READ_ONLY` is on. A server store has no such check, since only a write can tell. |
+| `agents` | One row per agent config with a `selfgraph` entry, with the state of each file as [`install --check`](#install) reports it. A config that does not parse fails, and so does an entry with no `command` or URL. |
+
+### Listing
+
+The `list` commands take these flags, and print one page as `{items, next_cursor}`
+with no total:
+
+| Command | Filters |
+|---------|---------|
+| `entity list` | `--type`, `--name` (exact, case-sensitive), `--placeholder` |
+| `relation list` | `--from`, `--type`, `--to`, `--certified` or `--no-certified`, `--include-invalidated`, `--as-of`, `--known-at`, `--valid-from`, `--valid-to`, `--valid-mode` |
+| `preference list` | `SUBJECT` (optional entity id), `--key`, `--stance` |
+| `decision list` | `--actor`, `--status` |
+| `source list` | none |
+
+Each also takes `--limit`, the page size from 1 to 1000 (default 50), and
+`--cursor`, the `next_cursor` of the previous page with the same filters. A
+`next_cursor` of `null` marks the last page.
+
+### Bulk updates and deletes
+
+`entity update-many FILE` and `relation update-many FILE` read a JSON list from
+`FILE`, or `-` for stdin, with one object per record: its `id` and the fields
+`update` takes, as `update_many` does in the SDK ([resources](resources.md)).
+Every id is read and checked before anything is written. `entity delete-many
+ID...` and `relation delete-many ID...` delete every id given in one write, skip
+the ones not stored, and print one summed result.
+
+```bash
+echo '[{"id": "person:ann", "aliases": ["Annie"]}]' | selfgraph entity update-many -
+selfgraph relation delete-many relation:ab12 relation:cd34
+```
+
 ### `install`
 
-`install [AGENT ...] [--global] [--dry-run] [--remove] [--tools PROFILE] [--read-only] [--force]` writes the `selfgraph`
+`install [AGENT ...] [--global] [--dry-run | --check] [--remove] [--tools PROFILE] [--read-only] [--force] [--session-hook]` writes the `selfgraph`
 server entry into each agent's MCP config, and a memory block into its
 instructions file.
 
@@ -256,10 +310,12 @@ instructions file.
 | `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope; in a project with none, the one agent set up in the home folder. |
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
-| `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. A file left with nothing else is deleted, unless it is a symlink. Only the skill files install wrote are deleted, then the skill folder and `.claude/skills/` if left empty. |
+| `--check` | Print whether each file is `current`, `outdated`, `missing`, or a skill file you `edited`, then the command to run next, and write nothing. Exits 1 when a file is outdated or missing. The tool profile and any settings you added to the entry do not count as outdated. TypeScript also reports missing server packages. With `--session-hook`, the hook is checked too. Not with `--dry-run` or `--remove`. |
+| `--remove` | Delete the `selfgraph` entry, the Claude Code skill, the memory block, and the session hook, keeping the rest. A file left with nothing else is deleted, unless it is a symlink. Only the skill files install wrote are deleted, then the skill folder and `.claude/skills/` if left empty. |
 | `--tools PROFILE` | Serve `core`, `write`, `admin`, or `all`. Default: the profile a `--global` entry already has, else `core`. |
 | `--read-only` | Serve only the read tools. A `--global` entry that already is stays read-only on a rerun. |
 | `--force` | Overwrite Claude Code skill files you edited since install wrote them. Without it, a rerun keeps them. |
+| `--session-hook` | `claude` only. Also add a `SessionStart` hook to `.claude/settings.json` (`~/.claude/settings.json` with `--global`) that runs `selfgraph code index .` in the project in the background. See [session hook](#session-hook). Any other agent fails with `invalid_argument`. |
 
 Install prints one line per file, such as `claude: wrote .mcp.json`, then a reminder to
 restart the agent. It writes nothing when it fails:
@@ -282,6 +338,55 @@ install ran in, so every project opens the same file. The Claude Code skill's
 `scripts/readiness.sh` exports the entry's store, uri, database, tenant, sub-tenant, namespace, and namespace source, so it checks
 the store the server opens. A value that holds a credential is never written there; the
 script reads it from the environment it runs in.
+
+#### Session hook
+
+The [git hooks](#code-hook-install) run only on commit, merge, and checkout, so a
+`git reset --hard`, a `git stash pop`, or an uncommitted edit leaves the code graph
+stale. `selfgraph install claude --session-hook` adds one `SessionStart` hook that
+indexes the project again each time a Claude Code session starts:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "(mkdir -p ~/.selfgraph; exec >~/.selfgraph/session-hook.log 2>&1; cd \"${CLAUDE_PROJECT_DIR:-.}\" && SELFGRAPH_STORE=sqlite selfgraph code index .) </dev/null >/dev/null 2>&1 & # selfgraph session hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The index runs in the background, so the session starts at once and a failed run does
+not stop it. `~/.selfgraph/session-hook.log` holds the output of the last run, errors
+included. The hook sets the same store variables as `scripts/readiness.sh`, so it indexes
+the store the server opens. A credential or a `${VAR}` reference is never written there:
+the hook reads its variable, such as `SELFGRAPH_AUTH`, from the environment Claude Code
+runs in. When only the server entry holds one, install refuses the hook with
+`invalid_argument` and names the variables to set. Install keeps every
+other setting and hook in the file. A rerun updates the hook in place, and
+`install --remove` takes out only this hook, found by its `# selfgraph session hook`
+ending. Without `--session-hook`, install leaves the file alone.
+
+- With `--global`, the hook runs in every project, so install refuses it with
+  `invalid_argument` when the server opens one graph everywhere: a store with a `--uri`,
+  a server store, or the `~/.selfgraph/default.kuzu` file of earlier releases. Indexing
+  one project would take the others' code out of that graph. Use a store that keeps one
+  graph per project, such as `--store sqlite` without a `--uri`, pass
+  `--namespace-from worktree`, or install in each project without `--global`.
+- The hook runs the `selfgraph` you ran install with, which needs a code grammar
+  ([code graph](code.md)). Without one, install fails with `missing_package`.
+- A Kuzu or LadybugDB file is open in one process at a time. When the MCP server has it
+  open, the run fails and the graph stays as it was; while the hook indexes, the server's
+  calls fail with [`store_locked`](errors.md#store_locked). Use SQLite or HydraDB with
+  this hook.
+- The hook is a POSIX shell command, so on Windows Claude Code needs Git Bash to run it.
 
 ### `analyze`
 
@@ -326,6 +431,10 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--k` | 20 | Seed entities. |
 | `--max-nodes` | 200 | Entity cap. |
 | `--budget-tokens` | 3000 | Context budget. |
+| `--max-passages` | 6 | Most source passages, 0 for graph records only. |
+| `--type` | | Keep only entities of this type and its subtypes, and the relations among them (repeatable). |
+| `--relation-type` | | Walk and keep only relations of this type (repeatable). |
+| `--source-id` | | Keep only the passages of this source and the facts it supports (repeatable). See [parameters](retrieval.md#parameters). |
 | `--as-of` | | Read the graph at this time. |
 | `--known-at` | | Read only what the graph held at this time. See [As the graph knew it](retrieval.md#as-the-graph-knew-it). |
 | `--valid-from`, `--valid-to`, `--valid-mode` | `overlaps` | Read over a range of event time instead. See [Over a range of event time](retrieval.md#over-a-range-of-event-time). |
@@ -343,8 +452,9 @@ the hits as JSON, best first, with no walk and no context. See
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--type` | | Keep only entities of this type and its subtypes (repeatable). |
+| `--type` | | Keep only entities of this type and its subtypes (repeatable). Passages are kept; add `--kind entity` for entities only. |
 | `--kind` | both | `entity` or `passage`. |
+| `--source-id` | | Keep only the passages of this source and the entities with evidence from it (repeatable). |
 | `--k` | 20 | Most hits. |
 | `--seeds` | by level | `bm25` or `synonyms`. |
 | `--rerank` | by level | `off` or `lexical`. |
@@ -409,7 +519,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. A leading `./` is ignored and a backslash reads as a slash, so `.\notes\*.md` means `notes/*.md`. Matching takes time linear in the path length, whatever the glob. |
-| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
+| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone or ignored, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
+| `--dry-run` | | List the sources that would be `added`, `updated`, and `removed`, and the `unchanged` count, with no LLM call and no write. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch` | | Keep polling and sync what changed, until interrupted. |
 | `--watch-interval SECONDS` | 2 seconds | Seconds between `--watch` polls; requires `--watch`. |
@@ -418,7 +529,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
 | `--chunk-size N`, `--chunk-overlap N` | 512, `min(64, N / 4)` | Tokens per chunk and tokens consecutive chunks share. Another size extracts every file again ([chunk size](inserting.md#chunk-size)). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
 
-- Hidden directories, whose names start with `.`, are skipped. A link to a file
+- Hidden directories, whose names start with `.`, are skipped. Hidden files,
+  such as `.draft.md`, are synced when a glob matches them. A link to a file
   is followed, a link or a Windows junction to a directory is not.
 - Files and directories that a `.gitignore` or `.selfgraphignore` file in `DIR`
   or below it excludes are skipped, as in [`code index`](code.md), so a
@@ -447,22 +559,31 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   and the rest of `DIR` still syncs. `--remove-missing` then retires nothing in
   that run, since the files under it cannot be checked.
 - A file that is empty, or holds only whitespace, retires its source, so the
-  relations only it stated are invalidated and it reports `removed`.
+  relations only it stated are invalidated and it reports `removed`. A new file
+  that is empty is skipped with a `source_skipped` warning.
+- Without `--remove-missing`, the sources of files synced before that are now
+  gone or ignored, such as the old path of a moved file, stay current, and
+  stderr says so once: `selfgraph: sources of files gone or now ignored stay
+  current: notes/b.md; --remove-missing retires them`.
 - Without `--watch`, it prints the sync result as JSON and each distinct warning
   once on stderr as `selfgraph: CODE: message`, like the inserts. A warning that
   more than one file gave prints once with the file count, such as
   `selfgraph: basic_extraction: 203 files: extracted without an LLM ...`, and
-  each file's insert result keeps its own copy. Each source's insert
+  each file's insert result keeps its own copy. The relations a file retired
+  print as one `fact_retired_by_source` line with their count, as in
+  `code index`; its `source_diff.retired` lists them. Each source's insert
   result is bounded as the MCP tool bounds it ([result size](mcp.md#result-size)):
-  the first 50 ids of each list, the first warnings, `counts`, and `truncated`.
-  `--full-result` prints every record instead, which can be many times the size
-  of the synced text.
+  the first 50 ids of each list, the first warnings, `counts`, and `truncated`,
+  and leaves out the `source_diff` the source itself gives. Unchanged sources
+  are only counted, in `counts.unchanged`. `--full-result` prints every record
+  instead, unchanged sources included, which can be many times the size of the
+  synced text.
 - Without `--watch`, it exits 1 after printing the result when any source
   `failed`, such as when the LLM is unreachable, even if the other sources
   synced. A `source_skipped` file does not change the exit code.
 - Before it extracts a file, it prints `selfgraph: syncing notes/a.md (3/12)` on
   stderr: the file's place among the files it read.
-- With `--watch`, it syncs once, then checks each file's modification time and
+- With `--watch`, it prints `watching notes: 12 files, every 2s`, syncs once, then checks each file's modification time and
   size every `--watch-interval` seconds and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
@@ -582,6 +703,33 @@ declarations the range changes. Give one of an id, `--diff`, or `--since`.
 | `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
 | `--at-commit SHA` | | Walk the graph as indexed at this git commit, or its nearest indexed ancestor. See [Reading at a commit](code.md#reading-at-a-commit). |
 | `--full-result` | | Print every entity and relation in full. Without it, each list is cut to its first 50 entries and each entity to its id, name, type, path, and line. |
+
+### `code unused`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code unused --skip-handlers --skip-tests
+```
+
+Runs [`graph.code.unused`](code.md#unused-functions) and prints the result as
+JSON: each function with its `unresolved_calls`, and `truncated`.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--skip-handlers` | | Leave out route handlers. |
+| `--skip-tests` | | Leave out test code. |
+| `--skip-exported` | | Leave out what code outside its file or package can use. See [What counts as exported](code.md#what-counts-as-exported). |
+| `--limit N` | 500 | Most functions to print. |
+
+### `code endpoints`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code endpoints function:src/db.py:connect
+```
+
+Runs [`graph.code.endpoints`](code.md#endpoints-that-reach-a-symbol) and prints
+the result as JSON: the start, each endpoint with its nearest `handler` and
+`distance`, and `truncated`. `--limit N` sets the most endpoints to print
+(default 500).
 
 ### `code commits`
 
@@ -790,7 +938,7 @@ code appears by a `hint:` line from
 | Code | Meaning |
 |------|---------|
 | `0` | Success. |
-| `1` | A check that did not pass, after printing its result: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` with `"ok": false`, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
+| `1` | A check that did not pass, after printing its result: `readiness` with `"ready": false` (the store is unreachable or the namespace is empty), `check-citations` and `doctor` with `"ok": false`, `install --check` with a file that is outdated or missing, and `sync` with a `"failed"` source. A runtime failure: a missing id (`get`, `update`, `delete`, `not_found`), a conflict (`already_exists`), a backend or connection error (`query_failed` and the other store codes), or an LLM error (`extraction_failed` and the other LLM codes). A `get` for a missing id prints the error on stderr and nothing on stdout. The library and MCP return `null` instead. |
 | `2` | Invalid input or usage, decided by the error code rather than the class: a bad flag or setting (`invalid_argument`, `unknown_key`, `invalid_setting`), a missing schema or a schema violation, a bad cursor, a missing or unreadable file (`insert facts nofile.json`, `--instructions nofile.json`), invalid JSON or `--schema`, `--instructions`, or `--prompts` content, or a malformed prompt template. `invalid_setting` is 2 even when a `StoreError` raises it, such as a `bolt://` URI that the HydraDB driver rejects. |
 | `130` | Interrupted with Ctrl-C. |
 | `141` | The reader of stdout closed early, as with `head`. |
@@ -826,14 +974,15 @@ methods (`runCypher`) and options in a trailing object
 | `entities.find(name, type=, fuzzy=, limit=)` | `entity find NAME --type T --fuzzy --limit N` | `find_entities` same names |
 | `entities.find(external_id={"crm": "42"})` | `entity find --external-id crm=42` | `find_entities` `external_id` |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |
-| `entities.merge(survivor_id, absorbed_id)` | `entity merge SURVIVOR ABSORBED` | `merge_entities` `survivor_id`, `absorbed_id` |
-| `entities.retype(id, type)` | `entity retype ID TYPE` | `retype_entity` `id`, `type` |
+| `entities.merge(survivor_id, absorbed_id, dry_run=, note=, actor=)` | `entity merge SURVIVOR ABSORBED [--dry-run] [--note] [--actor]` | `merge_entities` `survivor_id`, `absorbed_id`, `dry_run`, `note`, `actor` |
+| `entities.retype(id, type, dry_run=)` | `entity retype ID TYPE [--dry-run]` | `retype_entity` `id`, `type`, `dry_run` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
 | `relations.list(certified=)` | `relation list --certified`, `--no-certified` | `list_relations` `certified` |
 | `relations.list(as_of=, known_at=)` | `relation list --as-of --known-at` | `list_relations` `as_of`, `known_at` |
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
+| `insert.facts(..., replace_source=True)` | `insert facts --replace-source` | `insert_facts` `replace_source` |
 | `relations.update(id, set_properties=, remove_properties=, event_time=, evidence=)` | `relation update ID --set KEY=VALUE --remove KEY --event-time T --evidence JSON` | `update_relation` `set_properties`, `remove_properties`, `event_time`, `evidence` |
 | `relations.correct(id, event_time=, revision=)` | `relation correct ID --event-time T --revision N` | `correct_relation` `id`, `event_time`, `revision` |
 | `relations.end(id, at=, evidence=)` | `relation end ID --at T --evidence JSON` | `end_relation` `id`, `at`, `evidence` |
@@ -875,13 +1024,13 @@ selfgraph diff --since 2026-01-01T00:00:00Z --limit 100
 selfgraph diff --since 2026-01-01T00:00:00Z --limit 100 --cursor CURSOR
 ```
 
-One line per change, then a count of each kind:
+One line per change, then a count of each kind that has changes, or `No changes`:
 
 | Mark | Change |
 |------|--------|
 | `+` | Created entities, added relations and preferences, decisions, merges, source versions |
-| `~` | Revised relations and preferences, updated decisions |
-| `-` | Retired relations and preferences (with `invalidated_by`), undone merges |
+| `~` | Entity property edits, revised relations and preferences, updated decisions; an edit or revision ends with each changed property as `key OLD -> NEW` |
+| `-` | Retired relations and preferences (with `invalidated_by` and `reason`), undone merges |
 | `*` | Certified and uncertified relations |
 | `x` | Deleted entities and relations, with the cause |
 
@@ -893,7 +1042,8 @@ One line per change, then a count of each kind:
 | `--limit N`, `--cursor C` | Print one [page](retrieval.md#pages), then `Next cursor: CURSOR` while more follow. Keep `--since` and `--entity` the same. |
 | `--json` | Prints the typed result, with `limitations`, `limitation_codes`, and `next_cursor`. With `--timeline` it prints `since`, `until`, `events`, `limitations`, `limitation_codes`, and `next_cursor`. |
 
-Entity edits and event time corrections are not visible. See
+Entity edits other than property changes and event time corrections are not
+visible. See
 [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 `selfgraph llm enable provider/model [AGENT...] --api-key-env MY_KEY` installs the

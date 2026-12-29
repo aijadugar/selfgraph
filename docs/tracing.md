@@ -52,7 +52,7 @@ the exporter.
 | `selfgraph.neighbors` | `neighbors` | `selfgraph.entities`, `selfgraph.relations`, `selfgraph.truncated` |
 | `selfgraph.find_path` | `find_path` (`findPath`) | `selfgraph.found`, `selfgraph.steps` |
 | `selfgraph.code.index` | `code.index` | `selfgraph.files`, `selfgraph.files.added`, `.updated`, `.unchanged`, `.removed`, `selfgraph.skipped`, `selfgraph.warnings` |
-| `selfgraph.llm` | one LLM call | `selfgraph.llm.task`: `extraction`, `resolution`, or `contradiction` |
+| `selfgraph.llm` | one LLM call | `selfgraph.llm.task`: `extraction`, `resolution`, or `contradiction`; `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when the provider reports them |
 
 Every span but `selfgraph.llm` also carries `selfgraph.namespace`. The counts are
 those of the returned result. `insert.sync` runs `insert.text` for each changed

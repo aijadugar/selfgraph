@@ -12,6 +12,7 @@ const MARKERS: Record<ContextLabel, string> = {
   unsourced: " [unsourced]",
   via_hub: " (via hub)",
   reversed: " [reversed]",
+  superseded: " [superseded]",
 };
 
 /** Check the context selector. @param value (unknown): format name or renderer. @return (void): throws on invalid input. */

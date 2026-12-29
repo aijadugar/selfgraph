@@ -40,12 +40,13 @@ TypeScript are listed in the [TypeScript README](https://github.com/hydra-db/sel
 once no other open `SelfGraph` uses it. Several graphs, one per namespace, can
 share one store; it stays open until the last of them closes. A closed store
 cannot be reused, so build a new one after that ([errors](errors.md#messages)).
-`close()` waits up to 30 seconds for writes that are already running before it
-closes the store, and still closes it when the wait is cancelled. That covers
-the whole of `insert.text`, `insert.facts`, `insert.sync`, `code.index` and
-`code.commits`, extraction included, the first-use setup of the store, and the
-transaction of every other write. A write still running after that fails with
-`graph_closed` and did not finish, so run it again on a new graph. Calls made
+`close()` waits up to 30 seconds for reads and writes that are already running
+before it closes the store, and still closes it when the wait is cancelled. That
+covers every read, the whole of `insert.text`, `insert.facts`, `insert.sync`,
+`code.index` and `code.commits`, extraction included, every maintenance call, the
+first-use setup of the store, and the transaction of every other write. A read or
+write still running after that fails with `graph_closed` and did not finish, so
+run it again on a new graph. Calls made
 after `close()` starts fail with `graph_closed`, and so does any other write
 that was still in its first-use setup when `close()` started; it did not run. In
 TypeScript, an unclosed graph on a server store keeps the Node process alive
@@ -186,8 +187,10 @@ same ids and records as every other store.
 - `store.transaction()` is a SQLite transaction, so a failed insert rolls back
   as one unit. It is a store method; a graph has no `transaction()`. Write
   groups in one process run one at a time.
-- In Python, a store runs its SQLite calls on one worker thread, so a long write
-  does not block the event loop. TypeScript's `node:sqlite` is synchronous.
+- In Python, a store runs its SQLite calls on one worker thread, and a large
+  write hands the event loop a turn every 10 ms while it validates and prepares
+  its rows, so a long write does not block the event loop. TypeScript's
+  `node:sqlite` is synchronous.
   One store serves several threads that each run their own event loop. A store
   opened before `os.fork()` reopens its file in the child, and `close()` also
   works from an `atexit` handler.
@@ -198,8 +201,8 @@ same ids and records as every other store.
   could match instead of every entity. Opening a file made before the table
   existed fills it once; a read-only file without it reads every entity. An
   entity another writer changed is re-keyed by the same notes as
-  `entity_terms_v4` below before the next lookup.
-- An `entity_terms_v4` table holds the folded names, word stems, and multi-word
+  `entity_terms_v5` below before the next lookup.
+- An `entity_terms_v5` table holds the folded names, word stems, and multi-word
   phrases of each entity's name and aliases, and the first two characters of a
   name in Chinese, Japanese, Thai, Lao, Khmer, or Burmese, so a question word
   that runs a name into other words still finds it. `check_answerable` without
@@ -213,6 +216,11 @@ same ids and records as every other store.
   node table note each entity any writer adds, changes, or deletes, older
   releases included, and the next `check_answerable` updates their rows first.
   A read-only file with such notes pending reads every entity.
+- The file does not shrink after `maintenance.prune`, `drop_namespace`, or
+  `sources.erase`: SQLite keeps the freed pages and reuses them for later
+  writes. To give the space back, close every graph and process that has the
+  file open and run `sqlite3 graph.sqlite VACUUM`, or
+  `python -c "import sqlite3; sqlite3.connect('graph.sqlite').execute('VACUUM')"`.
 - It has no Cypher engine. `run_cypher` raises
   [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
 - It expands a leading `~` and creates the file's folder if needed. `:memory:`
@@ -338,7 +346,9 @@ export SELFGRAPH_DATABASE=<database>
 - Writers on every machine take turns through a write lease in the database,
   renewed every 10 seconds while a write runs. A writer whose lease lapsed or
   passed to another writer stops before its next statement with
-  [`write_conflict`](errors.md#write_conflict). Each statement commits on its
+  [`write_conflict`](errors.md#write_conflict). The server does not check the
+  lease, so a process paused for longer than the 30 second lease between that
+  check and the send still sends that statement. Each statement commits on its
   own, so a write cut off part-way can be partly applied. Run it again.
 - Taking the lease relies on the hosted engine running one `MERGE ... SET`
   statement atomically, so two writers cannot both take it. Nobody has checked
@@ -424,6 +434,24 @@ A store file that is the source file itself, such as `SELFGRAPH_STORE=sqlite`
 with no `--uri`, is refused with `invalid_argument` on `field: uri` before it
 is opened. Both SDKs' CLIs do the same.
 
+In code, `migrate(source, target)` copies every namespace of one store into
+another, with the same checks and the same cleanup on failure, and returns the
+`namespace`, `nodes`, and `edges` of each one it copied. It refuses a target
+that holds data in a namespace it would copy, and closes both stores when done
+unless an open graph still holds them:
+
+```python
+from selfgraph import Neo4jStore, SQLiteStore, migrate
+
+copied = await migrate(SQLiteStore("old.sqlite"), Neo4jStore("bolt://localhost:7687", auth=("neo4j", "secret")))
+```
+
+```ts
+import { migrate, Neo4jStore, SQLiteStore } from "@hydradb/selfgraph";
+
+const copied = await migrate(new SQLiteStore("old.sqlite"), new Neo4jStore("bolt://localhost:7687", { auth: ["neo4j", "secret"] }));
+```
+
 The [snapshot](retrieval.md#snapshot-backup-and-restore) route copies one
 namespace at a time and also works between any two stores. HydraDB, FalkorDB,
 Kuzu, and LadybugDB do not roll a failed batch back, so an import into one of
@@ -492,7 +520,8 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"), tenant="acme") 
 # TypeScript: new HydraDBStore("bolt://127.0.0.1:7687", { auth: ["neo4j", "<token>"], tenant: "acme" })
 ```
 
-For large imports, split `insert.facts` into batches and record progress after
+For large imports, split `insert.facts` into batches, starting at about 100
+entities ([batch size](inserting.md#batch-size)), and record progress after
 each successful call. If HydraDB reports a query timeout, reduce the batch
 size and check the server's query time limit. The graph's `cypher_timeout`
 applies to `run_cypher` and does not extend an insert.
@@ -605,6 +634,25 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
 | `namespace_from` | `branch`, `worktree`, or `off`, the default. See [a graph per branch or worktree](#a-graph-per-branch-or-worktree). |
 
+The other settings take the values of the [connection flag](cli.md#connection-flags)
+of the same name, with `_` for `-`, so `llm_model` is `--llm-model`:
+
+| Setting | See |
+|---------|-----|
+| `tenant`, `sub_tenant` | HydraDB only: the [tenant scope](#store-options). |
+| `llm_provider`, `llm_model`, `llm_api_key`, `llm_api_key_env`, `llm_base_url`, `llm_timeout`, `llm_concurrency`, `llm_max_tokens` | [LLM options](inserting.md#with-an-llm) and [providers](providers.md). |
+| `llm_tasks` | [Model-backed tasks](tiers.md#model-backed-tasks). |
+| `schema`, `schema_mode` | [Schema](schema.md) and its [modes](schema.md#modes). |
+| `instructions`, `prompts` | [Custom prompts](inserting.md#custom-prompts). |
+| `level`, `max_tier` | [Tiers](tiers.md) and the [cost cap](tiers.md#cost-cap). |
+| `resolver` | [Entity resolution](resolution.md). |
+| `contradiction` | [Contradictions](schema.md#contradictions). |
+| `redact` | [Redacting secrets](inserting.md#redacting-secrets). |
+| `read_only` | Opens an existing file read-only; see below. |
+| `sqlite_busy_timeout` | [SQLite](#sqlite). |
+| `telemetry`, `telemetry_url` | [Telemetry](telemetry.md). |
+| `tools`, `pin_namespace`, `allow_remote_code` | Read only by the MCP server: [tool profiles](mcp.md#tool-profiles), [pinning the namespace](mcp.md#pinning-the-namespace), and [indexing code](mcp.md#indexing-code). `connect` and `from_env` check their values and otherwise ignore them. |
+
 Each project has its own default file, the same for the CLI, the MCP server, and both SDKs:
 
 | Where you run it | File |
@@ -683,7 +731,7 @@ before writing anything.
 | A failed insert with a `source_id` | Rolls back as one unit. | Rolls back as one unit. | Retires what the source no longer states, merges the entities a fuzzy match joined, and links the new version to its source as its last writes, so a failed insert never leaves its new version as the source's only current one, and running `insert.text` or `insert.sync` again writes the text in full. |
 | A supersede write cut off by a crash | Rolls back as one unit. | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
 | A `sources.retire` or `replace_source` cut off before restore | Rolls back as one unit. | Rolls back as one unit. | Retires the source's relations before restoring displaced `max_count` relations and marks old source versions replaced last, so retrying sees what this source already retired and finishes the restore. |
-| An `entities.merge`, `entities.retype`, or `maintenance.rename_type` cut off part way | Rolls back as one unit. | Rolls back as one unit. | Writes every relation, preference, and decision at its new id before it deletes the old one, and deletes the absorbed or retyped entity last, so a cut off call loses nothing. Run the same call again to finish it: a merge record or new entity that a cut off call already wrote is read as that call, not as a conflict. |
+| An `entities.merge`, `entities.retype`, or `maintenance.rename_type` cut off part way | Rolls back as one unit. | Rolls back as one unit. | Writes every relation, preference, and decision at its new id before it deletes the old one, and deletes the absorbed or retyped entity last, so a cut off call loses nothing. Run the same call again to finish it: a merge record or new entity that a cut off call already wrote is read as that call, not as a conflict. Until it finishes, a merge or retype that would move either of its entities elsewhere raises `ValidationError` with code [`unfinished_move`](errors.md#unfinished_move), which names the call to run again. |
 | Writers in one process | Serialized per subject node. | One write at a time per file, across every store object on it. | One write at a time per store object. Kuzu and LadybugDB share one queue across every store object on the same path, FalkorDB one lease per graph, and HydraDB one lease per database ([details](#writers-in-separate-processes-on-the-auto-commit-stores)). |
 | Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | One write at a time per file. A write holds the file's write lock from its first read to its commit, so `max_count` and merges hold. A writer that waits too long for the lock raises [`write_conflict`](errors.md#write_conflict), as [SQLite](#sqlite) describes. | One writer at a time ([details](#writers-in-separate-processes-on-the-auto-commit-stores)). |
 
@@ -715,6 +763,10 @@ before.
   longer than that, so its lease may have been taken over, stops before its next
   write statement and raises [`write_conflict`](errors.md#write_conflict), which
   SelfGraph retries.
+- On both, SelfGraph checks the lease before it sends a statement and the server
+  does not check it, so a process paused between the check and the send for
+  longer than the lease (10 seconds, 30 on hosted HydraDB) can still send that
+  one statement after another writer has taken over.
 
 ## A custom backend
 

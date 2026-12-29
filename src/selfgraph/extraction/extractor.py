@@ -9,7 +9,7 @@ from datetime import datetime
 from itertools import combinations
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, PrivateAttr
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from .. import ids as _ids
@@ -27,7 +27,7 @@ from .._serde import EDGE_TYPES, preference_stance_of
 from .._tracing import traced
 from .._unicode import LETTER_CLASS, LazyPattern, lower
 from ..errors import ExtractionError, SetupError, ValidationError
-from ..llm.base import resolve_llm, summarize_error
+from ..llm.base import rate_limited, resolve_llm, summarize_error
 from ..llm.tasks import LLMTasks, check_llm_tasks, extraction_models
 from ..models import (
     LLM_CONCURRENCY,
@@ -131,6 +131,23 @@ class PreferenceOut(BaseModel):
     about_entity: str | None = Field(default=None, validation_alias=AliasChoices("about_entity", "about_name"))
     strength: float | None = None
     _evidence: EvidenceInput | None = PrivateAttr(default=None)
+
+    @field_validator("strength", mode="before")
+    @classmethod
+    def _numeric_strength(cls, value: object) -> object:
+        """Read a strength sent as a boolean or a number in text as that number, as a lax parse would.
+
+        @param value (object): the strength in the reply.
+        @return (object): the number, or the value unchanged when it is not one.
+        """
+        if isinstance(value, bool):
+            return float(value)
+        if isinstance(value, str) and value.strip().isascii():
+            try:
+                return float(value)
+            except ValueError:
+                pass
+        return value
 
     @property
     def subject_name(self) -> str:
@@ -534,6 +551,8 @@ class LLMExtractor(_WarningSink):
         gate = asyncio.Semaphore(chunks_at_once * len(kinds))
         version = None if self._source_id is None else _ids.text_version_id(self._source_id, document.text, self._sizes)
 
+        busy = []
+
         def chunk_id(chunk) -> str | None:
             return None if version is None else _ids.chunk_id(version, chunk.index)
 
@@ -555,6 +574,7 @@ class LLMExtractor(_WarningSink):
                 except (ExtractionError, SetupError):
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    busy.append(rate_limited(exc))
                     return InsertWarning(
                         code="extraction_partial_failure",
                         message=(
@@ -610,7 +630,8 @@ class LLMExtractor(_WarningSink):
         if failed and not (facts.entities or facts.relations or facts.preferences or facts.decisions):
             raise ExtractionError(
                 f"extraction failed for the whole input ({failed} of {len(tasks)} LLM calls failed); "
-                f"first: {self._warnings[0].message}"
+                f"first: {self._warnings[0].message}",
+                code="llm_rate_limited" if all(busy) else None,
             )
         log_partial_failures(self._warnings)
         if self.held_facts:

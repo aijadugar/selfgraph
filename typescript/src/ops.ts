@@ -545,13 +545,20 @@ export function insertOutcomes(result: InsertResult, had: readonly string[], sin
 /**
  * Dedup an entity's aliases after cleaning each like a name, dropping blank ones and any equal to the name.
  *
+ * Of aliases that differ only in case one is kept, the first with a capital if any, since an all-lowercase alias cannot trigger a merge.
+ *
  * @param name (string): the entity name.
  * @param items (readonly string[]): the aliases.
- * @return (string[]): the trimmed, NFC-normalized aliases, order preserved, without duplicates, blanks, or the name itself ignoring case.
+ * @return (string[]): the trimmed, NFC-normalized aliases, order preserved, without duplicates, blanks, case variants, or the name itself ignoring case.
  */
 export function aliasList(name: string, items: readonly string[]): string[] {
   const own = casefold(cleanText(name));
-  return dedupList(items.map(cleanText)).filter((a) => a && casefold(a) !== own);
+  const picked = new Map<string, string>();
+  for (const a of dedupList(items.map(cleanText))) {
+    const held = picked.get(casefold(a));
+    if (held === undefined || (held === lower(held) && a !== lower(a))) picked.set(casefold(a), a);
+  }
+  return [...picked.values()].filter((a) => a && casefold(a) !== own);
 }
 
 export const PAGE = 500;
@@ -562,6 +569,7 @@ const LIVE_SLACK = 16;
 const LIVE_PAGE = 256;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
+const KEY_READS = 4;
 const WRITE_GENERATION_SLOTS = 16;
 
 /**
@@ -775,6 +783,25 @@ export function nodeListing(
   filters: Pick<MatchNodesOptions, "equals" | "any_of">,
 ): (skip: number, limit: number) => Promise<Props[]> {
   return (skip, limit) => runner.matchNodes(ns, label, { ...filters, skip, limit });
+}
+
+/**
+ * Tell which of many ids are stored nodes of one label, a batch per query.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param label (string): the node label.
+ * @param given (Iterable<string>): the candidate ids.
+ * @return (Set<string>): the stored ones.
+ */
+async function existing(runner: Runner, ns: string, label: string, given: Iterable<string>): Promise<Set<string>> {
+  const wanted = dedupList([...given]);
+  if (!runner.nodesExist) return new Set((await nodesById(runner, ns, label, wanted)).keys());
+  const found = new Set<string>();
+  for (const batch of batches(wanted, EXISTS_BATCH)) {
+    for (const id of await runner.nodesExist(ns, label, batch)) found.add(id);
+  }
+  return found;
 }
 
 /**
@@ -1159,6 +1186,7 @@ async function planEvidence(
  * @param targets (Iterable<string>): the preference and decision ids.
  * @param evidence (readonly Evidence[]): the insert's source-level evidence.
  * @param known (Date): the write's timestamp.
+ * @param values (ReadonlyMap<string, StatedValues>): the values stated of a target, by its id.
  * @return (Promise<void>): nothing.
  */
 export async function recordEvidence(
@@ -1167,9 +1195,11 @@ export async function recordEvidence(
   targets: Iterable<string>,
   evidence: readonly Evidence[],
   known: Date,
+  values: ReadonlyMap<string, StatedValues> = new Map(),
 ): Promise<void> {
   const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
-  const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
+  const gave = items.map(([t]) => values.get(t) ?? {});
+  const [records] = await planEvidence(runner, ns, items, new Set(), { count: false, values: gave });
   await writeEvidence(runner, ns, records, known);
 }
 
@@ -1357,15 +1387,13 @@ async function prefetchEndpoints(
 }
 
 /**
- * Throw a ValidationError naming each relation endpoint that is neither in known nor in the graph.
+ * Throw a ValidationError naming each relation endpoint that is not in the graph.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param fromId (unknown): the source entity id.
  * @param toId (unknown): the destination entity id.
  * @param hint (string): the advice appended to the error.
- * @param known (Set<string>): entity ids that count as present.
- * @param missing (string[] | undefined): receives each absent endpoint instead of the error, for placeholders.
  */
 async function requireEndpoints(
   runner: Runner,
@@ -1373,15 +1401,13 @@ async function requireEndpoints(
   fromId: unknown,
   toId: unknown,
   hint: string,
-  known: Set<string> = new Set(),
-  missing?: string[],
 ): Promise<void> {
   const absent: string[] = [];
   for (const [end, eid] of [
     ["from", fromId],
     ["to", toId],
   ] as const) {
-    if (!(await entityKnown(runner, ns, eid, known, missing))) absent.push(`${end}=${pyRepr(eid)}`);
+    if (!(await entityKnown(runner, ns, eid, new Set()))) absent.push(`${end}=${pyRepr(eid)}`);
   }
   if (absent.length) {
     throw new ValidationError(
@@ -1396,11 +1422,9 @@ async function requireEntity(
   ns: string,
   eid: string | null | undefined,
   context: string,
-  known: Set<string> = new Set(),
-  missing?: string[],
 ): Promise<void> {
   if (eid == null) return;
-  if (!(await entityKnown(runner, ns, eid, known, missing))) {
+  if (!(await entityKnown(runner, ns, eid, new Set()))) {
     throw new ValidationError(`${context} references unknown entity ${pyRepr(eid)}`, { code: "unknown_reference" });
   }
 }
@@ -1409,24 +1433,19 @@ async function requirePreferenceRefs(
   runner: Runner,
   ns: string,
   pref: { value_entity: string; about_entity?: string | null },
-  known?: Set<string>,
-  missing?: string[],
 ): Promise<void> {
-  await requireEntity(runner, ns, pref.value_entity, "preference", known, missing);
-  await requireEntity(runner, ns, pref.about_entity, "preference about_entity", known, missing);
+  await requireEntity(runner, ns, pref.value_entity, "preference");
+  await requireEntity(runner, ns, pref.about_entity, "preference about_entity");
 }
 
 async function requireTraceRefs(
   runner: Runner,
   ns: string,
   trace: { actor_entity: string | null; outcome_entity: string | null; alternative_entities: readonly string[] },
-  known?: Set<string>,
-  missing?: string[],
 ): Promise<void> {
-  await requireEntity(runner, ns, trace.actor_entity, "decision actor_entity", known, missing);
-  await requireEntity(runner, ns, trace.outcome_entity, "decision outcome_entity", known, missing);
-  for (const alt of trace.alternative_entities)
-    await requireEntity(runner, ns, alt, "decision alternative_entity", known, missing);
+  await requireEntity(runner, ns, trace.actor_entity, "decision actor_entity");
+  await requireEntity(runner, ns, trace.outcome_entity, "decision outcome_entity");
+  for (const alt of trace.alternative_entities) await requireEntity(runner, ns, alt, "decision alternative_entity");
 }
 
 /**
@@ -1461,14 +1480,28 @@ function canonicalRefs(facts: ParsedExtraction): ParsedExtraction {
 const SUGGEST_SCAN = 500;
 
 /**
- * The error for an entity id that does not exist, suggesting the closest existing id of the same type.
+ * The error for an entity id that does not exist, naming the merge that absorbed it, else the closest id.
  *
  * @param runner (Runner): the store.
  * @param ns (string): namespace.
  * @param eid (string): the missing entity id.
- * @return (Promise<NotFoundError>): the error, naming the namespace, and the suggestion when an id is close.
+ * @return (Promise<NotFoundError>): the error, naming the namespace, and the survivor and merge id of a live merge that absorbed the id, or else the suggestion when an id is close.
  */
 export async function missingEntity(runner: Runner, ns: string, eid: string): Promise<NotFoundError> {
+  const merges = await nodesWhere(runner, ns, L_MERGE, "absorbed_id", [eid]).catch((exc) => {
+    if (exc instanceof StoreError) return [];
+    throw exc;
+  });
+  const live = merges
+    .filter((m) => !m.reverted_at)
+    .sort(
+      (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
+    );
+  const last = live.at(-1);
+  if (last !== undefined) {
+    const message = `Entity ${pyRepr(eid)} does not exist in namespace ${pyRepr(ns)}; it was merged into ${pyRepr(last.survivor_id as string)} by merge ${last.id}`;
+    return new NotFoundError("Entity", eid, message, { namespace: ns });
+  }
   const cut = eid.indexOf(":");
   const [kind, name] = cut < 0 ? [eid, ""] : [eid.slice(0, cut), eid.slice(cut + 1)];
   const chars = Array.from(name);
@@ -1495,6 +1528,8 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
  * @param placeholders (string[] | undefined): receives each entity reference that is neither in the facts nor in the graph, in the order first seen, instead of failing on it; undefined to fail.
  * @return (ParsedExtraction): the facts with canonical entity ids.
  */
+const LISTED_REFS = 20;
+
 export async function validateFacts(
   runner: Runner,
   ns: string,
@@ -1536,6 +1571,11 @@ export async function validateFacts(
     requireList("entity aliases", ent.aliases);
   }
 
+  const unknown: string[] = [];
+  const check = async (path: string, eid: string | null | undefined): Promise<void> => {
+    if (eid != null && !(await entityKnown(runner, ns, eid, entities, placeholders)))
+      unknown.push(`${path}=${pyRepr(eid)}`);
+  };
   let probe = runner.nodesExist?.bind(runner) ?? null;
   let window = 0;
   for (const [at, rel] of facts.relations.entries()) {
@@ -1548,33 +1588,25 @@ export async function validateFacts(
     if (probe && at >= window && (unchecked(rel.from_entity, entities) || unchecked(rel.to_entity, entities))) {
       [window, probe] = await prefetchEndpoints(probe, ns, facts.relations, at, entities);
     }
-    await requireEndpoints(
-      runner,
-      ns,
-      rel.from_entity,
-      rel.to_entity,
-      "endpoints must be entity ids ('type:name') or {type, name} objects naming an entity in these facts or " +
-        "already in the graph",
-      entities,
-      placeholders,
-    );
+    await check(`relations[${at}].from_entity`, rel.from_entity);
+    await check(`relations[${at}].to_entity`, rel.to_entity);
   }
 
-  for (const pref of facts.preferences) {
+  const refs = facts.preferences.flatMap((p) => [p.subject_entity, p.value_entity, p.about_entity]);
+  const listed = refs.filter((eid): eid is string => unchecked(eid, entities));
+  for (const eid of await existing(runner, ns, L_ENTITY, listed)) entities.add(eid);
+  for (const [at, pref] of facts.preferences.entries()) {
     validateOwnId("preference", pref.id);
     requireDatetime("preference event_time", pref.event_time);
     requireChoice("preference stance", pref.stance, STANCES);
     requireStr("preference key", pref.key);
     validateStrength(pref.strength);
-    if (!(await entityKnown(runner, ns, pref.subject_entity, entities, placeholders))) {
-      throw new ValidationError(`preference references unknown subject entity ${pyRepr(pref.subject_entity)}`, {
-        code: "unknown_reference",
-      });
+    for (const field of ["subject_entity", "value_entity", "about_entity"] as const) {
+      await check(`preferences[${at}].${field}`, pref[field]);
     }
-    await requirePreferenceRefs(runner, ns, pref, entities, placeholders);
   }
 
-  for (const dec of facts.decisions) {
+  for (const [at, dec] of facts.decisions.entries()) {
     validateOwnId("decision", dec.id);
     requireDatetime("decision event_time", dec.event_time);
     if (dec.status !== null) requireChoice("decision status", dec.status, STATUSES);
@@ -1583,14 +1615,27 @@ export async function validateFacts(
     requireOptionalText("decision rationale", dec.rationale, true);
     requireList("decision steps", dec.steps);
     requireList("decision alternative_entities", dec.alternative_entities);
-    for (const relId of dec.steps) {
-      if (!relations.has(relId) && !(await relationExists(runner, ns, relId))) {
-        throw new ValidationError(`decision step references unknown relation ${pyRepr(relId)}`, {
-          code: "unknown_reference",
-        });
+    const named = dedupList(dec.steps.filter((relId) => !relations.has(relId)));
+    const stored = await relationVersions(runner, ns, named);
+    for (const [step, relId] of dec.steps.entries()) {
+      if (!relations.has(relId) && !stored.has(relId)) {
+        unknown.push(`decisions[${at}].steps[${step}]=${pyRepr(relId)}`);
       }
     }
-    await requireTraceRefs(runner, ns, dec, entities, placeholders);
+    await check(`decisions[${at}].actor_entity`, dec.actor_entity);
+    await check(`decisions[${at}].outcome_entity`, dec.outcome_entity);
+    for (const [alt, eid] of dec.alternative_entities.entries()) {
+      await check(`decisions[${at}].alternative_entities[${alt}]`, eid);
+    }
+  }
+  if (unknown.length) {
+    const more = unknown.length > LISTED_REFS ? `, and ${unknown.length - LISTED_REFS} more` : "";
+    throw new ValidationError(
+      `unknown references (${unknown.slice(0, LISTED_REFS).join(", ")}${more}); entity references must be entity ` +
+        "ids ('type:name') or {type, name} objects naming an entity in these facts or already in the graph, and " +
+        "placeholders stores a placeholder for each missing entity instead",
+      { code: "unknown_reference" },
+    );
   }
   return facts;
 }
@@ -1601,7 +1646,24 @@ export async function getEntity(runner: Runner, ns: string, eid: string): Promis
 }
 
 /**
- * Keep explicitly written fields out of live merges' removal sets.
+ * Fetch many entities by id, a batch per query.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): entity ids.
+ * @return (Promise<Array<Entity | null>>): each entity in the order given, or null where it is not stored.
+ */
+export async function getEntities(runner: Runner, ns: string, eids: readonly string[]): Promise<Array<Entity | null>> {
+  const canonical = eids.map((eid) => ids.canonicalEntityId(eid));
+  const found = await nodesById(runner, ns, L_ENTITY, [...new Set(canonical)]);
+  return canonical.map((eid) => {
+    const props = found.get(eid);
+    return props ? decodeEntity(props) : null;
+  });
+}
+
+/**
+ * Keep explicitly written fields out of live merges' removal sets. An alias a merge spells in another case is noted on the merge, so undoing it brings the written spelling back.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1626,8 +1688,17 @@ export async function preserveEntityWrites(
     if (row.reverted_at != null) continue;
     const props = { ...row };
     for (const fields of fieldsById.get(row.survivor_id as string) ?? []) {
+      const aliases = (fields.aliases ?? []).map(cleanText);
+      const added = new Map(
+        loadsStored<string[]>(props, "added_aliases_json", [], "array").map((a) => [casefold(a), a]),
+      );
+      const spelled = aliases.filter((a) => (added.get(casefold(a)) ?? a) !== a);
+      if (spelled.length) {
+        const held = loadsStored<string[]>(props, "replaced_aliases_json", [], "array");
+        props.replaced_aliases_json = dumps(dedupList([...held, ...spelled]));
+      }
       for (const [key, values] of [
-        ["aliases", (fields.aliases ?? []).map(cleanText)],
+        ["aliases", aliases],
         ["properties", Object.keys(fields.properties ?? {})],
         ["external_ids", Object.keys(fields.external_ids ?? {})],
       ] as const) {
@@ -1749,6 +1820,7 @@ export async function upsertEntities(
         relevance: prev?.relevance ?? null,
         relevance_at: prev?.relevance_at ?? null,
       });
+      Object.assign(props, propertyHistory(raw.get(eid), mergeProps(null, ent.properties), createdAt));
     } else {
       if (!schemaTypes.has(etype)) etype = prev.type;
       const name = cleanText(prev.name) || ename;
@@ -1788,7 +1860,7 @@ export async function upsertEntities(
   }
 
   for (const [eid, props] of writes) {
-    if (stored.get(eid)?.placeholder) props.placeholder = null;
+    if (stored.get(eid)?.placeholder) Object.assign(props, { placeholder: null }, moveMarks(raw.get(eid)!));
   }
   precheckNodes(runner, ns, L_ENTITY, [...writes]);
   for (const [eid, props] of writes) {
@@ -1860,6 +1932,168 @@ export function foldedWarnings(facts: ParsedExtraction): InsertWarning[] {
       .filter(([, rows]) => rows.some((row) => !deepEqual(row, rows[0])))
       .map(([key, rows]) => foldWarning(kind, key, rows.length));
   });
+}
+
+const storedKept = (kind: string, id: string, fields: readonly string[]): InsertWarning =>
+  insertWarning(
+    "stored_kept",
+    `${kind} ${id} was written after these facts were exported, so it keeps its stored ${fields.join(", ")}`,
+  );
+
+/**
+ * Whether a relation or preference changed after an export, with the warning when it was retired since.
+ *
+ * @param kind (string): "relation" or "preference".
+ * @param prev (Relation | Preference | null): the newest stored version, or null when there is none.
+ * @param at (number): when the facts were exported, in epoch microseconds.
+ * @return ([boolean, InsertWarning | null]): whether it changed since, and the warning for a retired one.
+ */
+function newerEdge(kind: string, prev: Relation | Preference | null, at: number): [boolean, InsertWarning | null] {
+  if (prev === null) return [false, null];
+  if (!prev.is_current && prev.invalidated_known_at != null && epochMicros(prev.invalidated_known_at) > at) {
+    const message = `${kind} ${prev.id} was retired after these facts were exported, so it stays retired`;
+    return [true, insertWarning("stored_kept", message)];
+  }
+  return [prev.is_current && epochMicros(prev.created_at) > at, null];
+}
+
+/**
+ * Take out of exported facts what would undo a later write to an entity, relation, or preference.
+ *
+ * A record written since the export keeps its stored values, and one retired since is left out. The locks the writes of these facts take are held before anything is read, entities first. Decisions are checked as they are written (see keepDecision).
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param facts (ParsedExtraction): the validated facts, with canonical entity ids.
+ * @param defaultEventTime (Date | null): the insert's event time, given to every item without one but a kept one, whose stored version may have none on purpose.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @return ([ParsedExtraction, InsertWarning[], Date | null]): the facts to write, a "stored_kept" warning per record whose stored values differ, and the event time left to apply; facts with no exported_at come back unchanged.
+ */
+export async function keepNewer(
+  runner: Runner,
+  ns: string,
+  facts: ParsedExtraction,
+  defaultEventTime: Date | null = null,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
+): Promise<[ParsedExtraction, InsertWarning[], Date | null]> {
+  if (facts.exported_at === null) return [facts, [], defaultEventTime];
+  const at = epochMicros(facts.exported_at);
+  const found: InsertWarning[] = [];
+  const keyed = facts.entities.map((ent) => [ent.id || ids.entityId(ent.type, ent.name), ent] as const);
+  const ends = facts.relations.map((r) => [ids.normalizeRelType(r.type), r.from_entity, r.to_entity] as const);
+  const locked = dedupList([...keyed.map(([eid]) => eid), ...relationLockIds(caps, ends)]);
+  await lockNodes(runner, ns, L_ENTITY, locked.sort(comparePy));
+  const profiles = dedupList(facts.preferences.map((p) => ids.profileId(p.subject_entity)));
+  await lockNodes(runner, ns, L_PROFILE, profiles.sort(comparePy));
+  const nodes = await nodesById(runner, ns, L_ENTITY, dedupList(keyed.map(([eid]) => eid)));
+  const entities = keyed.map(([eid, ent]) => {
+    const held = nodes.has(eid) ? decodeEntity(nodes.get(eid)!) : null;
+    if (held === null || held.placeholder || epochMicros(held.updated_at) <= at) return ent;
+    const merged = {
+      aliases: aliasList(held.name, [...held.aliases, ...ent.aliases, ent.name]),
+      external_ids: { ...held.external_ids, ...ent.external_ids },
+      properties: mergeProps(held.properties, ent.properties),
+    };
+    const differ = (["aliases", "external_ids", "properties"] as const).filter((f) => !deepEqual(merged[f], held[f]));
+    if (differ.length) found.push(storedKept("entity", eid, differ));
+    return { ...ent, id: eid, name: held.name, aliases: [], external_ids: {}, properties: {} };
+  });
+
+  const pairs = facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r] as const);
+  const edges = await currentRelations(runner, ns, pairs);
+  const relations: ParsedRelationInput[] = [];
+  for (const [rid, rel] of pairs) {
+    const prev = edges.has(rid) ? relationOf(edges.get(rid)!) : null;
+    const [newer, retired] = newerEdge("relation", prev, at);
+    if (retired !== null) {
+      found.push(retired);
+    } else if (prev !== null && newer) {
+      const differ = deepEqual(mergeProps(prev.properties, rel.properties), prev.properties) ? [] : ["properties"];
+      if (rel.event_time !== null && toIso(rel.event_time) !== toIso(prev.event_time)) differ.push("event_time");
+      if (differ.length) found.push(storedKept("relation", rid, differ));
+      relations.push({ ...rel, properties: {}, event_time: prev.event_time });
+    } else {
+      relations.push({ ...rel, event_time: rel.event_time ?? defaultEventTime });
+    }
+  }
+
+  const named = facts.preferences.map(
+    (p) => [p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity), p] as const,
+  );
+  const versions = await relationVersions(runner, ns, dedupList(named.map(([pid]) => pid)), "preference");
+  const preferences: ParsedPreferenceInput[] = [];
+  for (const [pid, pref] of named) {
+    const edge = newestEdge(versions.get(pid) ?? []);
+    const base = edge === null ? null : preferenceOf(edge);
+    const [newer, retired] = newerEdge("preference", base, at);
+    if (retired !== null) {
+      found.push(retired);
+    } else if (base !== null && newer) {
+      const differ: string[] = (["strength", "about_entity"] as const).filter(
+        (f) => pref[f] !== null && pref[f] !== base[f],
+      );
+      if (!deepEqual(mergeProps(base.properties, pref.properties), base.properties)) differ.push("properties");
+      if (pref.event_time !== null && toIso(pref.event_time) !== toIso(base.event_time)) differ.push("event_time");
+      if (differ.length) found.push(storedKept("preference", pid, differ));
+      preferences.push({ ...pref, strength: null, about_entity: null, properties: {}, event_time: base.event_time });
+    } else {
+      preferences.push({ ...pref, event_time: pref.event_time ?? defaultEventTime });
+    }
+  }
+  return [{ ...facts, entities, relations, preferences }, found, null];
+}
+
+/**
+ * Keep a stored decision's values over an insert that may not replace them.
+ *
+ * A decision written after the facts were exported keeps every field. Otherwise an insert that only adds may fill an empty field, and bring back a decision its sources dropped, but not change a value.
+ *
+ * @param dec (T): the decision to write, already merged over the stored one.
+ * @param stored (DecisionTrace | null): the trace as stored before the insert, or null when it is new.
+ * @param revived (boolean): the stored trace was reversed only because its sources stopped stating it.
+ * @param exportedAt (Date | null): when the facts were exported, or null.
+ * @param addsOnly (boolean): the graph's inserts may not change a stored decision.
+ * @return ([T, InsertWarning[]]): the decision to write, with a "stored_kept" warning when a stored value was kept over another.
+ */
+export function keepDecision<T extends ParsedDecisionTraceInput>(
+  dec: T,
+  stored: DecisionTrace | null,
+  revived: boolean,
+  exportedAt: Date | null,
+  addsOnly: boolean,
+): [T, InsertWarning[]] {
+  if (stored === null) return [dec, []];
+  const newer = exportedAt !== null && epochMicros(stored.updated_at) > epochMicros(exportedAt);
+  if (!newer && !addsOnly) return [dec, []];
+  const given: Record<string, unknown> = {
+    ...dec,
+    title: ids.normalizeText(dec.title),
+    alternative_entities: dedupList(dec.alternative_entities),
+  };
+  const held = {
+    title: stored.title,
+    steps: stored.steps.map((s) => s.relation_id),
+    actor_entity: stored.actor_entity,
+    summary: stored.summary,
+    rationale: stored.rationale,
+    outcome_entity: stored.outcome_entity,
+    alternative_entities: stored.alternative_entities,
+    status: stored.status,
+    event_time: stored.event_time,
+  };
+  const plain = (value: unknown) => (value instanceof Date ? toIso(value) : value);
+  const empty = (value: unknown) => value === null || (Array.isArray(value) && value.length === 0);
+  const kept = Object.entries(held).filter(
+    ([name, value]) =>
+      !(name === "status" && revived && !newer) &&
+      !deepEqual(plain(given[name]), plain(value)) &&
+      (newer || !empty(value)),
+  );
+  if (!kept.length) return [dec, []];
+  const fields = kept.map(([name]) => name);
+  const message = `decision ${stored.id} keeps its stored ${fields.join(", ")}, because the core tool profile cannot change a stored decision`;
+  const warning = newer ? storedKept("decision", stored.id, fields) : insertWarning("stored_kept", message);
+  return [{ ...dec, ...Object.fromEntries(kept) }, [warning]];
 }
 
 /**
@@ -1946,7 +2180,8 @@ export async function createEntity(
   const properties = mergeProps(null, args.properties);
   await schemaCheck?.(runner, { entities: [{ id: args.id ? eid : null, type, name, properties }], relations: [] });
   await runner.lockNode(ns, L_ENTITY, eid);
-  const held = await getEntity(runner, ns, eid);
+  const stored = await runner.getNode(ns, L_ENTITY, eid);
+  const held = stored ? decodeEntity(stored) : null;
   if (held !== null && !held.placeholder) throw new ConflictError("Entity", eid);
   const ts = now();
   const props = encodeEntityProps({
@@ -1964,8 +2199,8 @@ export async function createEntity(
     relevance_at: held?.relevance_at ?? null,
   });
   props.manual = true;
-  if (held !== null) {
-    props.placeholder = null;
+  if (stored && held !== null) {
+    Object.assign(props, { placeholder: null }, moveMarks(stored));
     precheckNodes(runner, ns, L_ENTITY, [[eid, props]]);
     if (held.type !== type) await runner.removeNodeLabel(ns, L_ENTITY, eid, held.type);
   }
@@ -2093,8 +2328,10 @@ export async function updateEntities(
     const removed = new Set((fields.remove_aliases ?? []).map(cleanText));
     const given = new Set([...old.aliases, ...(fields.aliases ?? [])].map((a) => casefold(cleanText(a))));
     const kept = renamed.has(eid) && !given.has(casefold(oldName)) ? [oldName] : [];
-    const aliases = aliasList(name, [...old.aliases, ...(fields.aliases ?? []), ...kept]).filter(
-      (a) => !removed.has(a),
+    const spelled = [...old.aliases, ...(fields.aliases ?? []), ...kept].map(cleanText);
+    const aliases = aliasList(
+      name,
+      spelled.filter((a) => !removed.has(a)),
     );
     const properties = mergeProps(old.properties, fields.properties, fields.remove_properties);
     const externalIds = { ...old.external_ids, ...fields.external_ids };
@@ -2232,7 +2469,7 @@ function idPrefixes(types: readonly string[]): Array<[string, boolean]> | null {
  * @param keep ((row: Props) => boolean): the filter an entity must pass.
  * @return (Props[]): the entities, in id order.
  */
-async function readPrefixes(
+export async function readPrefixes(
   runner: Runner,
   ns: string,
   equals: Props,
@@ -2325,35 +2562,35 @@ export async function listEntities(
 }
 
 /**
- * Delete a decision's steps no lookup can find, then its trace node, then the steps the lookup found.
+ * Delete the steps of some decisions no lookup can find, then their trace nodes, then the steps the lookup found.
  *
- * A cut-off delete then leaves either a trace the lookup still reaches through the steps it found, or a trace with no
- * steps that an actor or outcome lookup reaches.
+ * A cut-off delete then leaves each decision as either a trace the lookup still reaches through the steps it found,
+ * or a trace with no steps that an actor or outcome lookup reaches.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param tid (string): the trace id.
- * @param found (ReadonlySet<string>): ids of the trace's steps the lookup that found it returned.
- * @return (boolean): true when a trace node or a found step was removed.
+ * @param traces (ReadonlyMap<string, ReadonlySet<string>>): each trace id and the ids of its steps the lookup returned.
+ * @return (number): how many traces had a node or a found step removed.
  */
-export async function deleteTraceQuietly(
+async function deleteTracesQuietly(
   runner: Runner,
   ns: string,
-  tid: string,
-  found: ReadonlySet<string> = new Set(),
-): Promise<boolean> {
-  const existed = await runner.nodeExists(ns, L_TRACE, tid);
-  if (existed) {
-    const steps = await runner.childNodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP);
-    await runner.deleteNodes(
-      ns,
-      L_STEP,
-      steps.map(idOf).filter((sid) => !found.has(sid)),
-    );
-    await runner.deleteNode(ns, L_TRACE, tid);
+  traces: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<number> {
+  const stored = await existing(runner, ns, L_TRACE, [...traces.keys()].sort(comparePy));
+  const tids = [...stored].sort(comparePy);
+  const filter = { from_label: L_TRACE, to_label: L_STEP, type: R_HAS_STEP };
+  const steps = await edgesAt(runner, ns, filter, "from_in", tids);
+  const hidden = steps.filter((edge) => !traces.get(edge.from_id)!.has(edge.to_id)).map((edge) => edge.to_id);
+  const found = dedupList([...traces.values()].flatMap((sids) => [...sids])).sort(comparePy);
+  for (const [label, list] of [
+    [L_STEP, hidden],
+    [L_TRACE, tids],
+    [L_STEP, found],
+  ] as const) {
+    for (const batch of batches(list)) await runner.deleteNodes(ns, label, batch);
   }
-  await runner.deleteNodes(ns, L_STEP, [...found].sort(comparePy));
-  return existed || found.size > 0;
+  return [...traces].filter(([tid, sids]) => stored.has(tid) || sids.size > 0).length;
 }
 
 /**
@@ -2372,11 +2609,11 @@ export async function deleteMovedTrace(
   found: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   const steps = await runner.childNodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP);
-  await deleteTraceQuietly(runner, ns, tid, new Set([...found, ...steps.map(idOf)]));
+  await deleteTracesQuietly(runner, ns, new Map([[tid, new Set([...found, ...steps.map(idOf)])]]));
 }
 
 /**
- * Delete decision traces in id order, each with the ids of its steps a lookup found, and their evidence.
+ * Delete decision traces, each with the ids of its steps a lookup found, and their evidence.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2388,10 +2625,7 @@ async function deleteTraces(
   ns: string,
   traces: ReadonlyMap<string, ReadonlySet<string>>,
 ): Promise<number> {
-  let deleted = 0;
-  for (const tid of [...traces.keys()].sort(comparePy)) {
-    if (await deleteTraceQuietly(runner, ns, tid, traces.get(tid)!)) deleted += 1;
-  }
+  const deleted = await deleteTracesQuietly(runner, ns, traces);
   await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", [...traces.keys()].sort(comparePy));
   return deleted;
 }
@@ -2496,43 +2730,46 @@ async function tracesWithAlternatives(
 }
 
 /**
- * Drop considered alternatives from a kept trace in one node write, leaving its links to the entity delete.
+ * Drop considered alternatives from kept traces, leaving their links to the entity delete.
  *
  * The considered links stay until the entities are deleted with them, so a delete cut off after this write and
- * retried still finds the trace by those links and sees nothing left to drop.
+ * retried still finds the traces by those links and sees nothing left to drop.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param tid (string): the trace id.
- * @param eids (ReadonlySet<string>): the alternative entity ids to remove.
+ * @param considered (ReadonlyMap<string, ReadonlySet<string>>): the alternative entity ids to drop from each trace.
  */
-async function pruneTraceAlternatives(
+async function dropAlternatives(
   runner: Runner,
   ns: string,
-  tid: string,
-  eids: ReadonlySet<string>,
+  considered: ReadonlyMap<string, ReadonlySet<string>>,
 ): Promise<void> {
-  await runner.lockNode(ns, L_TRACE, tid);
-  const trace = await getTrace(runner, ns, tid);
-  if (trace === null) return;
-  const remaining = trace.alternative_entities.filter((a) => !eids.has(a));
-  if (deepEqual(remaining, trace.alternative_entities)) return;
-  const props = encodeTraceProps({
-    ns,
-    id: tid,
-    title: trace.title,
-    actor_entity: trace.actor_entity,
-    summary: trace.summary,
-    rationale: trace.rationale,
-    status: trace.status,
-    outcome_entity: trace.outcome_entity,
-    alternative_entities: remaining,
-    event_time: trace.event_time,
-    created_at: trace.created_at,
-    updated_at: now(),
-    status_history: trace.status_history,
-  });
-  await runner.upsertNode(ns, L_TRACE, tid, props);
+  const tids = [...considered.keys()].sort(comparePy);
+  await lockNodes(runner, ns, L_TRACE, tids);
+  const stored = await nodesById(runner, ns, L_TRACE, tids);
+  const rows: Array<[string, Props]> = [];
+  for (const tid of tids.filter((id) => stored.has(id))) {
+    const trace = decodeTrace(stored.get(tid)!, []);
+    const remaining = trace.alternative_entities.filter((a) => !considered.get(tid)!.has(a));
+    if (deepEqual(remaining, trace.alternative_entities)) continue;
+    const props = encodeTraceProps({
+      ns,
+      id: tid,
+      title: trace.title,
+      actor_entity: trace.actor_entity,
+      summary: trace.summary,
+      rationale: trace.rationale,
+      status: trace.status,
+      outcome_entity: trace.outcome_entity,
+      alternative_entities: remaining,
+      event_time: trace.event_time,
+      created_at: trace.created_at,
+      updated_at: now(),
+      status_history: trace.status_history,
+    });
+    rows.push([tid, props]);
+  }
+  for (const batch of batches(rows)) await runner.upsertNodes(ns, L_TRACE, batch);
 }
 
 /**
@@ -2837,10 +3074,7 @@ export async function deleteEntities(
     traces.set(tid, new Set([...(traces.get(tid) ?? []), ...steps]));
   }
   counts.deleted_decisions = await deleteTraces(runner, ns, traces);
-  const alternatives = [...considered].sort(([a], [b]) => comparePy(a, b));
-  for (const [tid, alts] of alternatives) {
-    if (!traces.has(tid)) await pruneTraceAlternatives(runner, ns, tid, alts);
-  }
+  await dropAlternatives(runner, ns, new Map([...considered].filter(([tid]) => !traces.has(tid))));
   counts.deleted_preference_versions = authoredVersions(authored);
   for (const pref of about) {
     if (!doomed.has(pref.to_id) && !goneProfiles.has(pref.from_id)) {
@@ -3096,27 +3330,37 @@ export async function deleteRelations(
 }
 
 /**
- * Read every version of many relations, a batch of ids per query where the store can.
+ * Read every version of many relations or preferences, a batch of ids per query where the store can.
+ *
+ * A server may cap a long answer, so a batch with a page of rows or more is read again in halves.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param rids (readonly string[]): the relation ids.
- * @return (Map<string, EdgeRow[]>): the versions of each stored relation by id, in the order the ids were given; ids with no relation are left out.
+ * @param rids (readonly string[]): the relation or preference ids.
+ * @param kind ("relation" | "preference"): what the ids name.
+ * @return (Map<string, EdgeRow[]>): the versions of each stored one by id, in the order the ids were given; ids that name none are left out.
  */
 export async function relationVersions(
   runner: Runner,
   ns: string,
   rids: readonly string[],
+  kind: "relation" | "preference" = "relation",
 ): Promise<Map<string, EdgeRow[]>> {
+  const [label, keep] = kind === "relation" ? [L_ENTITY, isRelationType] : [L_PROFILE, isPreferenceType];
   const found = new Map<string, EdgeRow[]>();
-  for (const batch of batches(rids, RELATION_ID_BATCH)) {
-    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
+  const pending = [...batches(rids, RELATION_ID_BATCH)].reverse();
+  for (let batch = pending.pop(); batch !== undefined; batch = pending.pop()) {
+    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, label, L_ENTITY, batch) : null;
     if (rows === null) {
       rows = [];
       for (const rid of batch) rows.push(...(await runner.listEdgeVersions(ns, rid)));
+    } else if (rows.length >= PAGE && batch.length > 1) {
+      const half = Math.floor(batch.length / 2);
+      pending.push(batch.slice(half), batch.slice(0, half));
+      continue;
     }
     for (const edge of rows) {
-      if (isRelationType(edge.type)) found.set(idOf(edge.props), [...(found.get(idOf(edge.props)) ?? []), edge]);
+      if (keep(edge.type)) found.set(idOf(edge.props), [...(found.get(idOf(edge.props)) ?? []), edge]);
     }
   }
   return new Map(rids.filter((rid) => found.has(rid)).map((rid) => [rid, found.get(rid)!]));
@@ -3563,6 +3807,32 @@ function runStart(versions: readonly (Relation | Preference)[]): Date {
 }
 
 /**
+ * Find the explicit scheduled end of the latest retired stretch, before contradiction adjustments.
+ *
+ * @param versions (readonly Relation[]): all revisions of the relation.
+ * @return (Relation | null): the explicitly ended revision, if still part of this stretch.
+ */
+function scheduledExplicitEnd(versions: readonly Relation[]): Relation | null {
+  const ordered = [...versions].sort((a, b) => b.revision - a.revision);
+  let explicit: Relation | null = null;
+  for (let index = 0; index < ordered.length; index++) {
+    const version = ordered[index]!;
+    const end = version.invalidated_at;
+    const known = version.invalidated_known_at;
+    if (end === null) break;
+    if (index) {
+      const newer = epochMicros(effectiveTime(ordered[index - 1]!));
+      if (newer >= epochMicros(end) && newer !== epochMicros(effectiveTime(version))) break;
+    }
+    if (version.invalidated_by === null && known !== null && epochMicros(end) > epochMicros(known)) {
+      if (explicit !== null && epochMicros(explicit.invalidated_at!) !== epochMicros(end)) break;
+      explicit = version;
+    }
+  }
+  return explicit;
+}
+
+/**
  * Compare two (rank, id) pairs, older first.
  *
  * @param a (readonly [Rank, string]): the first pair.
@@ -3633,7 +3903,7 @@ export class Contradictions {
    * @param caps (ReadonlyMap<string, RelationCap>): the max_count limits by normalized relation type and alias.
    * @param mode (string): "warn" keeps both relations of a conflict, "supersede" retires the older ones, "strict" throws ValidationError.
    * @param current (Iterable<Relation>): the stored current relations at the constrained endpoints.
-   * @param history (Iterable<Relation>): the newest version of each relation a contradiction retired there.
+   * @param history (Iterable<Relation>): the newest versions retired by contradictions or explicit ends there.
    * @param versions (ReadonlyMap<string, readonly Relation[]>): every stored version of those relations by id.
    */
   constructor(
@@ -3645,6 +3915,7 @@ export class Contradictions {
   ) {
     for (const [rid, found] of versions) this.versions.set(rid, [...found]);
     for (const rel of history) {
+      if (rel.certified_at !== null) this.certified.add(rel.id);
       this.times.set(rel.id, effectiveTime(rel));
       if (rel.invalidated_by !== null && rel.invalidated_at !== null) {
         this.ended.set(rel.id, [rel.invalidated_by, rel.invalidated_at]);
@@ -3669,7 +3940,8 @@ export class Contradictions {
    * Order a relation by effective time, then a current or restoring version by write time, and record when it began.
    *
    * A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
-   * deleted does not move it ahead of a relation written later.
+   * deleted does not move it ahead of a relation written later. The rank uses the newest statement's
+   * effective time even if it has a scheduled end; the stretch start is only for validity windows.
    *
    * @param version (Relation): the relation version.
    * @param restored (boolean): whether a retired version is being restored as current.
@@ -3678,13 +3950,16 @@ export class Contradictions {
   rank(version: Relation, restored = false): Rank {
     const found = [...(this.versions.get(version.id) ?? []).filter((v) => v.revision < version.revision), version];
     this.versions.set(version.id, found);
-    this.starts.set(version.id, runStart(found));
+    const explicit = scheduledExplicitEnd(found);
+    const stretch = explicit === null ? found : found.filter((v) => v.revision <= explicit.revision);
+    this.starts.set(version.id, runStart(stretch));
     const written = restored
       ? found.reduce(
           (min, v) => (epochMicros(v.created_at) < epochMicros(min) ? v.created_at : min),
           version.created_at,
         )
       : version.created_at;
+    if (version.is_current) this.ended.delete(version.id);
     return rankOf(version, restored, written);
   }
 
@@ -3752,8 +4027,28 @@ export class Contradictions {
   ): [string, Date] {
     const by = newer[limit - 1]![1];
     const effective = this.times.get(by)!;
+    return this.overlapBefore(newer, limit, old, windows, effective) ?? [by, effective];
+  }
+
+  /**
+   * Find the first time enough newer relations held the slot before an exclusive end.
+   *
+   * @param newer (Array<[Rank, string]>): the newer relations' ranks and ids, oldest first.
+   * @param limit (number): the endpoint's max_count.
+   * @param old (string): the relation that may be displaced.
+   * @param windows (ReadonlyMap<string, Array<[Date, Date | null]>>): validity windows at the endpoint.
+   * @param effective (Date): the exclusive end of the search.
+   * @return ([string, Date] | null): the displacing relation and time, or null without an overlap.
+   */
+  private overlapBefore(
+    newer: Array<[Rank, string]>,
+    limit: number,
+    old: string,
+    windows: ReadonlyMap<string, Array<[Date, Date | null]>>,
+    effective: Date,
+  ): [string, Date] | null {
     const since = this.starts.get(old);
-    if (since === undefined || epochMicros(since) >= epochMicros(effective)) return [by, effective];
+    if (since === undefined || epochMicros(since) >= epochMicros(effective)) return null;
 
     const sinceUs = epochMicros(since);
     const effectiveUs = epochMicros(effective);
@@ -3817,7 +4112,7 @@ export class Contradictions {
       }
     }
 
-    return [by, effective];
+    return null;
   }
 
   /**
@@ -3987,23 +4282,44 @@ export class Contradictions {
       }
       for (const rid of this.past.get(key)?.keys() ?? []) {
         const newer = this.newer(facts, rid);
+        if (newer.length < limit) continue;
         const ended = retired.get(rid) ?? this.ended.get(rid);
-        if (ended === undefined || newer.length < limit) continue;
-        const [by, at] = this.sharedDisplacement(
-          rid,
-          ended[0],
-          this.displacedAt(newer, limit, rid, windows),
-          key,
-          retired,
-        );
-        if (
-          (by !== ended[0] || epochMicros(at) !== epochMicros(ended[1])) &&
-          (facts.has(ended[0]) || epochMicros(at) < epochMicros(ended[1]))
-        ) {
-          retired.set(rid, [by, at]);
-          this.ended.set(rid, [by, at]);
-          windows.set(rid, this.factWindows(rid, retired));
+        let displaced: [string, Date] | null;
+        if (ended === undefined) {
+          const last = this.versions.get(rid)?.at(-1);
+          if (last === undefined) continue;
+          const { invalidated_at: until, invalidated_known_at: known } = last;
+          if (until === null || known === null || epochMicros(until) <= epochMicros(known)) continue;
+          displaced = this.overlapBefore(newer, limit, rid, windows, until);
+          if (displaced === null) continue;
+          if (this.certified.has(rid)) {
+            slots.push(
+              insertWarning(
+                "certified_kept",
+                `relation ${rid} is certified, so it stays current beside newer ${canonical} relations at ${side} ` +
+                  `entity ${endpoint} (max_count ${limit})`,
+              ),
+            );
+            continue;
+          }
+          if (!retired.has(rid)) slots.push(rid);
+          const keeper = displaced[0];
+          why.set(rid, [key, limit, keeper, facts.get(keeper)![0] === facts.get(rid)![0]]);
+        } else {
+          displaced = this.sharedDisplacement(
+            rid,
+            ended[0],
+            this.displacedAt(newer, limit, rid, windows),
+            key,
+            retired,
+          );
+          const [by, at] = displaced;
+          if (by === ended[0] && epochMicros(at) === epochMicros(ended[1])) continue;
+          if (!facts.has(ended[0]) && epochMicros(at) >= epochMicros(ended[1])) continue;
         }
+        retired.set(rid, displaced);
+        this.ended.set(rid, displaced);
+        windows.set(rid, this.factWindows(rid, retired));
       }
     }
     const warnings: InsertWarning[] = [];
@@ -4196,15 +4512,25 @@ export async function requireMaxCount(
  * @param at (Date): when the version ceased to be valid.
  * @param known (Date): when the retirement is written, for reads with known_at.
  * @param inPlace (boolean): rewrite an already retired version under its own revision instead of adding one.
+ * @param judged (boolean): mark the retirement as made by the LLM contradiction judge.
  * @return (EdgeRow): the edge row with its version retired.
  */
-function retiredEdge(edge: EdgeRow, by: string | null, at: Date, known: Date, inPlace = false): EdgeRow {
+function retiredEdge(
+  edge: EdgeRow,
+  by: string | null,
+  at: Date,
+  known: Date,
+  inPlace = false,
+  judged = false,
+): EdgeRow {
+  const { invalidated_reason: _, ...kept } = edge.props;
   const props: Record<string, unknown> = {
-    ...edge.props,
+    ...kept,
     is_current: false,
     invalidated_at: toIso(at),
     invalidated_by: by,
     invalidated_known_at: toIso(known),
+    ...(judged ? { invalidated_reason: "judge" } : {}),
   };
   if (!edge.props.is_current && !inPlace) {
     props.revision = (edge.props.revision as number) + 1;
@@ -4324,6 +4650,7 @@ export async function rivalRelations(
  * @param retirements (Iterable<readonly [EdgeRow, string | null, Date]>): each current edge row with what retired it
  * (a relation or source version id, or null for an end) and when.
  * @param known (Date): the timestamp of the write that retires them.
+ * @param judged (boolean): mark the retirements as made by the LLM contradiction judge.
  * @return (Relation[]): the retired versions.
  */
 export async function retireRelations(
@@ -4331,10 +4658,11 @@ export async function retireRelations(
   ns: string,
   retirements: Iterable<readonly [EdgeRow, string | null, Date]>,
   known: Date,
+  judged = false,
 ): Promise<Relation[]> {
   const gone = new Map<string, EdgeRow>();
   for (const [edge, by, at] of retirements) {
-    if (!gone.has(idOf(edge.props))) gone.set(idOf(edge.props), retiredEdge(edge, by, at, known));
+    if (!gone.has(idOf(edge.props))) gone.set(idOf(edge.props), retiredEdge(edge, by, at, known, false, judged));
   }
   const rows: EdgeWrite[] = [...gone.values()].map((e) => [e.type, e.from_id, e.to_id, e.props]);
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
@@ -4387,9 +4715,8 @@ export async function resettleEndpoints(
   );
   const moved = all.filter((edge) => slotsOf(edge).length);
   if (!moved.length && !back.length) return 0;
-  for (const eid of dedupList([...moved, ...back].flatMap((edge) => [edge.from_id, edge.to_id]))) {
-    await runner.lockNode(ns, L_ENTITY, eid);
-  }
+  const ends = dedupList([...moved, ...back].flatMap((edge) => [edge.from_id, edge.to_id]));
+  await lockNodes(runner, ns, L_ENTITY, ends);
   const every = new Map<string, EdgeRow[]>();
   const found = await endpointEdges(runner, ns, limits, endsOf(moved), every);
   const members = new Map<string, Set<string>>();
@@ -4467,6 +4794,7 @@ export async function resettleEndpoints(
   }
   const rows: EdgeWrite[] = [];
   const starts = new Map<string, Date>();
+  const explicitEnds = new Map<string, Date>();
   for (const edge of stale) {
     const rel = relationOf(edge);
     const start = [
@@ -4474,6 +4802,9 @@ export async function resettleEndpoints(
       ...slotsOf(edge).map(([slot]) => until.get(JSON.stringify(slot))),
     ].reduce<Date>((a, b) => (b && b > a ? b : a), effectiveTime(rel));
     starts.set(rel.id, start);
+    const history = every.get(rel.id) ?? (await typedEdgeVersions(runner, ns, rel.id, isRelationType));
+    const explicit = scheduledExplicitEnd(history.map(relationOf))?.invalidated_at ?? null;
+    if (explicit !== null) explicitEnds.set(rel.id, explicit);
     if (ended.has(rel.id)) continue;
     const props = inPlace
       ? { ...edge.props, is_current: true, invalidated_at: null, invalidated_by: null, invalidated_known_at: null }
@@ -4487,12 +4818,23 @@ export async function resettleEndpoints(
           is_current: true,
           source_count: rel.source_count,
         });
+    if (explicit !== null)
+      Object.assign(props, {
+        is_current: false,
+        invalidated_at: toIso(explicit),
+        invalidated_by: null,
+        invalidated_known_at: toIso(at),
+      });
     rows.push([edge.type, edge.from_id, edge.to_id, props]);
   }
   let restored = rows.length;
   rows.push(...older.values());
-  for (const [rid, [by, when]] of ended) {
+  for (const [rid, [retirer, displacedAt]] of ended) {
     const edge = read.get(rid)!;
+    const explicit = explicitEnds.get(rid);
+    const keepExplicit = explicit !== undefined && epochMicros(explicit) <= epochMicros(displacedAt);
+    const by = keepExplicit ? null : retirer;
+    const when = keepExplicit ? explicit! : displacedAt;
     if (by === edge.props.invalidated_by && toIso(when) === edge.props.invalidated_at) continue;
     const gone = retiredEdge(edge, by, when, at, inPlace);
     const start = starts.get(rid);
@@ -4971,6 +5313,7 @@ export async function upsertRelations(
           invalidated_at: live ? null : prev.invalidated_at,
           invalidated_by: live ? null : prev.invalidated_by,
           invalidated_known_at: live ? null : prev.invalidated_known_at,
+          invalidated_reason: live ? null : prev.invalidated_reason,
         });
       }
       edge = { ...edge, props };
@@ -5183,6 +5526,8 @@ export interface UpdateRelationArgs {
   remove_properties: readonly string[];
   event_time?: DateTimeInput | null;
   evidence?: Evidence[] | null;
+  /** The properties and event time the version valid now gets when the current one takes effect later. */
+  valid_now?: readonly [JsonObject, Date | null];
 }
 
 /**
@@ -5309,6 +5654,7 @@ export async function updateRelation(
  * @param updates (ReadonlyArray<readonly [string, UpdateRelationArgs]>): (relation id, change) pairs, each id at most once.
  * @param schemaCheck (SchemaCheck | undefined): checks the resulting relations against the schema before the write, given the stored versions too so only violations the updates introduce count.
  * @param options (ContradictionOptions): "supersede" settles the endpoints again when event_time moves or the new revision of a certified relation, which starts uncertified, loses the exemption that kept it current, against the max_count limits; any other mode leaves them as they are, since an update adds no relation.
+ * @param known (Date | null): the timestamp of the write the updates are part of, or null for now.
  * @return (Relation[]): the new versions in the order given, each current unless supersede retired it, including when a later relation's settlement retired an earlier one; throws ValidationError for a relation a contradiction invalidated. A change without event_time to a relation whose current version takes effect later is written to the version valid now too, which is returned.
  */
 export async function updateRelations(
@@ -5317,6 +5663,7 @@ export async function updateRelations(
   updates: ReadonlyArray<readonly [string, UpdateRelationArgs]>,
   schemaCheck?: SchemaCheck,
   options: ContradictionOptions = {},
+  known: Date | null = null,
 ): Promise<Relation[]> {
   const rids = updates.map(([rid]) => rid);
   requireDistinct("relation", rids);
@@ -5353,7 +5700,7 @@ export async function updateRelations(
     { entities: [], relations: subjects },
     { entities: [], relations: subjects.map((s) => ({ ...s, properties: currents.get(s.id)!.properties })) },
   );
-  const createdAt = now();
+  const createdAt = known ?? now();
   const [records, counts] = await planned();
   const rows: EdgeWrite[] = [];
   const written: Array<[Relation, Props, Date | null]> = [];
@@ -5369,12 +5716,14 @@ export async function updateRelations(
     const nowEdge = whens[at] === null ? await validNow(runner, ns, current) : null;
     if (nowEdge !== null) {
       const was = relationOf(nowEdge);
+      const same = () => mergeProps(was.properties, args.set_properties, args.remove_properties);
+      const [nowProperties, nowTime] = args.valid_now ?? [same(), was.event_time];
       const lead = encodeRelationProps({
         ns,
         id: rid,
         revision: current.revision + 1,
-        properties: mergeProps(was.properties, args.set_properties, args.remove_properties),
-        event_time: was.event_time,
+        properties: nowProperties,
+        event_time: nowTime,
         created_at: createdAt,
         is_current: false,
         source_count: sources,
@@ -5406,6 +5755,7 @@ export async function updateRelations(
       invalidated_at: current.invalidated_at,
       invalidated_by: current.invalidated_by,
       invalidated_known_at: current.invalidated_known_at,
+      invalidated_reason: current.invalidated_reason,
     });
     if (current.is_current) {
       const retired = { ...stored.get(rid)!.props, ...certifications(current, createdAt), is_current: false };
@@ -5608,22 +5958,23 @@ export async function listRelations(
     from_in: args.from_in ?? null,
     to_in: args.to_in ?? null,
     current_only: !all && !explicit(args.at),
-    id_gt: args.after,
   };
   const filters = types.size
     ? [...types].sort(comparePy).map((type) => ({ ...filter, type }))
     : [{ ...filter, type: null }];
   const byId = (a: EdgeRow, b: EdgeRow) => comparePy(idOf(a.props), idOf(b.props));
-  const fetch = async (skip: number, limit: number): Promise<EdgeRow[]> => {
-    if (filters.length === 1) return runner.matchEdges(ns, { ...filters[0]!, skip, limit });
+  const fetch = async (skip: number, limit: number, id_gt = args.after): Promise<EdgeRow[]> => {
+    if (filters.length === 1) return runner.matchEdges(ns, { ...filters[0]!, id_gt, skip, limit });
     const rows: EdgeRow[] = [];
-    for (const f of filters) rows.push(...(await runner.matchEdges(ns, { ...f, skip: 0, limit: skip + limit })));
+    for (const f of filters) {
+      const wanted = rows.length + skip + limit;
+      const read = (from: number, size: number) => runner.matchEdges(ns, { ...f, id_gt, skip: from, limit: size });
+      for await (const page of pages(read, Math.min(skip + limit, BATCH))) {
+        rows.push(...page);
+        if (rows.length >= wanted) break;
+      }
+    }
     return rows.sort(byId).slice(skip, skip + limit);
-  };
-  const every = async (): Promise<EdgeRow[]> => {
-    const rows: EdgeRow[] = [];
-    for (const f of filters) rows.push(...(await allEdges(runner, ns, f)));
-    return filters.length === 1 ? rows : rows.sort(byId);
   };
   if (args.at?.scheduled && !all) {
     const keep = (r: Relation) =>
@@ -5636,17 +5987,58 @@ export async function listRelations(
       (filter.to_in === null || filter.to_in.includes(r.to_entity));
     return scheduledPage(fetch, relationOf, args.at, "relation", keep, args);
   }
-  if (args.at) {
-    const page = pickAsOf(await every(), relationOf, args.at, all).slice(args.skip, args.skip + args.limit);
-    return withKnownSources(runner, ns, page, args.at.known);
+  if (!args.at && !all) return (await fetch(args.skip, args.limit)).map(relationOf);
+  const found: Relation[] = [];
+  const end = args.skip + args.limit;
+  for await (const edges of wholeIds(fetch, args.after, end, filters.length === 1 ? MAX_PAGE : BATCH)) {
+    if (args.at) found.push(...pickAsOf(edges, relationOf, args.at, all));
+    else {
+      const newest = new Map<string, EdgeRow>();
+      for (const edge of edges) keepNewest(newest, edge);
+      const rows = [...newest.values()].filter((e) => e.props.is_current || e.props.invalidated_at);
+      found.push(...rows.map(relationOf));
+    }
+    if (found.length >= end) break;
   }
-  if (!all) return (await fetch(args.skip, args.limit)).map(relationOf);
-  const newest = new Map<string, EdgeRow>();
-  for (const edge of await every()) keepNewest(newest, edge);
-  return [...newest.values()]
-    .filter((e) => e.props.is_current || e.props.invalidated_at)
-    .slice(args.skip, args.skip + args.limit)
-    .map(relationOf);
+  const page = found.slice(args.skip, end);
+  return args.at ? withKnownSources(runner, ns, page, args.at.known) : page;
+}
+
+/**
+ * Yield the edges of an id-ordered read in groups that hold every version of each id in them.
+ *
+ * The last id of a page may have more versions on the next one, so it is left to the next read.
+ *
+ * @param fetch ((skip: number, limit: number, after?: string | null) => Promise<EdgeRow[]>): the edge read, given the rows to skip, the most to return, and the id to read after.
+ * @param start (string | null | undefined): the id to start after, or null to start.
+ * @param wanted (number): how many ids the caller needs, which sets the size of the first read.
+ * @param top (number): the most rows to ask for at once, as later reads double in size.
+ * @return (AsyncGenerator<EdgeRow[]>): the groups, in id order.
+ */
+async function* wholeIds(
+  fetch: (skip: number, limit: number, after?: string | null) => Promise<EdgeRow[]>,
+  start: string | null | undefined,
+  wanted: number,
+  top: number,
+): AsyncGenerator<EdgeRow[]> {
+  let after = start;
+  for (let size = Math.min(wanted + 1, BATCH); ; size = Math.min(size * 2, top)) {
+    let rows = await fetch(0, size, after);
+    let more = rows.length >= Math.min(size, BATCH);
+    while (more && idOf(rows[0]!.props) === idOf(rows.at(-1)!.props)) {
+      const rest = await fetch(rows.length, size, after);
+      rows = rows.concat(rest);
+      more = rest.length >= Math.min(size, BATCH);
+    }
+    if (!more) {
+      yield rows;
+      return;
+    }
+    const cut = idOf(rows.at(-1)!.props);
+    rows = rows.filter((row) => idOf(row.props) !== cut);
+    yield rows;
+    after = idOf(rows.at(-1)!.props);
+  }
 }
 
 /**
@@ -5665,11 +6057,9 @@ export async function listCertified(
   args: Parameters<typeof listRelations>[2],
 ): Promise<Relation[]> {
   if (certified === null) return listRelations(runner, ns, args);
-  const readsAll = args.include_invalidated === true || explicit(args.at) !== null;
   const kept: Relation[] = [];
-  const pages = keyset(
-    (last, limit) => listRelations(runner, ns, { ...args, skip: 0, limit, after: last ?? args.after }),
-    readsAll ? Number.MAX_SAFE_INTEGER : PAGE,
+  const pages = keyset((last, limit) =>
+    listRelations(runner, ns, { ...args, skip: 0, limit, after: last ?? args.after }),
   );
   for await (const rows of pages) {
     for (const r of rows) if ((r.certified_at !== null) === certified) kept.push(r);
@@ -5763,6 +6153,23 @@ async function scheduledPage<T extends Relation | Preference>(
   return page.slice(window.skip, window.skip + window.limit);
 }
 
+const SKEW_MS = 60_000;
+
+/**
+ * Reject a reference time more than one minute ahead of now, allowing for clock skew.
+ *
+ * @param name (string): the argument name for the error message.
+ * @param at (Date): the reference time.
+ * @param action (string): what the operation does relative to the time, for the error message.
+ */
+export function requireNotFuture(name: string, at: Date, action: string): void {
+  if (at.getTime() > Date.now() + SKEW_MS) {
+    throw new ValidationError(`${name} ${jsonIso(at)} is in the future; ${action} a past or present time`, {
+      field: name,
+    });
+  }
+}
+
 /**
  * Parse as_of, known_at, and a valid_from to valid_to range, reading a time with no offset as UTC; known_at alone sets both.
  *
@@ -5773,6 +6180,7 @@ async function scheduledPage<T extends Relation | Preference>(
  * @param validFrom (unknown): the inclusive start of an event-time range, in the same forms, or null.
  * @param validTo (unknown): the exclusive end of the range, or null.
  * @param validMode (unknown): "overlaps" (or null) to match versions valid at some time in the range, "starts" to match those that took effect in it.
+ * @param stored (boolean): knownAt is a stored write time, which may be ahead of this machine's clock.
  * @return (AsOf | null): the times to read at, or null to read the current graph.
  */
 export function parseAsOf(
@@ -5781,10 +6189,12 @@ export function parseAsOf(
   validFrom: unknown = null,
   validTo: unknown = null,
   validMode: unknown = "overlaps",
+  stored = false,
 ): AsOf | null {
   const at = now();
   const valid = parseTime(asOf, "as_of", at);
   const parsedKnown = parseTime(knownAt, "known_at", at);
+  if (parsedKnown !== null && !stored) requireNotFuture("known_at", parsedKnown, "read what the graph knew at");
   const known = isRelativeTime(knownAt) ? parsedKnown : endOfMilli(parsedKnown);
   const start = parseTime(validFrom, "valid_from", at);
   const end = parseTime(validTo, "valid_to", at);
@@ -5877,6 +6287,39 @@ function asKnown<T extends Relation | Preference>(version: T, known: Date | null
 }
 
 /**
+ * Find the first known retirement, including adjustments to a scheduled explicit end.
+ *
+ * @param ordered (readonly T[]): known versions in revision order.
+ * @param picked (T): the selected effective revision.
+ * @param known (Date | null): the time read on the knowledge axis.
+ * @return (T | null): the applicable retirement revision.
+ */
+function knownRetirement<T extends Relation | Preference>(
+  ordered: readonly T[],
+  picked: T,
+  known: Date | null,
+): T | null {
+  let retirement: T | null = null;
+  let scheduled = false;
+  for (const version of ordered) {
+    if (version.revision < picked.revision) continue;
+    const ended = version.invalidated_at;
+    if (
+      retirement !== null &&
+      (!scheduled || epochMicros(effectiveTime(version)) !== epochMicros(effectiveTime(retirement)) || ended === null)
+    )
+      break;
+    if (ended === null || !knownBy(version.invalidated_known_at, known)) continue;
+    if (retirement === null) {
+      const stamp = version.invalidated_known_at;
+      scheduled = version.invalidated_by === null && stamp !== null && epochMicros(ended) > epochMicros(stamp);
+    }
+    retirement = version;
+  }
+  return retirement;
+}
+
+/**
  * Pick the version of a relation or preference that was valid at a point in time.
  *
  * The picked version is the highest revision whose effective time is at or before asOf.valid, so a later write
@@ -5901,20 +6344,20 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
     if (epochMicros(effectiveTime(version)) <= at) picked = version;
   }
   if (picked === null) return null;
-  for (const version of ordered) {
-    const rel = version as Partial<Relation>;
-    const ended = rel.invalidated_at ?? null;
-    if (version.revision >= picked.revision && ended && knownBy(rel.invalidated_known_at ?? null, asOf.known)) {
-      if (epochMicros(ended) <= at) return null;
-      break;
-    }
-  }
+  const retirement = knownRetirement(ordered, picked, asOf.known);
+  if (retirement?.invalidated_at != null && epochMicros(retirement.invalidated_at) <= at) return null;
   if (asOf.known === null) return picked;
   const held = picked as Partial<Relation>;
   const update: Partial<Relation> = { is_current: picked.revision === ordered.at(-1)!.revision };
   if ((held.invalidated_at ?? null) !== null) {
     if (knownBy(held.invalidated_known_at ?? null, asOf.known)) update.is_current = false;
-    else Object.assign(update, { invalidated_at: null, invalidated_by: null, invalidated_known_at: null });
+    else
+      Object.assign(update, {
+        invalidated_at: null,
+        invalidated_by: null,
+        invalidated_known_at: null,
+        invalidated_reason: null,
+      });
   }
   if (held.certifications !== undefined) {
     const known = epochMicros(asOf.known);
@@ -5982,21 +6425,16 @@ function retiredAsOf<T extends Relation | Preference>(versions: readonly T[], as
   for (const version of ordered) {
     if (epochMicros(effectiveTime(version)) <= at) picked = version;
   }
-  for (const version of ordered) {
-    const ended = version.invalidated_at;
-    if (version.revision < picked.revision || !ended || !knownBy(version.invalidated_known_at, asOf.known)) {
-      continue;
-    }
-    if (epochMicros(ended) > at) return null;
-    return {
-      ...picked,
-      is_current: false,
-      invalidated_at: ended,
-      invalidated_by: version.invalidated_by,
-      invalidated_known_at: version.invalidated_known_at,
-    };
-  }
-  return null;
+  const retirement = knownRetirement(ordered, picked, asOf.known);
+  if (retirement?.invalidated_at == null || epochMicros(retirement.invalidated_at) > at) return null;
+  return {
+    ...picked,
+    is_current: false,
+    invalidated_at: retirement.invalidated_at,
+    invalidated_by: retirement.invalidated_by,
+    invalidated_known_at: retirement.invalidated_known_at,
+    invalidated_reason: retirement.invalidated_reason,
+  };
 }
 
 /**
@@ -6163,27 +6601,51 @@ export async function scheduledVersions(
     }
   }
   const ids = [...held].filter((oid) => relations || lower(oid.split(":", 1)[0]!) !== "relation").sort(comparePy);
+  return factVersions(runner, ns, ids);
+}
+
+/**
+ * Read every version of many relations and preferences.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param ids (string[]): relation and preference ids.
+ * @return (Promise<Map<string, (Relation | Preference)[]>>): the versions of each stored one by id.
+ */
+async function factVersions(
+  runner: Runner,
+  ns: string,
+  ids: string[],
+): Promise<Map<string, (Relation | Preference)[]>> {
+  const rids = ids.filter((oid) => lower(oid.split(":", 1)[0]!) === "relation");
   const found = new Map<string, (Relation | Preference)[]>();
-  for (const [rid, edges] of await relationVersions(runner, ns, relations ? ids : []))
-    found.set(rid, edges.map(relationOf));
-  for (const batch of batches(
-    ids.filter((pid) => !found.has(pid)),
-    RELATION_ID_BATCH,
-  )) {
-    let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_PROFILE, L_ENTITY, batch) : null;
-    if (rows === null) {
-      rows = [];
-      for (const pid of batch) rows.push(...(await runner.listEdgeVersions(ns, pid)));
-    }
-    for (const edge of rows) {
-      if (!isPreferenceType(edge.type)) continue;
-      const pid = idOf(edge.props);
-      const group = found.get(pid) ?? [];
-      if (!found.has(pid)) found.set(pid, group);
-      group.push(preferenceOf(edge));
-    }
-  }
+  for (const [rid, edges] of await relationVersions(runner, ns, rids)) found.set(rid, edges.map(relationOf));
+  const rest = ids.filter((pid) => !found.has(pid));
+  for (const [pid, edges] of await relationVersions(runner, ns, rest, "preference"))
+    found.set(pid, edges.map(preferenceOf));
   return found;
+}
+
+/**
+ * Keep the relations and preferences that were valid once and no longer are at a time.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param ids (string[]): relation and preference ids.
+ * @param asOf (AsOf | null): the time to judge at, or null for now.
+ * @return (Promise<Set<string>>): the ids whose versions had begun by then with none valid then.
+ */
+export async function supersededFacts(
+  runner: Runner,
+  ns: string,
+  ids: string[],
+  asOf: AsOf | null,
+): Promise<Set<string>> {
+  const at = asOf ?? { valid: now(), known: null };
+  const begun = (v: Relation | Preference): boolean =>
+    knownBy(v.created_at, at.known) && epochMicros(effectiveTime(asKnown(v, at.known))) <= epochMicros(at.valid);
+  const versions = [...(await factVersions(runner, ns, ids))];
+  return new Set(versions.filter(([, vs]) => versionAsOf(vs, at) === null && vs.some(begun)).map(([oid]) => oid));
 }
 
 export type ScheduleHeld = Map<string, readonly [string, Map<string, (Relation | Preference)[]> | null]>;
@@ -6410,6 +6872,36 @@ export async function withKnownSources<T extends Entity | Relation>(
 
 export type PropertyVersion = { properties: JsonObject; until: string };
 
+export const MOVE_MARKS = [
+  ["merge_to", "merge", L_MERGE],
+  ["retype_to", "retype", L_ENTITY],
+] as const;
+
+/**
+ * The marks of a merge or retype of an entity that has not finished, to write with it again.
+ *
+ * @param stored (Props): the entity as stored.
+ * @return (Props): merge_to or retype_to, the id the entity moves to, move_id, the attempt, and moved_in, the attempt that wrote the entity at its new id.
+ */
+export function moveMarks(stored: Props): Props {
+  const marks = [...MOVE_MARKS.map(([mark]) => mark), "move_id", "moved_in"];
+  return Object.fromEntries(marks.filter((mark) => stored[mark]).map((mark) => [mark, stored[mark]]));
+}
+
+/**
+ * Mark an entity with the move out of it that begins, or that a second run finishes.
+ *
+ * @param stored (Props): the entity as stored.
+ * @param mark ("merge_to" | "retype_to"): the kind of move.
+ * @param target (string): the id it moves to.
+ * @return (Props & { move_id: string }): the entity to write; an unfinished run of the same move keeps its move_id.
+ */
+export function beginMove(stored: Props, mark: "merge_to" | "retype_to", target: string): Props & { move_id: string } {
+  const same = stored[mark] === target ? (stored.move_id as string | null | undefined) : null;
+  const move_id = same || randomBytes(8).toString("hex");
+  return { ...stored, merge_to: null, retype_to: null, [mark]: target, move_id };
+}
+
 /**
  * The history_json field and manual mark to write with an entity, adding its stored properties when the write
  * replaces them.
@@ -6417,8 +6909,8 @@ export type PropertyVersion = { properties: JsonObject; until: string };
  * @param stored (Props | undefined): the entity as stored, or undefined when it is new.
  * @param properties (JsonObject | null): the properties written, or null to carry the history unchanged.
  * @param at (Date | null): when the write happens, which ends the stored properties.
- * @return (Props): history_json with each earlier set of properties and when it ended, and manual when
- * entities.create made the entity, or nothing.
+ * @return (Props): history_json with each earlier set of properties and when it ended, manual when
+ * entities.create made the entity, and the marks of a move that has not finished, or nothing.
  */
 export function propertyHistory(
   stored: Props | undefined,
@@ -6430,7 +6922,47 @@ export function propertyHistory(
   const old = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
   if (properties !== null && at !== null && !deepEqual(old, properties))
     history.push({ properties: old, until: toIso(at)! });
-  return { ...(history.length ? { history_json: dumps(history) } : {}), ...(stored.manual ? { manual: true } : {}) };
+  return {
+    ...(history.length ? { history_json: dumps(history) } : {}),
+    ...(stored.manual ? { manual: true } : {}),
+    ...moveMarks(stored),
+  };
+}
+
+/**
+ * Refuse a move while another merge or retype out of one of its entities, or into one that leaves, is unfinished.
+ *
+ * A merge has moved nothing before its record is stored, nor a retype before its new entity is, and a reverted merge is over, so a mark left by any of those does not count. The record or entity must carry the move_id of the mark, so one that another call wrote does not count either.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param stored (ReadonlyMap<string, Props>): the stored rows of the entities the move takes part in, by id.
+ * @param moves (ReadonlyMap<string, readonly [string, string]>): each entity that leaves its id to the mark and target of its move.
+ * @return (Promise<void>): nothing; throws ValidationError with code unfinished_move.
+ */
+export async function requireFinished(
+  runner: Runner,
+  ns: string,
+  stored: ReadonlyMap<string, Props>,
+  moves: ReadonlyMap<string, readonly [string, string]>,
+): Promise<void> {
+  const rows = [...stored.values()];
+  for (const [mark] of MOVE_MARKS) rows.push(...(await nodesWhere(runner, ns, L_ENTITY, mark, [...moves.keys()])));
+  for (const row of rows) {
+    for (const [mark, kind, label] of MOVE_MARKS) {
+      const [eid, target] = [idOf(row), row[mark] as string | null | undefined];
+      const own = moves.get(eid);
+      if (!target || (own?.[0] === mark && own[1] === target)) continue;
+      const written = await runner.getNode(ns, label, kind === "merge" ? ids.entityMergeId(target, eid) : target);
+      const attempt = written?.[kind === "merge" ? "move_id" : "moved_in"] ?? null;
+      if (written !== null && attempt === (row.move_id ?? null) && !written.reverted_at) {
+        throw new ValidationError(
+          `entity ${pyRepr(eid)} has an unfinished ${kind} into ${pyRepr(target)}; run that ${kind} again to finish it first`,
+          { code: "unfinished_move" },
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -6815,9 +7347,25 @@ export async function endRelation(
   const newest = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType))!;
   const count = counts.get(rid);
   const edge = count === undefined ? newest : { ...newest, props: { ...newest.props, source_count: count } };
-  const [ended] = await retireRelations(runner, ns, [[edge, null, when]], known);
+  const { invalidated_by: retiredBy, invalidated_at: retiredAt } = current;
+  let ended: Relation;
+  if (retiredBy !== null && !bySource(retiredBy) && retiredAt !== null && epochMicros(retiredAt) < epochMicros(when)) {
+    const explicit = retiredEdge(edge, null, when, known);
+    const bounded = retiredEdge(explicit, retiredBy, retiredAt, known);
+    const rows: EdgeWrite[] = [explicit, bounded].map((e) => [e.type, e.from_id, e.to_id, e.props]);
+    precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
+    await schedule(
+      runner,
+      ns,
+      rows.map((row) => row[3]),
+    );
+    await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
+    ended = relationOf(bounded);
+  } else {
+    ended = (await retireRelations(runner, ns, [[edge, null, when]], known))[0]!;
+  }
   await writeEvidence(runner, ns, records, known);
-  return ended!;
+  return ended;
 }
 
 /**
@@ -7382,15 +7930,15 @@ export async function replaceSource(
 }
 
 /**
- * List the relations, preferences, and decisions among some ids that touch an entity with one of some names, or that have one of some titles.
+ * List the entities among some ids with one of some names, the relations, preferences, and decisions that touch one, and the decisions with one of some titles.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param candidateIds (Iterable<string>): the candidate ids.
  * @param groups (ReadonlyArray<Iterable<string>>): sets of entity names or aliases to look for, matched by canonical name.
- * @param every (boolean): list only the candidates whose every end has a name of one set.
+ * @param every (boolean): list only the relations, preferences, and decisions whose every end has a name of one set.
  * @param titles (Iterable<string>): decision titles to look for, ignoring case.
- * @return (Set<string>): the candidates with an endpoint, subject, value, actor, or outcome of such a name, or such a title.
+ * @return (Set<string>): the candidates of such a name, with an endpoint, subject, value, actor, or outcome of one, or with such a title.
  */
 export async function heldTargets(
   runner: Runner,
@@ -7413,6 +7961,7 @@ export async function heldTargets(
     }
     const edge = await runner.getCurrentEdge(ns, rid);
     if (edge !== null) ends.set(rid, new Set([(edge.props.subject_entity as string) || edge.from_id, edge.to_id]));
+    else if (!every) ends.set(rid, new Set([rid]));
   }
   const rows = await nodesById(
     runner,
@@ -7462,6 +8011,254 @@ export async function restatedByHeld(
 }
 
 /**
+ * Record a version's evidence for the facts it keeps because of a dropped or held item, with the property values the
+ * versions it replaces gave them and it does not.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param version (string): the version that keeps them.
+ * @param held (ReadonlySet<string>): the ids to keep, from heldTargets and restatedByHeld.
+ * @param stale (ReadonlySet<string>): the ids the version did not produce again.
+ * @param evidence (readonly Evidence[]): the version's source-level evidence.
+ * @param known (Date): the timestamp of the write.
+ * @return (Set<string>): the ids recorded.
+ */
+export async function keepHeld(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  version: string,
+  held: ReadonlySet<string>,
+  stale: ReadonlySet<string>,
+  evidence: readonly Evidence[],
+  known: Date,
+): Promise<Set<string>> {
+  if (!held.size) return new Set();
+  const targets = [...held].sort(comparePy);
+  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets, { source_id: sourceId });
+  const versions = await evidenceVersions(runner, ns, rows);
+  const gave = new Map<string, JsonObject>();
+  const fresh = new Map<string, JsonObject>();
+  for (const row of rows.sort(evidenceOrder)) {
+    const sv = row.source_version as string;
+    if (versions.get(sv)?.replaced_by) continue;
+    const said = sv === version ? fresh : gave;
+    const target = row.target_id as string;
+    said.set(target, { ...said.get(target), ...evidenceValues(row).properties });
+  }
+  const values = new Map<string, StatedValues>();
+  for (const [target, props] of gave) {
+    const restated = fresh.get(target) ?? {};
+    const left = Object.entries(props).filter(([key]) => !Object.hasOwn(restated, key));
+    if (left.length) values.set(target, { properties: Object.fromEntries(left) });
+  }
+  const entities = await nodesById(runner, ns, L_ENTITY, targets);
+  const kept = targets.filter((t) => values.has(t) || (stale.has(t) && !entities.has(t)));
+  await recordEvidence(runner, ns, kept, evidence, known, values);
+  return new Set(kept);
+}
+
+/**
+ * Compare evidence rows so the oldest sort first.
+ *
+ * @param a (Props): a stored evidence row.
+ * @param b (Props): another one.
+ * @return (number): negative when a was recorded first, by id on a tie.
+ */
+function evidenceOrder(a: Props, b: Props): number {
+  return comparePy((a.created_at as string) ?? "", (b.created_at as string) ?? "") || comparePy(idOf(a), idOf(b));
+}
+
+/**
+ * Take the property values only withdrawn source versions stated off a target's newest properties.
+ *
+ * Each goes back to the newest value the target held that evidence which still counts states or that was written by
+ * hand, else to the newest one such evidence states, or is dropped. A value counts as written by hand when no source
+ * stated it by the time it was stored, and no later write cleared its key.
+ *
+ * @param sets (ReadonlyArray<readonly [Date, JsonObject]>): the target's property sets and when each was stored, oldest first.
+ * @param ended (ReadonlyMap<string, unknown>): the source versions being withdrawn, by id.
+ * @param rows (readonly Props[]): the target's evidence rows, oldest first.
+ * @param versions (ReadonlyMap<string, Props>): the stored source versions of the rows, by id.
+ * @param active (function): whether a row still counts.
+ * @return (JsonObject): the properties left.
+ */
+function valuesLeft(
+  sets: ReadonlyArray<readonly [Date, JsonObject]>,
+  ended: ReadonlyMap<string, unknown>,
+  rows: readonly Props[],
+  versions: ReadonlyMap<string, Props>,
+  active: (row: Props) => boolean,
+): JsonObject {
+  const out: JsonObject = { ...sets.at(-1)![1] };
+  const stated = new Map<string, Array<[Props, JsonObject[string]]>>();
+  for (const row of rows) {
+    for (const [key, value] of Object.entries(evidenceValues(row).properties ?? {})) {
+      if (!stated.has(key)) stated.set(key, []);
+      stated.get(key)!.push([row, value]);
+    }
+  }
+  for (const [key, said] of stated) {
+    const gone = said.filter(([row]) => ended.has(row.source_version as string));
+    if (!Object.hasOwn(out, key) || !gone.some(([, value]) => deepEqual(out[key], value))) continue;
+    const live = said.filter(([row]) => active(row)).map(([, value]) => value);
+    const bySource = (value: JsonObject[string], at: Date): boolean =>
+      said.some(([row, other]) => {
+        const wrote = fromIso((row.created_at as string | undefined) ?? null);
+        return (
+          knownBy(wrote, at) &&
+          ((wrote !== null && epochMicros(wrote) === epochMicros(at)) || deepEqual(other, value)) &&
+          !replacedBy(versions.get(row.source_version as string), at)
+        );
+      });
+    let cleared = false;
+    let found = false;
+    for (let i = sets.length - 1; i >= 0 && !found; i--) {
+      const [at, props] = sets[i]!;
+      if (!Object.hasOwn(props, key)) {
+        cleared = true;
+        continue;
+      }
+      const value = props[key]!;
+      const older = sets[i - 1]?.[1];
+      if (older !== undefined && Object.hasOwn(older, key) && deepEqual(older[key], value)) continue;
+      found = live.some((other) => deepEqual(value, other)) || !(cleared || bySource(value, at));
+      if (found) out[key] = value;
+    }
+    if (found) continue;
+    if (live.length) out[key] = live.at(-1)!;
+    else delete out[key];
+  }
+  return out;
+}
+
+/**
+ * Take the property values only the source versions being replaced stated off the entities and current relations they
+ * back (see valuesLeft). An entity keeps its earlier properties in its history, and a relation gets a new revision that
+ * starts when the version was replaced. When its current version takes effect later, the version valid now loses the values
+ * too while something still states it, and the later one keeps its start. A certified relation keeps its values, with a warning.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param marks (readonly NodeRow[]): the version marks replaceSource returned, not written yet.
+ * @param known (Date): the timestamp of the write.
+ * @return ([Map<string, Entity>, Map<string, Relation>, InsertWarning[]]): the changed entities and relations by id, and a warning per certified relation.
+ */
+export async function withdrawValues(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  marks: readonly NodeRow[],
+  known: Date,
+): Promise<[Map<string, Entity>, Map<string, Relation>, InsertWarning[]]> {
+  const entities = new Map<string, Entity>();
+  const relations = new Map<string, Relation>();
+  const warnings: InsertWarning[] = [];
+  const marked = new Map(marks);
+  const stored = await nodesById(runner, ns, L_SOURCE_VERSION, [...marked.keys()]);
+  const ended = new Map(
+    marks
+      .filter(([sv, row]) => row.replaced_by && !stored.get(sv)!.replaced_by)
+      .map(([sv, row]) => [sv, row.replaced_at as string]),
+  );
+  const said = await nodesWhere(runner, ns, L_EVIDENCE, "source_version", [...ended.keys()].sort(comparePy), {
+    source_id: sourceId,
+  });
+  const targets = [
+    ...new Set(said.filter((row) => evidenceValues(row).properties).map((row) => row.target_id as string)),
+  ].sort(comparePy);
+  if (!targets.length) return [entities, relations, warnings];
+  const isRelation = (t: string): boolean => lower(t.split(":", 1)[0]!) === "relation";
+  const rids = targets.filter(isRelation);
+  const eids = targets.filter((t) => !isRelation(t));
+  const ends = [...(await relationVersions(runner, ns, rids)).values()].flat().map((edge) => edge.from_id);
+  await lockNodes(runner, ns, L_ENTITY, [...new Set([...ends, ...eids])].sort(comparePy));
+  const evidence = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets);
+  const backing = new Map<string, Props[]>();
+  for (const row of evidence.sort(evidenceOrder)) {
+    const target = row.target_id as string;
+    if (!backing.has(target)) backing.set(target, []);
+    backing.get(target)!.push(row);
+  }
+  const versions = await evidenceVersions(runner, ns, evidence);
+  const active = (row: Props): boolean => {
+    const sv = row.source_version as string;
+    return !(marked.get(sv) ?? versions.get(sv))?.replaced_by;
+  };
+
+  const byType = new Map<string, NodeRow[]>();
+  for (const [eid, node] of await nodesById(runner, ns, L_ENTITY, eids)) {
+    const old = loadsStored<JsonObject>(node, "properties_json", {}, "object");
+    const history = loadsStored<PropertyVersion[]>(node, "history_json", [], "array");
+    const starts = [node.created_at as string, ...history.map((h) => h.until)];
+    const sets = [...history.map((h) => h.properties), old].map((p, i) => [fromIso(starts[i]!)!, p] as const);
+    const fresh = valuesLeft(sets, ended, backing.get(eid) ?? [], versions, active);
+    if (deepEqual(fresh, old)) continue;
+    const props = {
+      ...node,
+      ...propertyHistory(node, fresh, known),
+      properties_json: dumps(fresh),
+      updated_at: toIso(known),
+    };
+    const type = node.type as string;
+    if (!byType.has(type)) byType.set(type, []);
+    byType.get(type)!.push([eid, props]);
+    entities.set(eid, decodeEntity(props));
+  }
+  for (const [etype, group] of byType) {
+    for (const batch of batches(group)) await runner.upsertNodes(ns, L_ENTITY, batch, { extra_label: etype });
+  }
+
+  const updates: Array<[string, UpdateRelationArgs]> = [];
+  for (const [rid, edges] of await relationVersions(runner, ns, rids)) {
+    const revisions = edges.map(relationOf).sort((a, b) => a.revision - b.revision);
+    const current = revisions.at(-1)!;
+    if (!current.is_current) continue;
+    const rows = backing.get(rid) ?? [];
+    const sets = revisions.map((r) => [r.created_at, r.properties] as const);
+    const fresh = valuesLeft(sets, ended, rows, versions, active);
+    const edge = await validNow(runner, ns, current);
+    const was = edge === null ? current : relationOf(edge);
+    const seen = sets.filter((_, i) => revisions[i]!.revision <= was.revision);
+    const ahead = new Set(revisions.slice(seen.length).map((r) => toIso(r.created_at)));
+    const said = rows.filter((row) => !ahead.has(row.created_at as string));
+    const recorded = new Set(said.map((row) => row.created_at));
+    const backed = said.some(active) || seen.some(([created]) => !recorded.has(toIso(created)));
+    const nowFresh = backed ? valuesLeft(seen, ended, rows, versions, active) : was.properties;
+    if (deepEqual(fresh, current.properties) && deepEqual(nowFresh, was.properties)) continue;
+    if (current.certified_at !== null || was.certified_at !== null) {
+      const message = `relation ${rid} is certified, so it keeps property values source ${sourceId} no longer states`;
+      warnings.push(insertWarning("certified_kept", message));
+      continue;
+    }
+    const at = rows
+      .filter((row) => ended.has(row.source_version as string))
+      .map((row) => fromIso(ended.get(row.source_version as string)!)!)
+      .reduce((a, b) => (epochMicros(a) < epochMicros(b) ? b : a));
+    const moves = (r: Relation): boolean =>
+      epochMicros(effectiveTime(r)) < epochMicros(at) &&
+      (r.event_time !== null || epochMicros(at) < epochMicros(known));
+    updates.push([
+      rid,
+      {
+        set_properties: Object.fromEntries(
+          Object.entries(fresh).filter(([key, value]) => !deepEqual(value, current.properties[key])),
+        ),
+        remove_properties: Object.keys(current.properties).filter((key) => !Object.hasOwn(fresh, key)),
+        event_time: moves(current) ? at : null,
+        evidence: null,
+        valid_now: [nowFresh, moves(was) && !deepEqual(nowFresh, was.properties) ? at : was.event_time],
+      },
+    ]);
+  }
+  if (updates.length)
+    for (const rel of await updateRelations(runner, ns, updates, undefined, {}, known)) relations.set(rel.id, rel);
+  return [entities, relations, warnings];
+}
+
+/**
  * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version,
  * linked or not, is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
  * The retired relations' max_count endpoints are then settled again, bringing back a relation they had displaced, by
@@ -7474,6 +8271,7 @@ export async function restatedByHeld(
  * @param at (Date): when the source stopped stating its facts.
  * @param known (Date): the timestamp of the write.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
+ * @param values (boolean): take back the property values only the source stated (see withdrawValues).
  * @return ([string[], InsertWarning[]] | null): the retired relation ids and one warning per decision, or null when no version of the source is current.
  */
 export async function removeSource(
@@ -7483,6 +8281,7 @@ export async function removeSource(
   at: Date,
   known: Date,
   caps: ReadonlyMap<string, RelationCap> | null = null,
+  values = true,
 ): Promise<[string[], InsertWarning[]] | null> {
   await lockKeys(runner, ns, [ids.sourceNodeId(sourceId)]);
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
@@ -7499,6 +8298,7 @@ export async function removeSource(
     known,
   );
   await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
+  if (values) warnings.push(...(await withdrawValues(runner, ns, sourceId, marks, known))[2]);
   if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   return [retired, warnings];
 }
@@ -7664,19 +8464,14 @@ async function unstate(
   others: readonly Props[],
   staying: ReadonlySet<string>,
 ): Promise<void> {
-  const ordered = (list: readonly Props[]): Props[] =>
-    [...list].sort(
-      (a, b) =>
-        comparePy((a.created_at as string) ?? "", (b.created_at as string) ?? "") || comparePy(idOf(a), idOf(b)),
-    );
   const gone = new Map<string, StatedValues>();
-  for (const row of ordered(erased)) {
+  for (const row of [...erased].sort(evidenceOrder)) {
     const target = row.target_id as string;
     if (staying.has(target)) gone.set(target, addValues(gone.get(target) ?? {}, evidenceValues(row)));
   }
   const kept = new Map<string, Map<string, unknown[]>>();
   const named = new Map<string, Set<string>>();
-  for (const row of ordered(others)) {
+  for (const row of [...others].sort(evidenceOrder)) {
     const target = row.target_id as string;
     const values = evidenceValues(row);
     const byKey = kept.get(target) ?? new Map<string, unknown[]>();
@@ -7796,7 +8591,7 @@ export async function eraseSource(
   };
   if (dryRun) return counts;
   const known = now();
-  const retired = await removeSource(runner, ns, sourceId, known, known);
+  const retired = await removeSource(runner, ns, sourceId, known, known, null, false);
   const versionsOf = await relationVersions(runner, ns, kinds.get("relation")!);
   const newest = [...versionsOf.values()].map((edges) => newestEdge(edges)!);
   for (const eid of [...new Set(newest.map((e) => e.from_id))].sort(comparePy)) {
@@ -7829,7 +8624,7 @@ export async function eraseSource(
       deleted.push(await deletePreference(runner, ns, pid));
     }
   }
-  for (const tid of decisions) if (await deleteTraceQuietly(runner, ns, tid)) counts.deleted_decisions += 1;
+  counts.deleted_decisions += await deleteTracesQuietly(runner, ns, new Map(decisions.map((tid) => [tid, new Set()])));
   deleted.push(await deleteEntities(runner, ns, entities, caps));
   for (const result of deleted) {
     for (const key of Object.keys(NO_DELETES).filter((k) => k !== "warnings") as DeleteCount[]) {
@@ -7851,29 +8646,59 @@ export async function eraseSource(
 }
 
 /**
- * Describe a stored source: its versions, the current one, when it was retired, and what it backs.
+ * Describe stored sources: their versions, the current one, when each was retired, and what it backs.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
+ * @param sources (readonly Props[]): the source nodes.
+ * @return (SourceInfo[]): the sources, in the given order.
+ */
+async function sourceInfos(runner: Runner, ns: string, sources: readonly Props[]): Promise<SourceInfo[]> {
+  const sourceIds = sources.map((row) => row.source_id as string);
+  const versions = new Map<string, Props[]>(sourceIds.map((id) => [id, []]));
+  const targets = new Map<string, Set<string>>(sourceIds.map((id) => [id, new Set()]));
+  const stored = await nodesWhere(runner, ns, L_SOURCE_VERSION, "source_id", sourceIds);
+  for (const row of stored) versions.get(row.source_id as string)!.push(row);
+  const filter = { from_label: L_SOURCE, to_label: L_SOURCE_VERSION, type: R_HAS_VERSION };
+  const marked = stored.filter((v) => (v.replaced_by ?? null) !== null).map(idOf);
+  const replaced = new Set((await edgesAt(runner, ns, filter, "to_in", marked)).map((edge) => edge.to_id));
+  for (const batch of batches(sourceIds)) {
+    for await (const rows of pages(nodeListing(runner, ns, L_EVIDENCE, { any_of: { source_id: batch } }), BATCH)) {
+      for (const row of rows) {
+        if (!replaced.has(row.source_version as string))
+          targets.get(row.source_id as string)!.add(row.target_id as string);
+      }
+    }
+  }
+  return sources.map((row) => {
+    const id = row.source_id as string;
+    return sourceInfo(row, versions.get(id)!, targets.get(id)!);
+  });
+}
+
+/**
+ * Describe one stored source from its version nodes and the ids it backs.
+ *
  * @param row (Props): the source node.
+ * @param stored (readonly Props[]): its version nodes.
+ * @param targets (ReadonlySet<string>): the ids with evidence from a version of it that was not replaced.
  * @return (SourceInfo): the source.
  */
-async function sourceInfo(runner: Runner, ns: string, row: Props): Promise<SourceInfo> {
-  const sourceId = row.source_id as string;
-  const rows = (await versionNodes(runner, ns, sourceId)).sort(
+function sourceInfo(row: Props, stored: readonly Props[], targets: ReadonlySet<string>): SourceInfo {
+  const rows = [...stored].sort(
     (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
   );
   const current = unreplaced(rows);
   const ended = rows.filter((v) => v.replaced_at).map((v) => fromIso(v.replaced_at as string)!.getTime());
   const kinds: Record<string, number> = { relation: 0, preference: 0, decision: 0, entity: 0 };
-  for (const target of await sourceTargets(runner, ns, sourceId)) {
+  for (const target of targets) {
     const kind = target.split(":", 1)[0]!;
     kinds[kind in kinds ? kind : "entity"]! += 1;
   }
   const versions = rows.map(decodeSourceVersion);
   return {
     id: row.id as string,
-    source_id: sourceId,
+    source_id: row.source_id as string,
     source_version: current.at(-1) ?? null,
     versions,
     created_at: versions[0]?.created_at ?? null,
@@ -7895,7 +8720,7 @@ async function sourceInfo(runner: Runner, ns: string, row: Props): Promise<Sourc
  */
 export async function getSource(runner: Runner, ns: string, sourceId: string): Promise<SourceInfo | null> {
   const row = await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId));
-  return row === null ? null : sourceInfo(runner, ns, row);
+  return row === null ? null : (await sourceInfos(runner, ns, [row]))[0]!;
 }
 
 /**
@@ -7944,9 +8769,7 @@ export async function listSources(
   args: { skip: number; limit: number; after?: string | null },
 ): Promise<SourceInfo[]> {
   const rows = await runner.matchNodes(ns, L_SOURCE, { skip: args.skip, limit: args.limit, id_gt: args.after });
-  const out: SourceInfo[] = [];
-  for (const row of rows) out.push(await sourceInfo(runner, ns, row));
-  return out;
+  return sourceInfos(runner, ns, rows);
 }
 
 /**
@@ -7988,6 +8811,68 @@ async function sourceSupport(
     r.source_version === `${r.source_id}:manual` ||
     (r.source_id === sourceId ? !restated && r.source_version === keep : !replaced.has(r.source_version as string));
   return [support, active];
+}
+
+/**
+ * Delete the stand-in entities only withdrawn versions of a source stated, not edited since, that no fact uses.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source that no longer states them.
+ * @param candidates (string[]): the candidate ids, of any kind.
+ * @param standIn (string): the type extraction gives a name it could not type.
+ * @return (Promise<void>): nothing.
+ */
+export async function dropStandIns(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  candidates: readonly string[],
+  standIn: string,
+): Promise<void> {
+  const found = new Map(
+    [...(await nodesById(runner, ns, L_ENTITY, [...candidates].sort(comparePy)))].filter(
+      ([, row]) => row.type === standIn && !row.placeholder,
+    ),
+  );
+  if (!found.size) return;
+  const [support, active] = await sourceSupport(runner, ns, sourceId, null, [...found.keys()], true);
+  const micros = (iso: unknown) => epochMicros(fromIso(iso as string)!);
+  const loose = [...found].flatMap(([eid, row]) => {
+    const rows = support.get(eid) ?? [];
+    const older = rows.some((r) => r.created_at && micros(row.created_at) < micros(r.created_at));
+    const edited = rows.every((r) => r.created_at && micros(r.created_at) < micros(row.updated_at ?? row.created_at));
+    const kept = rows.some(active) || older || edited;
+    return rows.length && !kept ? [eid] : [];
+  });
+  if (!loose.length) return;
+  const used = new Set<string>();
+  const current = { to_label: L_ENTITY, current_only: true };
+  for (const edge of [
+    ...(await edgesAt(runner, ns, { ...current, from_label: L_ENTITY }, "from_in", loose)),
+    ...(await edgesAt(runner, ns, { ...current, from_label: L_ENTITY }, "to_in", loose)),
+    ...(await edgesAt(runner, ns, { ...current, from_label: L_PROFILE }, "to_in", loose)),
+  ]) {
+    used.add(edge.from_id);
+    used.add(edge.to_id);
+  }
+  const profiles = loose.map(ids.profileId);
+  for (const edge of await edgesAt(runner, ns, { from_label: L_PROFILE, current_only: true }, "from_in", profiles)) {
+    used.add(edge.props.subject_entity as string);
+  }
+  for (const edge of await preferencesAbout(runner, ns, new Set(loose))) used.add(edge.props.about_entity as string);
+  const tids = new Set(await tracesNamingEntities(runner, ns, loose));
+  for (const tid of (await tracesTouchingEntities(runner, ns, loose)).keys()) tids.add(tid);
+  for (const trace of await getTraces(runner, ns, [...tids].sort(comparePy))) {
+    if (trace.status === "reversed") continue;
+    for (const eid of [trace.actor_entity, trace.outcome_entity, ...trace.alternative_entities]) if (eid) used.add(eid);
+    for (const step of trace.steps) used.add(step.from_entity).add(step.to_entity);
+  }
+  await deleteEntities(
+    runner,
+    ns,
+    loose.filter((eid) => !used.has(eid)),
+  );
 }
 
 /**
@@ -8577,7 +9462,7 @@ export async function deleteRelation(
 }
 
 /**
- * Create an entity's profile node and its link once, returning the profile id.
+ * Return the id of one subject's preference profile, as ensureProfiles does.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -8586,20 +9471,59 @@ export async function deleteRelation(
  * @return (string): the profile id.
  */
 export async function ensureProfile(runner: Runner, ns: string, subjectId: string, createdAt: Date): Promise<string> {
-  const pid = ids.profileId(subjectId);
-  if (await runner.nodeExists(ns, L_PROFILE, pid)) return pid;
-  if (!(await runner.nodeExists(ns, L_ENTITY, subjectId))) {
-    throw new ValidationError(`preference references unknown subject entity ${pyRepr(subjectId)}`, {
-      code: "unknown_reference",
-    });
-  }
-  await runner.upsertNode(ns, L_PROFILE, pid, { id: pid, ns, subject_entity: subjectId, created_at: toIso(createdAt) });
-  await runner.createEdge(ns, R_HAS_PROFILE, L_ENTITY, subjectId, L_PROFILE, pid, {
+  return (await ensureProfiles(runner, ns, [subjectId], createdAt)).get(subjectId)!;
+}
+
+/**
+ * Return the ids of some subjects' preference profiles, creating the missing profile nodes and their links.
+ *
+ * A profile counts as missing until its link is stored, so a retry finishes a write cut off before the links.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param subjects (Iterable<string>): the subject entity ids.
+ * @param createdAt (Date): the timestamp of a new profile.
+ * @return (Map<string, string>): each subject's profile id.
+ */
+export async function ensureProfiles(
+  runner: Runner,
+  ns: string,
+  subjects: Iterable<string>,
+  createdAt: Date,
+): Promise<Map<string, string>> {
+  const profiles = new Map([...subjects].map((subject) => [subject, ids.profileId(subject)]));
+  const filter = { from_label: L_ENTITY, to_label: L_PROFILE, type: R_HAS_PROFILE };
+  const linked = await edgesAt(runner, ns, filter, "to_in", dedupList([...profiles.values()]));
+  const held = new Set(linked.map((edge) => edge.to_id));
+  const added = [...profiles].filter(([, pid]) => !held.has(pid));
+  const present = await existing(
+    runner,
     ns,
-    id: childEdgeId(R_HAS_PROFILE, pid),
-    revision: 1,
-  });
-  return pid;
+    L_ENTITY,
+    added.map(([subject]) => subject),
+  );
+  for (const [subject] of added) {
+    if (!present.has(subject)) {
+      throw new ValidationError(`preference references unknown subject entity ${pyRepr(subject)}`, {
+        code: "unknown_reference",
+      });
+    }
+  }
+  const at = toIso(createdAt);
+  for (const batch of batches(added)) {
+    const rows = batch.map(([subject, id]): [string, Props] => [
+      id,
+      { id, ns, subject_entity: subject, created_at: at },
+    ]);
+    await runner.upsertNodes(ns, L_PROFILE, rows);
+  }
+  for (const batch of batches(added)) {
+    const links = batch.map(([subject, pid]): EdgeWrite => {
+      return [R_HAS_PROFILE, subject, pid, { ns, id: childEdgeId(R_HAS_PROFILE, pid), revision: 1 }];
+    });
+    await runner.createEdges(ns, L_ENTITY, L_PROFILE, links);
+  }
+  return profiles;
 }
 
 type PreferenceEnds = Pick<Preference, "value_entity" | "profile_id" | "stance">;
@@ -8670,17 +9594,20 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param pref (Preference): the version just written.
+ * @param given (Map<string, Preference> | null): the current preferences of its subject and key by id, updated in place, or null to read them.
  * @return ([Preference, InsertWarning[]]): the written version, retired when an opposite stance that took effect later stays current, with a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
  */
 export async function settlePreference(
   runner: Runner,
   ns: string,
   pref: Preference,
+  given: Map<string, Preference> | null = null,
 ): Promise<[Preference, InsertWarning[]]> {
-  const rivals = await keyRivals(runner, ns, pref);
+  const held = given ?? (await keyRivals(runner, ns, [pref])).get(slotOf(pref))!;
+  const rivals = [...held.values()].sort((a, b) => comparePy(a.id, b.id));
   const warnings: InsertWarning[] = [];
   for (const old of rivals) {
-    if (old.value_entity !== pref.value_entity || old.stance === pref.stance || !pref.is_current) continue;
+    if (!opposes(old, pref) || !pref.is_current) continue;
     const [newer, older] = effectiveTime(old).getTime() > effectiveTime(pref).getTime() ? [old, pref] : [pref, old];
     const ended = { is_current: false, invalidated_by: newer.id };
     const times = { invalidated_at: effectiveTime(newer), invalidated_known_at: pref.created_at };
@@ -8691,29 +9618,47 @@ export async function settlePreference(
     await schedule(runner, ns, [{ id: older.id, ...stamps }]);
     await runner.updateCurrentEdge(ns, older.id, { ...ended, ...stamps });
     if (older === pref) pref = { ...pref, ...ended, ...times };
+    else held.delete(older.id);
     const message = `preference ${older.id} was superseded by ${newer.id}, its opposite stance on the same value`;
     warnings.push(insertWarning("preference_superseded", message));
   }
   const changed = valueChanged(pref, rivals);
+  if (pref.is_current) held.set(pref.id, pref);
   return [pref, changed === null ? warnings : [...warnings, changed]];
 }
 
+const slotOf = (pref: Preference): string => JSON.stringify([pref.subject_entity, pref.key]);
+
+const opposes = (old: Preference, pref: Preference): boolean =>
+  old.value_entity === pref.value_entity && old.stance !== pref.stance;
+
 /**
- * Read the current preferences of a preference's subject and key.
+ * Read the current preferences of the subject and key of some preferences.
+ *
+ * A few keys are read one by one, more keys with one read of everything those subjects prefer.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param pref (Preference): the preference.
- * @return (Preference[]): the current preferences of its subject and key, by id, itself included.
+ * @param prefs (readonly Preference[]): the preferences.
+ * @return (Map<string, Map<string, Preference>>): the current preferences by id, under the slotOf of their subject and key.
  */
-async function keyRivals(runner: Runner, ns: string, pref: Preference): Promise<Preference[]> {
-  const rows = await allEdges(runner, ns, {
-    from_label: L_PROFILE,
-    to_label: null,
-    current_only: true,
-    equals: { subject_entity: pref.subject_entity, key: pref.key },
-  });
-  return rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+async function keyRivals(
+  runner: Runner,
+  ns: string,
+  prefs: readonly Preference[],
+): Promise<Map<string, Map<string, Preference>>> {
+  const held = new Map(prefs.map((pref) => [slotOf(pref), new Map<string, Preference>()]));
+  const profiles = dedupList(prefs.map((pref) => pref.profile_id));
+  const keys = dedupList(prefs.map((pref) => pref.key));
+  for (const equals of keys.length <= KEY_READS ? keys.map((key) => ({ key })) : [null]) {
+    const filter = { from_label: L_PROFILE, to_label: null, current_only: true, equals };
+    for (const edge of await edgesAt(runner, ns, filter, "from_in", profiles)) {
+      if (!isPreferenceType(edge.type)) continue;
+      const old = preferenceOf(edge);
+      held.get(slotOf(old))?.set(old.id, old);
+    }
+  }
+  return held;
 }
 
 /**
@@ -8826,7 +9771,8 @@ export async function recheckValueChanges(
       out.push(w);
       continue;
     }
-    const changed = valueChanged(pref, await keyRivals(runner, ns, pref));
+    const rivals = (await keyRivals(runner, ns, [pref])).get(slotOf(pref))!;
+    const changed = valueChanged(pref, [...rivals.values()]);
     if (changed !== null) out.push(changed);
   }
   return out;
@@ -8875,17 +9821,18 @@ export async function requirePreferenceIdentities(
   ns: string,
   preferences: readonly ParsedPreferenceInput[],
 ): Promise<void> {
+  const pidOf = (p: ParsedPreferenceInput) =>
+    p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity);
   const identities = new Map<string, string>();
+  for (const [pid, edges] of await relationVersions(runner, ns, dedupList(preferences.map(pidOf)), "preference")) {
+    const current = edges.find((edge) => edge.props.is_current);
+    if (current) identities.set(pid, preferenceIdentity(preferenceOf(current)));
+  }
   for (const pref of preferences) {
-    const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
     const given = preferenceIdentity(pref);
-    let stored = identities.get(pid);
-    if (stored === undefined) {
-      const current = await getPreference(runner, ns, pid);
-      stored = current === null ? given : preferenceIdentity(current);
-      identities.set(pid, stored);
-    }
-    requireSamePreference(pid, stored, given);
+    const stored = identities.get(pidOf(pref)) ?? given;
+    identities.set(pidOf(pref), stored);
+    requireSamePreference(pidOf(pref), stored, given);
   }
 }
 
@@ -8907,49 +9854,45 @@ async function standsAgain(runner: Runner, ns: string, pref: Preference, sourceI
 }
 
 /**
- * Insert-semantics upsert of a preference: merge properties, versioning on change.
+ * Decide the version an upsert of a preference writes: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it, names an event time after its retirement, or, with settle, is an undated statement from a source that never stated it or finds the opposite stance deleted. One a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it, names an event time after its retirement, or, with settle, is an undated statement from a source that never stated it or finds the opposite stance deleted. One a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
+ * @param pid (string): the preference id.
  * @param pref (ParsedPreferenceInput): the preference to upsert.
+ * @param edges (readonly EdgeRow[]): every stored version of it, read under its lock.
+ * @param claim (Claim): the write attempt's claim on it, taken before that read.
  * @param defaultEventTime (Date | null): the fallback event time.
  * @param createdAt (Date): the timestamp.
- * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
- * @param settle (boolean): retire the opposite stance and warn on other values; merges and unmerges turn it off.
- * @param returned (ReadonlySet<string>): the ids the source states again after its current text dropped them, which come back even when unchanged (see returnedTargets).
- * @param sourceId (string | null): the source that states it, or null without one.
- * @return (Preference): the stored version, still retired when the write left a retired one unchanged.
+ * @param settle (boolean): passed on as upsertPreferences takes it.
+ * @param returned (ReadonlySet<string>): passed on as upsertPreferences takes it.
+ * @param sourceId (string | null): passed on as upsertPreferences takes it.
+ * @return ([Preference | null, Props | null]): the newest stored version, and the encoded version to write, or null when the write changes nothing.
  */
-export async function upsertPreference(
+async function nextPreference(
   runner: Runner,
   ns: string,
+  pid: string,
   pref: ParsedPreferenceInput,
+  edges: readonly EdgeRow[],
+  claim: Claim,
   defaultEventTime: Date | null,
   createdAt: Date,
-  warnings: InsertWarning[] | null = null,
-  settle = true,
-  returned: ReadonlySet<string> = new Set(),
-  sourceId: string | null = null,
-): Promise<Preference> {
-  validateStrength(pref.strength);
-  validateOwnId("preference", pref.id);
-  const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
+  settle: boolean,
+  returned: ReadonlySet<string>,
+  sourceId: string | null,
+): Promise<[Preference | null, Props | null]> {
   let named = pref.event_time ?? defaultEventTime ?? null;
-  await requirePreferenceRefs(runner, ns, pref);
-  const profileId = await ensureProfile(runner, ns, pref.subject_entity, createdAt);
-
-  const claim = takeClaim(runner, ns, pid);
-  await runner.lockNode(ns, L_PROFILE, profileId);
-  const base = await newestPreference(runner, ns, pid);
+  const latest = newestEdge(edges);
+  const base = latest === null ? null : preferenceOf(latest);
   const current = base?.is_current ? base : null;
   if (current !== null) foundCurrent(claim);
   else if (base !== null) requireUnshared(claim, pid, "preference");
   if (base !== null) requireSamePreference(pid, preferenceIdentity(base), preferenceIdentity(pref));
   if (base !== null && named !== null && toIso(named) !== toIso(base.event_time)) {
-    const versions = (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf);
-    if (correctedAway(named, versions)) named = base.event_time;
+    if (correctedAway(named, edges.map(preferenceOf))) named = base.event_time;
   }
   const eventTime = named ?? (base?.invalidated_at == null ? (base?.event_time ?? null) : null);
   const strength = base === null || pref.strength != null ? pref.strength : base.strength;
@@ -8974,7 +9917,7 @@ export async function upsertPreference(
     sameStrength(base.strength, strength) &&
     base.about_entity === aboutEntity &&
     deepEqual(base.properties, mergedProps);
-  if (same && current !== null && toIso(current.event_time) === toIso(eventTime)) return current;
+  if (same && current !== null && toIso(current.event_time) === toIso(eventTime)) return [base, null];
   const undated = named === null && base?.invalidated_at != null && createdAt >= base.invalidated_at ? sourceId : null;
   if (
     same &&
@@ -8984,15 +9927,8 @@ export async function upsertPreference(
     (named === null || named.getTime() <= base.invalidated_at.getTime()) &&
     !(settle && (await standsAgain(runner, ns, base, undated)))
   )
-    return base;
-  const ends = { value_entity: pref.value_entity, profile_id: profileId, stance: pref.stance };
-  const written = await writePreferenceVersion(runner, ns, ends, props, current !== null);
-  if (current === null && settle) {
-    const [settled, found] = await settlePreference(runner, ns, written);
-    warnings?.push(...found);
-    return settled;
-  }
-  return written;
+    return [base, null];
+  return [base, props];
 }
 
 /**
@@ -9001,7 +9937,10 @@ export async function upsertPreference(
  * Later properties overwrite earlier ones and keep their null values so a stored key is still removed, and a later
  * strength, about_entity, or event time replaces an earlier one only when it is given. A repeated id writes at most
  * one new revision, and replaying the same inputs writes none. With settle, an input whose stance differs from the
- * last one given for its subject, key, and value is not written and is left out of the result.
+ * last one given for its subject, key, and value is not written and is left out of the result, and a preference that
+ * becomes current settles with its opposite stance by effective time (see settlePreference). They are read and written
+ * in batches, except that one with a current opposite stance is written on its own, so a write cut off between the two
+ * leaves at most one such pair.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -9009,10 +9948,10 @@ export async function upsertPreference(
  * @param defaultEventTime (Date | null): the fallback event time.
  * @param createdAt (Date): the timestamp.
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
- * @param settle (boolean): passed to upsertPreference, and drops inputs a later opposite stance overrides.
- * @param returned (ReadonlySet<string>): passed to upsertPreference.
- * @param sourceId (string | null): passed to upsertPreference.
- * @return (Preference[]): each written input's stored version, in input order.
+ * @param settle (boolean): retire the opposite stance, warn on other values, and drop inputs a later opposite stance overrides; merges and unmerges turn it off.
+ * @param returned (ReadonlySet<string>): the ids the source states again after its current text dropped them, which come back even when unchanged (see returnedTargets).
+ * @param sourceId (string | null): the source that states them, or null without one.
+ * @return (Preference[]): each written input's stored version, in input order, still retired when the write left a retired one unchanged.
  */
 export async function upsertPreferences(
   runner: Runner,
@@ -9047,13 +9986,83 @@ export async function upsertPreferences(
       about_entity: pref.about_entity ?? first.about_entity,
     });
   }
+  const kept = new Map([...folded].filter(([, pref]) => !settle || last.get(valueKey(pref)) === pref.stance));
+  const given = [...kept.values()];
+  const refs = given.flatMap((p) => [p.value_entity, p.about_entity]).filter((eid) => eid != null);
+  const known = await existing(runner, ns, L_ENTITY, refs);
+  for (const pref of given) {
+    validateStrength(pref.strength);
+    validateOwnId("preference", pref.id);
+    if (![pref.value_entity, pref.about_entity].every((eid) => eid == null || known.has(eid)))
+      await requirePreferenceRefs(runner, ns, pref);
+  }
+  const subjects = given.map((pref) => pref.subject_entity);
+  const profiles = await ensureProfiles(runner, ns, subjects, createdAt);
+  const claims = new Map([...kept.keys()].map((pid) => [pid, takeClaim(runner, ns, pid)]));
+  await lockNodes(runner, ns, L_PROFILE, [...profiles.values()].sort(comparePy));
+  const versions = await relationVersions(runner, ns, [...kept.keys()], "preference");
   const stored = new Map<string, Preference>();
-  for (const [pid, pref] of folded) {
-    if (settle && last.get(valueKey(pref)) !== pref.stance) continue;
-    stored.set(
+  const retired: EdgeWrite[] = [];
+  const rows: EdgeWrite[] = [];
+  const fresh = new Map<string, Props>();
+  const write = (p: Preference, props: Props): EdgeWrite => [
+    preferenceEdgeType(p.stance),
+    p.profile_id,
+    p.value_entity,
+    props,
+  ];
+  for (const [pid, pref] of kept) {
+    const edges = versions.get(pid) ?? [];
+    const [base, props] = await nextPreference(
+      runner,
+      ns,
       pid,
-      await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle, returned, sourceId),
+      pref,
+      edges,
+      claims.get(pid)!,
+      defaultEventTime,
+      createdAt,
+      settle,
+      returned,
+      sourceId,
     );
+    if (props === null) {
+      stored.set(pid, base!);
+      continue;
+    }
+    const { value_entity, stance } = pref;
+    const next = decodePreference(props, { value_entity, stance, profile_id: profiles.get(pref.subject_entity)! });
+    stored.set(pid, next);
+    if (base?.is_current) {
+      retired.push(write(next, { ...newestEdge(edges)!.props, is_current: false }));
+      rows.push(write(next, props));
+    } else fresh.set(pid, props);
+  }
+  const rivals = await keyRivals(runner, ns, settle ? [...fresh.keys()].map((pid) => stored.get(pid)!) : []);
+  for (const [pid, pref] of stored) {
+    const held = rivals.get(slotOf(pref));
+    const props = fresh.get(pid);
+    if (props === undefined) {
+      if (held?.has(pid)) held.set(pid, pref);
+      continue;
+    }
+    if (held && [...held.values()].some((old) => opposes(old, pref))) {
+      await writePreferenceVersion(runner, ns, pref, props, false);
+    } else rows.push(write(pref, props));
+    if (held) {
+      const [settled, found] = await settlePreference(runner, ns, pref, held);
+      stored.set(pid, settled);
+      warnings?.push(...found);
+    }
+  }
+  if (rows.length) {
+    precheckEdges(runner, ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
+    await schedule(
+      runner,
+      ns,
+      rows.map(([, , , props]) => props),
+    );
+    await runner.createEdges(ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
   }
   return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
 }
@@ -9443,18 +10452,15 @@ function stepEnds(s: DecisionStep): string[] {
  * @return (DecisionStep[]): the steps; throws ValidationError for an id with no version.
  */
 async function resolveSteps(runner: Runner, ns: string, stepRelIds: readonly string[]): Promise<DecisionStep[]> {
-  const versions = runner.edgeVersions ? await runner.edgeVersions(ns, null, null, dedupList(stepRelIds)) : null;
-  const newest = new Map<string, EdgeRow>();
-  for (const edge of versions ?? []) if (isRelationType(edge.type)) keepNewest(newest, edge);
+  const versions = await relationVersions(runner, ns, dedupList(stepRelIds));
   const steps: DecisionStep[] = [];
   for (const [order, relId] of stepRelIds.entries()) {
-    const found = newest.get(relId);
-    const rel = versions === null ? await newestRelation(runner, ns, relId) : found ? relationOf(found) : null;
-    if (rel === null)
+    const edge = newestEdge(versions.get(relId) ?? []);
+    if (edge === null)
       throw new ValidationError(`decision step references unknown relation ${pyRepr(relId)}`, {
         code: "unknown_reference",
       });
-    steps.push({ order, relation_id: relId, from_entity: rel.from_entity, to_entity: rel.to_entity });
+    steps.push({ order, relation_id: relId, from_entity: edge.from_id, to_entity: edge.to_id });
   }
   return steps;
 }
@@ -9840,7 +10846,7 @@ export async function listTraces(
 
 export async function deleteTrace(runner: Runner, ns: string, tid: string): Promise<DeleteResult> {
   requireStr("decision id", tid);
-  if (!(await deleteTraceQuietly(runner, ns, tid))) {
+  if (!(await deleteTracesQuietly(runner, ns, new Map([[tid, new Set()]])))) {
     throw new NotFoundError("DecisionTrace", tid, undefined, { namespace: ns });
   }
   await deleteEvidence(runner, ns, tid);
@@ -9864,17 +10870,41 @@ export function similarNamespaces(ns: string, held: Iterable<NamespaceInfo>): st
 }
 
 /**
- * List the namespaces that hold entities, sources, or decisions, with their entity and current relation counts.
+ * List the namespaces that hold entities, sources, or decisions, with what each holds by kind.
  *
  * @param runner (Runner): the graph runner.
  * @return (NamespaceInfo[]): one entry per namespace, in name order.
  */
 export async function listNamespaces(runner: Runner): Promise<NamespaceInfo[]> {
-  const entities = await runner.countNodesByNs(L_ENTITY);
-  const relations = await runner.countEdgesByNs(L_ENTITY, L_ENTITY, { current_only: true });
-  const held = new Set([...entities.keys(), ...relations.keys()]);
-  for (const label of [L_SOURCE, L_TRACE]) for (const ns of (await runner.countNodesByNs(label)).keys()) held.add(ns);
-  return [...held]
-    .sort(comparePy)
-    .map((ns) => ({ namespace: ns, entities: entities.get(ns) ?? 0, relations: relations.get(ns) ?? 0 }));
+  const counts = {
+    entities: await runner.countNodesByNs(L_ENTITY),
+    relations: await runner.countEdgesByNs(L_ENTITY, L_ENTITY, { current_only: true }),
+    relation_history: await runner.countEdgesByNs(L_ENTITY, L_ENTITY),
+    preferences: await runner.countEdgesByNs(L_PROFILE, L_ENTITY, { current_only: true }),
+    preference_history: await runner.countEdgesByNs(L_PROFILE, L_ENTITY),
+    decisions: await runner.countNodesByNs(L_TRACE),
+    sources: await runner.countNodesByNs(L_SOURCE),
+    passages: await runner.countNodesByNs(L_CHUNK),
+  };
+  for (const [current, every] of [
+    [counts.relations, counts.relation_history],
+    [counts.preferences, counts.preference_history],
+  ]) {
+    for (const [ns, n] of every) every.set(ns, n - (current.get(ns) ?? 0));
+  }
+  const held = new Set(
+    [counts.entities, counts.relations, counts.sources, counts.decisions].flatMap((m) => [...m.keys()]),
+  );
+  const of = (ns: string, by: Map<string, number>) => by.get(ns) ?? 0;
+  return [...held].sort(comparePy).map((ns) => ({
+    namespace: ns,
+    entities: of(ns, counts.entities),
+    relations: of(ns, counts.relations),
+    relation_history: of(ns, counts.relation_history),
+    preferences: of(ns, counts.preferences),
+    preference_history: of(ns, counts.preference_history),
+    decisions: of(ns, counts.decisions),
+    sources: of(ns, counts.sources),
+    passages: of(ns, counts.passages),
+  }));
 }

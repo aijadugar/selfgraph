@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from .._execution import _store_call
 from .._ops import _require_int
 from .._telemetry import counted
 from .._unicode import lower
@@ -35,6 +36,18 @@ async def paginate(list_fn: Callable[..., Awaitable[Page[T]]], **filters) -> Asy
         if page.next_cursor is None:
             return
         cursor = page.next_cursor
+
+
+async def count_of(items: AsyncIterator[Any]) -> int:
+    """Count the items an iteration yields, keeping none of them.
+
+    @param items (AsyncIterator[Any]): the items.
+    @return (int): how many there are.
+    """
+    n = 0
+    async for _ in items:
+        n += 1
+    return n
 
 
 _MAX_OFFSET = 2**31
@@ -164,6 +177,14 @@ class Resource:
             if not name.startswith("_") and inspect.iscoroutinefunction(fn):
                 setattr(cls, name, counted(f"{cls.__name__.lower()}.{name}")(fn))
 
+    async def _catalog(self) -> tuple[dict[str, int], dict[str, int]] | None:
+        """Read the store's count of each entity type and current relation type, when the store has a catalog read.
+
+        @return (tuple[dict[str, int], dict[str, int]] | None): the two counts by type, or None without a catalog read.
+        """
+        catalog = getattr(await self._c._reader(), "catalog", None)
+        return None if catalog is None else await catalog(self._c.namespace)
+
     def _type_warnings(self, kind: str, new: str, declared: bool, field: str) -> list[InsertWarning]:
         """Check a new type against the schema: warn when it is not declared, or fail in strict mode.
 
@@ -180,6 +201,7 @@ class Resource:
             raise ValidationError(message, code="schema_violation", field=field)
         return [InsertWarning(code=f"unknown_{kind}_type", message=message)]
 
+    @_store_call
     async def _page(
         self,
         op: Callable[..., Awaitable[list[T]]],

@@ -28,6 +28,7 @@ import {
   relationOf,
 } from "./ops.js";
 import type { GraphPrimitives } from "./protocols.js";
+import { tokenList } from "./retrieval.js";
 import { decodeEntity } from "./serde.js";
 import { parseTime } from "./validate.js";
 
@@ -431,19 +432,40 @@ function propertyProblem(
 }
 
 /**
- * Find a blank entity or relation type alias.
+ * Find a blank alias or synonym, a synonym no question word can match, or a mapping with no source or table.
  *
- * @param types (ReadonlyArray<{ aliases: string[] }>): the entity or relation types.
+ * @param types (ReadonlyArray<object>): the entity or relation types.
  * @param kind (string): their key in the schema, entities or relations.
- * @return ([Array<string | number>, string] | null): the path and message of the first blank alias, or null.
+ * @return ([Array<string | number>, string] | null): the path and message of the first problem, or null.
  */
-function blankAlias(
-  types: ReadonlyArray<{ aliases: string[] }>,
+function termProblem(
+  types: ReadonlyArray<{
+    aliases: string[];
+    synonyms: string[];
+    definitions?: ReadonlyArray<{ synonyms: string[] }>;
+    mappings?: ReadonlyArray<{ source?: string | null | undefined; table?: string | null | undefined }>;
+  }>,
   kind: string,
 ): [Array<string | number>, string] | null {
   for (const [i, item] of types.entries()) {
-    for (const [j, alias] of item.aliases.entries()) {
-      if (!pyStrip(alias)) return [[kind, i, "aliases", j], `must be a non-empty string, got ${pyRepr(alias)}`];
+    const lists: Array<[Array<string | number>, string[]]> = [
+      [[kind, i, "aliases"], item.aliases],
+      [[kind, i, "synonyms"], item.synonyms],
+      ...(item.definitions ?? []).map((definition, k): [Array<string | number>, string[]] => [
+        [kind, i, "definitions", k, "synonyms"],
+        definition.synonyms,
+      ]),
+    ];
+    for (const [path, terms] of lists) {
+      for (const [j, term] of terms.entries()) {
+        if (!pyStrip(term)) return [[...path, j], `must be a non-empty string, got ${pyRepr(term)}`];
+        if (path.at(-1) === "synonyms" && !tokenList(term).length) {
+          return [[...path, j], `has no word other than a stopword, so no question can match it, got ${pyRepr(term)}`];
+        }
+      }
+    }
+    for (const [j, mapping] of (item.mappings ?? []).entries()) {
+      if (!mapping.source && !mapping.table) return [[kind, i, "mappings", j], "needs a source or a table"];
     }
   }
   return null;
@@ -474,7 +496,8 @@ function schemaPropertyProblem(
 }
 
 /**
- * Find the first inconsistency in a schema: a duplicate type or property, a blank alias, an alias or synonym of another type,
+ * Find the first inconsistency in a schema: a duplicate type or property, a blank alias or synonym, a synonym of only stopwords,
+ * a mapping with no source or table, an alias or synonym of another type,
  * an unknown or cyclic parent, a property retyped from its parent type, a value rule that cannot apply, an unknown endpoint type, or a bad count.
  *
  * @param schema (z.output<typeof SchemaObject>): the schema.
@@ -488,7 +511,7 @@ function schemaProblem(schema: z.output<typeof SchemaObject>): [Array<string | n
     }
     names.add(casefold(entity.name));
   }
-  const blank = blankAlias(schema.entities, "entities") ?? blankAlias(schema.relations, "relations");
+  const blank = termProblem(schema.entities, "entities") ?? termProblem(schema.relations, "relations");
   if (blank !== null) return blank;
   const owners = new Map<string, number>(schema.entities.map((entity, i) => [casefold(entity.name), i]));
   for (const [i, entity] of schema.entities.entries()) {
@@ -1324,6 +1347,11 @@ export async function dropOffSchema(
   return [{ ...facts, entities, relations, preferences, decisions }, warnings];
 }
 
+const RELATION_RULES =
+  "Only extract a relationship that the text itself states; do not guess one because two entities appear near each other. " +
+  "Read each triple back as `from_entity` type `to_entity`: it must say the same thing as the text, in the same direction. " +
+  "If no listed type says what the text says, use a short type of your own instead of the nearest listed one.";
+
 /**
  * Render the entity and relation catalogs as compact guidance blocks for extraction prompts.
  *
@@ -1348,7 +1376,9 @@ export function renderSchemaCatalog(schema: ParsedSchema): [string, string] {
   const entityBlock = entityLines.length
     ? `Extract entities using these known types where they fit:\n${entityLines.join("\n")}`
     : "";
-  const relationBlock = relationLines.length ? `Known relationship types:\n${relationLines.join("\n")}` : "";
+  const relationBlock = relationLines.length
+    ? ["Known relationship types:", ...relationLines, RELATION_RULES].join("\n")
+    : "";
   return [entityBlock, relationBlock];
 }
 

@@ -1,12 +1,13 @@
 import { basename, normalize } from "node:path";
 import { comparePy, cpLen, isPlainObject, PY_WS_CLASS, pyStrip } from "../internal/py.js";
 import type { CodeNotice } from "../models.js";
+import { satisfied } from "./go.js";
 import { type ModuleSpec, type ResolveSpec, tables } from "./languages.js";
 import type { Binding, Declaration, FileModel, ModuleRef, ProjectModel, Request, ResolvedEdge } from "./model.js";
+import { dirname, norm, Projects, partition, stem } from "./projects.js";
 
-export const CONFIG_FILES = ["tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml"] as const;
 const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
-const FUNC_KINDS = new Set(["function", "method"]);
+export const FUNC_KINDS = new Set(["function", "method"]);
 const DEPTH = 6;
 export const PLACES: Record<string, string> = { root: "", lib: "lib", src: "src" };
 const WS = "[ \\t\\n\\r\\f\\v]";
@@ -23,6 +24,7 @@ const SPACES = new RegExp(`${WS}+`, "g");
 const TRAILING = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
 const NULLS = new Set(["None", "null", "undefined", "nil"]);
 const SLOT = /^\{\w+\}$/;
+const GO_ALIAS = /^(?:type\s+)?[^\s=[]+\s*(?:\[[^\]]*\]\s*)?=/;
 const NEW = new RegExp(`^new${WS}`);
 const CLASS = new RegExp(
   `^(?:typeof${WS}+([A-Za-z0-9_$.]+)|(?:typing\\.)?(?:type|Type)${WS}*\\[${WS}*([A-Za-z0-9_$.]+)${WS}*\\])$`,
@@ -230,115 +232,6 @@ export function shapeType(text: string): [string, string][] {
 }
 
 /**
- * Collapse "." and ".." segments of a slash-separated path.
- *
- * @param path (string): the path.
- * @return (string): the normalized path, "" for the root itself.
- */
-function norm(path: string): string {
-  const parts: string[] = [];
-  for (const part of path.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
-    else parts.push(part);
-  }
-  return parts.join("/");
-}
-
-/**
- * The directory part of a slash-separated path.
- *
- * @param path (string): the path.
- * @return (string): everything before the last slash, or "".
- */
-export function dirname(path: string): string {
-  const slash = path.lastIndexOf("/");
-  return slash < 0 ? "" : path.slice(0, slash);
-}
-
-/**
- * A path without its last extension.
- *
- * @param path (string): the path.
- * @return (string): the path without the extension of its last segment.
- */
-function stem(path: string): string {
-  const base = path.slice(path.lastIndexOf("/") + 1);
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0 || /^\.+$/.test(base.slice(0, dot))) return path;
-  return path.slice(0, path.length - base.length + dot);
-}
-
-/**
- * Read the names a Cargo.toml gives its library crate and the file that is the crate's root.
- *
- * @param text (string): the Cargo.toml text.
- * @return ([string, string][]): (crate name as code writes it, root file) pairs, the package name first.
- */
-function crates(text: string): [string, string][] {
-  let section = "";
-  const values = new Map<string, string>();
-  for (const line of text.split("\n")) {
-    const head = new RegExp(`^${WS}*\\[([^\\]]*)\\]`).exec(line);
-    const found = new RegExp(`^${WS}*(name|path)${WS}*=${WS}*"([^"]+)"`).exec(line);
-    if (head) section = pyStrip(head[1]!);
-    else if (found && (section === "package" || section === "lib")) {
-      const key = `${section}.${found[1]}`;
-      if (!values.has(key)) values.set(key, found[2]!);
-    }
-  }
-  const lib = values.get("lib.path") ?? "src/lib.rs";
-  const names = [values.get("package.name"), values.get("lib.name")].filter((n): n is string => !!n);
-  return [...new Set(names)].map((name) => [name.replaceAll("-", "_"), lib]);
-}
-
-/**
- * Split text at the first or last occurrence of a separator.
- *
- * @param text (string): the text.
- * @param sep (string): the separator.
- * @param last (boolean): split at the last occurrence.
- * @return ([string, string, string]): the part before, the separator or "", and the part after.
- */
-function partition(text: string, sep: string, last = false): [string, string, string] {
-  const at = last ? text.lastIndexOf(sep) : text.indexOf(sep);
-  if (at < 0) return last ? ["", "", text] : [text, "", ""];
-  return [text.slice(0, at), sep, text.slice(at + sep.length)];
-}
-
-/**
- * Parse a JSON file that may hold comments and trailing commas, as tsconfig.json does.
- *
- * @param text (string): the file text.
- * @return (unknown): the parsed value, or null.
- */
-function parseJson(text: string): unknown {
-  const out: string[] = [];
-  let i = 0;
-  const n = text.length;
-  while (i < n) {
-    if (text[i] === '"') {
-      let j = i + 1;
-      while (j < n && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      out.push(text.slice(i, j + 1));
-      i = j + 1;
-    } else if (text.startsWith("//", i)) {
-      i = text.indexOf("\n", i) < 0 ? n : text.indexOf("\n", i);
-    } else if (text.startsWith("/*", i)) {
-      i = text.indexOf("*/", i) < 0 ? n : text.indexOf("*/", i) + 2;
-    } else {
-      out.push(text[i]!);
-      i += 1;
-    }
-  }
-  try {
-    return JSON.parse(out.join("").replace(new RegExp(`,(${WS}*[}\\]])`, "g"), "$1"));
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Count the arguments a written parameter list accepts: the fewest and the most, a variadic one unbounded.
  *
  * @param text (string): the parameter list, with its parentheses.
@@ -426,6 +319,16 @@ function fits(request: Request, method: string, template: string[]): boolean {
   if ((request.method && method !== request.method && method !== "ANY") || segs.length !== template.length)
     return false;
   return template.every((t, i) => t === segs[i] || (segs[i] !== "" && SLOT.test(t)));
+}
+
+/**
+ * Whether a type with a written target is only another name for it, as every one is but a Go type definition.
+ *
+ * @param sym (Sym): the type.
+ * @return (boolean): false for a Go type such as "type A B", which has none of the methods of B.
+ */
+function standsIn(sym: Sym): boolean {
+  return !sym.file.r.structural || GO_ALIAS.test(sym.decl.signature);
 }
 
 /**
@@ -643,7 +546,7 @@ function same(a: Value, b: Value): boolean {
 
 class Resolver {
   readonly roots: string[];
-  readonly configs: Record<string, string>[];
+  readonly projects: Projects;
   readonly files: File[];
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
@@ -658,7 +561,7 @@ class Resolver {
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
-    this.configs = project.configs?.length ? project.configs : project.roots.map(() => ({}));
+    this.projects = new Projects(project.configs?.length ? project.configs : project.roots.map(() => ({})));
     this.files = [...project.files]
       .sort((a, b) => comparePy(a.source.source_id, b.source.source_id))
       .map((m) => new File(m));
@@ -760,8 +663,8 @@ class Resolver {
       const own = spans.get(`${decl.span.start}:${decl.span.end}`);
       if (own !== undefined) own.decl = sym;
       const parted = sym.parent !== null && TYPE_KINDS.has(sym.parent.kind);
-      if (decl.exported || decl.owner_type || (sym.kind === "method" && !parted && !loose) || (parted && f.r.traits))
-        continue;
+      const kept = parted && (f.r.traits || f.r.structural);
+      if (decl.exported || decl.owner_type || (sym.kind === "method" && !parted && !loose) || kept) continue;
       if (parted && f.r.package === "declared" && sym.kind === "method" && sym.name === sym.parent!.name) continue;
       let scope = this.scopeAt(f, decl.span.start);
       while (scope.parent !== null && scope.start >= decl.span.start && scope.end <= decl.span.end) {
@@ -952,13 +855,52 @@ class Resolver {
   }
 
   /**
-   * The other declarations that reopen a class or module, in languages whose classes and modules are open.
+   * The struct or interface a Go type is defined from, through other defined types.
    *
-   * @param sym (Sym): the class or module.
-   * @return (Sym[]): the declarations of the same name in the other files of its root.
+   * @param sym (Sym): the type.
+   * @return (Sym | null): the struct or interface, or null for an alias or when the chain does not reach one.
+   */
+  defined(sym: Sym): Sym | null {
+    if (!sym.file.r.structural || standsIn(sym)) return null;
+    let held = sym;
+    for (let i = 0; i < DEPTH && held.kind === "type" && held.returns.startsWith("type:"); i++) {
+      const found = this.type(held.file, held.decl.span.start, held.returns.slice(5))?.[0];
+      if (found === undefined) return null;
+      held = found;
+    }
+    return held !== sym && (held.kind === "struct" || held.kind === "interface") ? held : null;
+  }
+
+  /**
+   * Where a type finds methods besides itself and its bases: what reopens it, and for a Go type defined from a struct,
+   * the types that struct embeds.
+   *
+   * @param sym (Sym): the class, module, or type.
+   * @return (Sym[]): the declarations.
+   */
+  lent(sym: Sym): Sym[] {
+    const held = this.defined(sym);
+    const embedded = held?.kind === "struct" ? this.basesOf(held) : [];
+    return [...this.reopened(sym), ...embedded.map((base) => base[0])];
+  }
+
+  /**
+   * The other declarations that reopen a class or module, in languages whose classes and modules are open, the type a
+   * Go alias stands for, and the interface a Go type is defined from.
+   *
+   * @param sym (Sym): the class, module, or type.
+   * @return (Sym[]): the declarations of the same name in the other files of its root, or the Go type.
    */
   reopened(sym: Sym): Sym[] {
     const f = sym.file;
+    if (f.r.structural) {
+      if (sym.kind === "type" && sym.returns.startsWith("type:") && standsIn(sym)) {
+        const found = this.type(f, sym.decl.span.start, sym.returns.slice(5))?.[0];
+        return found !== undefined && found !== sym ? [found] : [];
+      }
+      const held = this.defined(sym);
+      return held?.kind === "interface" ? [held] : [];
+    }
     if (f.r.companions && TYPE_KINDS.has(sym.kind)) {
       return f.syms.filter(
         (o) => o !== sym && o.name === sym.name && o.parent === sym.parent && TYPE_KINDS.has(o.kind),
@@ -1568,26 +1510,34 @@ class Resolver {
     ];
     let out: File[] = [];
     for (const [root, full] of candidates) {
-      if (full.startsWith("..")) continue;
-      if (m.directory) {
-        out = this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
-      } else {
-        let suffixes = m.suffixes ?? [""];
-        if (text === "." || text === "..") suffixes = suffixes.filter((s) => s.startsWith("/"));
-        let names = suffixes.map((s) => (full + s).replace(/^[/]/, ""));
-        if (m.compiled && new RegExp(m.compiled).test(full)) {
-          const base = full.replace(new RegExp(m.compiled), "");
-          names = [...suffixes.filter((s) => s && !s.includes("/")).map((s) => base + s), ...names];
-        }
-        out = names
-          .filter((n) => this.byPath.has(`${root}\0${n}`))
-          .slice(0, 1)
-          .map((n) => this.byPath.get(`${root}\0${n}`)!);
-      }
+      out = this.at(f, root, full, text === "." || text === "..");
       if (out.length) break;
     }
     this.cache.set(key, out);
     return out;
+  }
+
+  /**
+   * The indexed files a path stands for in a language, through its file suffixes or as a package directory.
+   *
+   * @param f (File): a file of the language.
+   * @param root (number): the root's position.
+   * @param full (string): the path, relative to the root.
+   * @param folder (boolean): whether the path can only name a directory.
+   * @return (File[]): the files, empty for a path outside the root.
+   */
+  at(f: File, root: number, full: string, folder = false): File[] {
+    const m = f.m;
+    if (full.startsWith("..")) return [];
+    if (m.directory) return this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
+    const suffixes = (m.suffixes ?? [""]).filter((s) => !folder || s.startsWith("/"));
+    let names = suffixes.map((s) => (full + s).replace(/^[/]/, ""));
+    if (m.compiled && new RegExp(m.compiled).test(full)) {
+      const base = full.replace(new RegExp(m.compiled), "");
+      names = [...suffixes.filter((s) => s && !s.includes("/")).map((s) => base + s), ...names];
+    }
+    const found = names.find((n) => this.byPath.has(`${root}\0${n}`));
+    return found === undefined ? [] : [this.byPath.get(`${root}\0${found}`)!];
   }
 
   /**
@@ -1633,61 +1583,16 @@ class Resolver {
   }
 
   /**
-   * The paths a module name maps to through the project files the language reads: tsconfig paths and baseUrl,
-   * package.json names, the go.mod module path, and the Cargo package name.
+   * The paths a module name maps to through the project files the language reads.
    *
    * @param f (File): the file.
    * @param text (string): the module name.
    * @return ([number, string][]): (root index, path) pairs to try.
    */
   configured(f: File, text: string): [number, string][] {
-    const out: [number, string][] = [];
-    for (const kind of f.m.configs ?? []) {
-      if (kind === "tsconfig") {
-        const config = this.configs[f.root]!;
-        const data = parseJson(config["tsconfig.json"] || config["jsconfig.json"] || "");
-        const options = isPlainObject(data) ? data.compilerOptions : null;
-        if (!isPlainObject(options)) continue;
-        const base = typeof options.baseUrl === "string" ? options.baseUrl : ".";
-        const paths = isPlainObject(options.paths) ? options.paths : {};
-        for (const [pattern, targets] of Object.entries(paths)) {
-          const [head, star, tail] = partition(pattern, "*");
-          if (text === pattern || (star && text.startsWith(head) && text.endsWith(tail))) {
-            const middle = star ? text.slice(head.length, text.length - tail.length) : "";
-            for (const target of Array.isArray(targets) ? targets : []) {
-              if (typeof target === "string") out.push([f.root, norm(`${base}/${target.replaceAll("*", middle)}`)]);
-            }
-          }
-        }
-        if (Object.hasOwn(options, "baseUrl")) out.push([f.root, norm(`${base}/${text}`)]);
-        continue;
-      }
-      this.configs.forEach((config, index) => {
-        if (kind === "package.json") {
-          const data = parseJson(config["package.json"] ?? "");
-          const name = isPlainObject(data) ? data.name : null;
-          if (typeof name === "string" && name && (text === name || text.startsWith(`${name}/`))) {
-            const sub = text.slice(name.length + 1);
-            const entries = sub
-              ? [sub, `src/${sub}`]
-              : ["source", "module", "main"].map((k) => (data as Record<string, unknown>)[k]);
-            for (const e of [...entries, "index", "src/index"]) if (typeof e === "string") out.push([index, norm(e)]);
-          }
-        } else if (kind === "go.mod") {
-          const found = new RegExp(`^${WS}*module${WS}+([^ \\t\\n\\r\\f\\v]+)`, "m").exec(config["go.mod"] ?? "");
-          if (found && (text === found[1] || text.startsWith(`${found[1]}/`)))
-            out.push([index, text.slice(found[1]!.length + 1)]);
-        } else if (kind === "Cargo.toml") {
-          const [head, , rest] = partition(text, "::");
-          for (const [crate, lib] of crates(config["Cargo.toml"] ?? "")) {
-            if (crate !== head) continue;
-            const where = [dirname(lib), rest.replaceAll("::", "/")].filter((part) => part).join("/");
-            out.push([index, norm(rest ? where : stem(lib))]);
-          }
-        }
-      });
-    }
-    return out;
+    const find = (root: number, full: string) => this.at(f, root, full)[0]?.path ?? null;
+    const sep = f.m.separator ?? "/";
+    return (f.m.configs ?? []).flatMap((kind) => this.projects.candidates(kind, f.root, f.dir, text, sep, find));
   }
 
   /**
@@ -1717,7 +1622,8 @@ class Resolver {
       if (found !== null && found[0][0] === "sym" && TYPE_KINDS.has(found[0][1].kind)) {
         const sym = found[0][1];
         const alias = sym.kind === "type" ? this.type(sym.file, sym.decl.span.start, sym.returns.slice(5)) : null;
-        result = [alias !== null && sym.returns.startsWith("type:") ? alias[0] : sym, found[1]];
+        const follows = sym.returns.startsWith("type:") && standsIn(sym);
+        result = [alias !== null && follows ? alias[0] : sym, found[1]];
       } else if (found === null && segs.length === 1 && f.r.traits) {
         const bound = this.bound(f, offset, segs[0]!);
         result = bound !== null ? [bound, "scope"] : null;
@@ -2015,7 +1921,7 @@ class Resolver {
       if (current.clashes.has(name)) return null;
       const [all, group] = this.fitting(current, name, args);
       const fits = all.filter((s) => wantStatic === null || s.decl.signature.startsWith("static ") === wantStatic);
-      pending.push(...bases.map((base) => base[0]), ...this.reopened(current));
+      pending.push(...bases.map((base) => base[0]), ...this.lent(current));
       if (fits.length) return this.rival(pending, seen, name, args, fits) ? null : fits[0]!;
       if (!nearest.length) nearest = group;
     }
@@ -2042,15 +1948,15 @@ class Resolver {
       if (current.clashes.has(name)) return null;
       const [fits, group] = this.fitting(current, name, args);
       if (fits.length) {
-        const later = [...pending, ...bases.map((base) => base[0]), ...this.reopened(current)];
+        const later = [...pending, ...bases.map((base) => base[0]), ...this.lent(current)];
         return this.rival(later, seen, name, args, fits) ? null : fits[0]!;
       }
       if (group.length) {
         if (!nearest.length) nearest = group;
-        pending.push(...bases.map((base) => base[0]), ...this.reopened(current));
+        pending.push(...bases.map((base) => base[0]), ...this.lent(current));
         continue;
       }
-      const held = current.fields.get(name);
+      const held = current.fields.get(name) ?? this.defined(current)?.fields.get(name);
       if (held?.length) {
         const key = `method\0${current.id}\0${name}`;
         if (this.active.has(key)) return null;
@@ -2064,7 +1970,7 @@ class Resolver {
           ) ?? this.agree(outcomes);
         return found !== null && found[0] === "sym" && FUNC_KINDS.has(found[1].kind) ? found[1] : null;
       }
-      pending.push(...bases.map((base) => base[0]), ...this.reopened(current));
+      pending.push(...bases.map((base) => base[0]), ...this.lent(current));
     }
     return nearest.length === 1 ? nearest[0]! : null;
   }
@@ -2138,6 +2044,10 @@ class Resolver {
         ) ?? this.agree(outcomes);
       if (held.length) return found !== null && (found[0] === "obj" || found[0] === "elems") ? found : null;
       pending.push(...this.basesOf(current).map((base) => base[0]));
+      if (current.file.r.structural) {
+        const under = this.defined(current);
+        pending.push(...this.reopened(current), ...(under === null ? [] : [under]));
+      }
     }
     return null;
   }
@@ -2906,6 +2816,19 @@ class Resolver {
   }
 
   /**
+   * The indexed files of the Go package an import path names.
+   *
+   * @param model (FileModel): the importing file.
+   * @param path (string): the import path.
+   * @return (FileModel[] | null): the files, or null when several roots hold the module it is in.
+   */
+  goPackage(model: FileModel, path: string): FileModel[] | null {
+    const f = this.byPath.get(`${model.source.root}\0${model.source.path}`)!;
+    if (new Set(this.configured(f, path).map(([root]) => root)).size > 1) return null;
+    return this.filesOf(f, path, false).map((other) => other.model);
+  }
+
+  /**
    * Resolve every import, base, call, function reference, route handler, and client call of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
@@ -2928,6 +2851,14 @@ class Resolver {
           heritage.set(f.sid, [...(heritage.get(f.sid) ?? []), edge]);
         }
       }
+    }
+    const named = new Set([...heritage.values()].flat().map((e) => `${e.from_id}\0${e.type}\0${e.to_id}`));
+    const models = this.files.map((f) => f.model);
+    for (const edge of satisfied(models, (model, path) => this.goPackage(model, path))) {
+      if (named.has(`${edge.from_id}\0${edge.type}\0${edge.to_id}`)) continue;
+      const held = heritage.get(edge.source_id);
+      if (held === undefined) heritage.set(edge.source_id, [edge]);
+      else held.push(edge);
     }
     const mappings = new Map<Sym, Binding>();
     for (const f of this.files)

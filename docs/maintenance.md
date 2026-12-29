@@ -30,7 +30,10 @@ groups = await graph.maintenance.duplicate_entities(type="Company")
 ## decay
 
 `decay(half_life_days=30, now=None, dry_run=True)` scores every entity and
-current relation. It returns a `DecayResult` with the score per id. With
+current relation. It returns a `DecayResult` with the score per id in
+`entities` and `relations`, and each item's name and type in `entity_details`
+(an `EntityLabel` each) and endpoints and type in `relation_details` (a
+`RelationLabel` each). With
 `dry_run=False` it stores each score as `relevance`, and the time as
 `relevance_at`, and counts what it wrote. Both fields are `None` until the first
 applied decay.
@@ -173,7 +176,13 @@ so the merge can no longer be undone. The plan lists those records in
 `merge_ids`; review them in the dry run.
 
 The `PruneResult` lists `entity_ids` and `relation_ids`, including relations
-removed with an endpoint, current or retired. Once applied, it adds `deleted` counts, and one line is
+removed with an endpoint, current or retired. `entity_details` gives each
+removed entity's `name`, `type`, and `matched`, the criteria it met
+(`min_relevance`, `older_than`, `orphaned`), and `relation_details` each
+removed relation's `from_entity`, `type`, `to_entity`, and `matched`:
+`retired_before` for a relation whose history goes, `endpoint` for one that goes
+with a removed entity, else the criteria it met. The entries are `PrunedEntity`
+and `PrunedRelation`, and TypeScript types a criterion as `PruneCriterion`. Once applied, it adds `deleted` counts, and one line is
 logged at INFO on the `selfgraph` logger.
 
 `max_delete` bounds an applied prune. When the plan's `entity_ids` and
@@ -242,8 +251,10 @@ one INFO line. Each deleted duplicate leaves a tombstone with cause `dedupe`, wh
 changes entity properties only, within the graph namespace. Type matching ignores
 case: with a schema, the type or any of its aliases matches entities stored
 under either. Subtypes are left alone, unlike in `entities.list(type=...)`. A type absent
-from a configured schema raises `schema_violation`; without a schema an unmatched
-type returns an empty plan. The changed entities are checked against the schema
+from a configured schema raises `schema_violation`, naming the closest schema type
+when one is close. When no stored entity has the type, the result carries a
+[`type_not_stored`](errors.md#type_not_stored) warning that names the closest
+stored type. The changed entities are checked against the schema
 as `entities.update` checks them, in a dry run too: only violations the migration
 introduces count, such as dropping a required property or defaulting a `datetime`
 to a number. Strict mode raises `schema_violation` and writes nothing.
@@ -259,7 +270,7 @@ to a number. Strict mode raises `schema_violation` and writes nothing.
   Literals may be nested JSON values; no conversion or computation runs.
 
 The `MigrateAttributesResult` returns `dry_run`, `entities` (the number changed or
-that would change), and sorted `conflicts` entity ids. Dry runs never write.
+that would change), sorted `conflicts` entity ids, and `warnings`. Dry runs never write.
 An apply rechecks each entity under its lock in one transaction and uses the
 existing entity encoder and write guards. Relations and other types remain untouched. Only
 keys relevant to the action are accepted; unknown options and invalid literals
@@ -327,7 +338,10 @@ conflict, as for entities.
 `new` follows the rules of an entity or relation type. With a schema, an alias
 becomes its type name, and a type the schema does not declare adds an
 `unknown_entity_type` or `unknown_relation_type` warning, or fails with
-`schema_violation` in strict mode. The `RenameTypeResult` counts the
+`schema_violation` in strict mode. When no stored entity, or relation with
+`kind="relation"`, has the type `old`, a
+[`type_not_stored`](errors.md#type_not_stored) warning names the closest stored
+type. The `RenameTypeResult` counts the
 `entities`, `relations`, `preferences`, and `decisions` that move, lists
 `conflicts` and `warnings`, and once applied logs one INFO line.
 
@@ -342,7 +356,7 @@ would merge one into the other.
 | `reason` | When | `confidence` |
 |----------|------|--------------|
 | `external_id` | They share an external id. | 1.0 |
-| `alias` | A name or alias of one equals a name or alias of the other, ignoring case. | 0.95 |
+| `alias` | A name or alias of one equals a name or alias of the other, ignoring case, or both names derive the same id, as `Acme Corp` and `Acme Corporation` do. | 0.95 |
 | `similarity` | Same type, the similarity of a name or alias of one and a name or alias of the other reaches `threshold`, and `distinct_names` keeps that pair together. | the similarity |
 
 - Only entities whose types may merge pair: the same type ignoring case, or
@@ -447,6 +461,11 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 
 - The CLI writes only with `--apply`. `decay` also takes `--now`, and
   `rename-type` takes `--relation` for `kind="relation"`.
+- With `--output text`, `decay` prints the counts it scored and wrote, then the
+  ten lowest scored entities and relations with their names or endpoints, and
+  `prune` prints how many entities and relations it removes or would remove,
+  one line per item with the criteria it matched, then the counts it kept or
+  trims. `--quiet` prints the decay counts alone and the prune ids alone.
 - The MCP tools `maintenance_decay`, `maintenance_prune`,
   `maintenance_dedupe_relations`, `maintenance_rename_type`, and
   `maintenance_migrate_attributes` take the same

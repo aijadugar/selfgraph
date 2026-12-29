@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -70,10 +71,15 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 @pytest.fixture
 def receiver():
     reports, statuses = [], []
+    own = f"/{uuid.uuid4().hex}/usage"
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            reports.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            report = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path != own:
+                self.send_error(404)
+                return
+            reports.append(report)
             self.send_response(statuses.pop(0) if statuses else 202)
             self.send_header("Content-Length", "0")
             self.send_header("Location", "/redirected")
@@ -86,7 +92,7 @@ def receiver():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/usage", reports, statuses
+        yield f"http://127.0.0.1:{server.server_port}{own}", reports, statuses
     finally:
         server.shutdown()
         server.server_close()

@@ -398,7 +398,16 @@ export function checkSnapshot(rows: unknown): (SnapshotNode | SnapshotEdge)[] {
   });
   const checked = rows.slice(1, -1) as (SnapshotNode | SnapshotEdge)[];
   const key = (label: unknown, id: unknown) => JSON.stringify([label, id]);
-  const held = new Set(checked.flatMap((row) => (row.kind === "node" ? [key(row.label, row.props.id)] : [])));
+  const held = new Set<string>();
+  checked.forEach((row, i) => {
+    if (row.kind !== "node") return;
+    if (held.has(key(row.label, row.props.id))) {
+      throw new ValidationError(`snapshot row ${i + 1} repeats the ${row.label} node ${pyRepr(row.props.id)}`, {
+        field: "snapshot",
+      });
+    }
+    held.add(key(row.label, row.props.id));
+  });
   checked.forEach((row, i) => {
     const ends =
       row.kind === "edge"
@@ -528,7 +537,8 @@ export async function restoreRows(
 ): Promise<SnapshotImport> {
   if (await holdsRows(runner, ns)) {
     throw new ValidationError(
-      `cannot import a snapshot into namespace ${pyRepr(ns)}: it already holds data; import into an empty namespace`,
+      `cannot import a snapshot into namespace ${pyRepr(ns)}: it already holds data; import into another namespace ` +
+        "(--namespace in the CLI), pass replace to swap its data (--replace), or drop it with drop-namespace first",
       { field: "namespace" },
     );
   }

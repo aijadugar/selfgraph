@@ -61,6 +61,35 @@ describe.skipIf(!available("python"))("incremental code index", () => {
   afterAll(close);
   beforeAll(buildCli);
 
+  it.skipIf(!available("go"))("follows the methods in other files for a Go interface link", async () => {
+    const saved = "package p\n\nfunc (d *Disk) Save() error { return nil }\n";
+    const types = "package p\n\ntype Store interface{ Save() error }\n\ntype Disk struct{}\n";
+    const root = tree(join(dir, "go-methods"), { "a.go": types, "b.go": saved });
+    const g = open();
+    await g.code.index(root);
+    const link = "struct:a.go:disk -> interface:a.go:store";
+    const [rel] = (await g.relations.list({ type: "IMPLEMENTS" })).items;
+    const quoted = (await g.relations.evidence(rel!.id)).items;
+    expect(rel!.properties).toEqual({ lines: [5], resolution: "methods" });
+    expect(quoted.map((e) => [e.source_id, e.quote])).toEqual([["a.go", "Disk struct{}"]]);
+    expect(types.slice(quoted[0]!.start_offset!, quoted[0]!.end_offset!)).toBe("Disk struct{}");
+    expect(await current(g, "IMPLEMENTS")).toEqual([link]);
+    expect(statuses(await g.code.index(root))).toEqual({});
+    const before = new Date().toISOString();
+    await new Promise((done) => setTimeout(done, 5));
+    writeFileSync(join(root, "b.go"), saved.replace("Save()", "Save(all bool)"));
+    expect(statuses(await g.code.index(root))).toEqual({ "a.go": "updated", "b.go": "updated" });
+    expect(await current(g, "IMPLEMENTS")).toEqual([]);
+    const then = (await g.relations.list({ type: "IMPLEMENTS", as_of: before })).items;
+    expect(then.map((r) => `${r.from_entity} -> ${r.to_entity}`)).toEqual([link]);
+    writeFileSync(join(root, "b.go"), saved);
+    await g.code.index(root);
+    expect(await current(g, "IMPLEMENTS")).toEqual([link]);
+    rmSync(join(root, "b.go"));
+    await g.code.index(root);
+    expect(await current(g, "IMPLEMENTS")).toEqual([]);
+  });
+
   it("writes nothing on a second run over unchanged files", async () => {
     const g = open();
     await g.code.index(FIXTURE);

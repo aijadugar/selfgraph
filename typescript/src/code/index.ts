@@ -1,5 +1,3 @@
-import { lstat, readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
 import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId } from "../ids.js";
@@ -17,6 +15,7 @@ import {
   type CodeNotice,
   type CodeSkip,
   type CodeTotals,
+  type EndpointsResult,
   Extraction,
   type ImpactResult,
   type InsertWarning,
@@ -24,6 +23,7 @@ import {
   parseOrThrow,
   type SyncedSource,
   type SyncResult,
+  type UnusedResult,
 } from "../models.js";
 import * as ops from "../ops.js";
 import type { GraphPrimitives } from "../protocols.js";
@@ -57,7 +57,8 @@ import { LANGUAGES, languageFor } from "./languages.js";
 import type { FileModel, ResolvedEdge } from "./model.js";
 import { available, parseFile } from "./parse.js";
 import { withRoots } from "./remote.js";
-import { CONFIG_FILES, resolve } from "./resolve.js";
+import { resolve } from "./resolve.js";
+import { type CodeEndpointsOptions, type CodeUnusedOptions, codeEndpoints, codeUnused } from "./unused.js";
 
 /**
  * Replace a file's per-relation fact_retired_by_source warnings with one that counts them.
@@ -68,8 +69,13 @@ import { CONFIG_FILES, resolve } from "./resolve.js";
  * @param reason (string): why, after the source id, such as "no longer states them".
  * @return (InsertWarning[]): the other warnings, then the count, if any relation was retired.
  */
-function retiredNotes(path: string, warnings: InsertWarning[], retired: number, reason: string): InsertWarning[] {
-  const kept = warnings.filter((w) => w.code !== "fact_retired_by_source");
+export function retiredNotes(
+  path: string,
+  warnings: InsertWarning[],
+  retired: number,
+  reason: string,
+): InsertWarning[] {
+  const kept = warnings.filter((w) => w.code !== "fact_retired_by_source" || !w.message.startsWith("relation "));
   if (retired) {
     const noun = retired === 1 ? "1 relation was" : `${retired} relations were`;
     kept.push({
@@ -117,7 +123,10 @@ export interface CodeCommitsOptions {
 }
 
 const COMMITS_KEYS = keysOf<CodeCommitsOptions>({ revisions: true, limit: true, pull_request: true });
-const CONFIG_BYTES = 262_144;
+const LAPSING: Readonly<Record<string, "unresolved" | "resolution">> = {
+  CALL_SITE: "unresolved",
+  EXPOSES: "resolution",
+};
 const KEPT_SKIPS = new Set(["not_selected", "no_grammar", "grammar_missing", "unreadable", "source_taken"]);
 const INDEX_KEYS = keysOf<CodeIndexOptions>({
   ref: true,
@@ -145,30 +154,6 @@ function strings(name: string, value: unknown): string[] | null {
   return [...value];
 }
 
-/**
- * Read the project files that guide resolution at the top of each root: tsconfig.json, jsconfig.json, package.json,
- * go.mod, and Cargo.toml.
- *
- * @param roots (string[]): the real root paths.
- * @return (Promise<Record<string, string>[]>): per root, each such file that is a regular UTF-8 file within the size bound.
- */
-async function configsOf(roots: string[]): Promise<Record<string, string>[]> {
-  const out: Record<string, string>[] = [];
-  for (const root of roots) {
-    const found: Record<string, string> = {};
-    for (const name of CONFIG_FILES) {
-      try {
-        const path = join(root, name);
-        const info = await lstat(path);
-        if (!info.isFile() || info.size > CONFIG_BYTES) continue;
-        found[name] = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(path));
-      } catch {}
-    }
-    out.push(found);
-  }
-  return out;
-}
-
 interface RunOutput {
   files: CodeFile[];
   warnings: InsertWarning[];
@@ -185,7 +170,7 @@ type SourceState = [Map<string, Record<string, unknown>>, Map<string, string[]>]
  * @param sourceIds (string[]): the source ids.
  * @return (Map<string, string[]>): each source's current version ids, for the sources that have any.
  */
-async function currentVersions(
+export async function currentVersions(
   store: GraphPrimitives,
   ns: string,
   sourceIds: string[],
@@ -284,7 +269,7 @@ export class Code {
    * @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async impact(entityId: string, options: CodeImpactOptions = {}): Promise<ImpactResult> {
-    return codeImpact(this.graph, entityId, options);
+    return this.graph.tracked(() => codeImpact(this.graph, entityId, options), true);
   }
 
   /**
@@ -298,7 +283,28 @@ export class Code {
     changes: string | Readonly<Record<string, ReadonlyArray<readonly number[]>>>,
     options: CodeImpactOptions = {},
   ): Promise<ChangeImpactResult> {
-    return codeChangeImpact(this.graph, changes, options);
+    return this.graph.tracked(() => codeChangeImpact(this.graph, changes, options), true);
+  }
+
+  /**
+   * List the indexed functions and methods with no incoming CALLS, CONSTRUCTS, or REFERENCES, by id.
+   *
+   * @param options (CodeUnusedOptions): limit (default 500), skip_handlers, true to leave out route handlers, skip_tests, true to leave out test code, by file path or Rust test module, and skip_exported, true to leave out what code outside its file or package can use by its language's rule, and a program's main.
+   * @return (UnusedResult): each function with how many unresolved calls use its name, since it may still be in use, and whether limit cut the list.
+   */
+  async unused(options: CodeUnusedOptions = {}): Promise<UnusedResult> {
+    return codeUnused(this.graph, options);
+  }
+
+  /**
+   * List the endpoints whose route handler is a code entity or reaches it, nearest first, then by id.
+   *
+   * @param entityId (string): the declaration or file to start from.
+   * @param options (CodeEndpointsOptions): limit, the most endpoints to return (default 500).
+   * @return (EndpointsResult): the start, each endpoint with its nearest handler and how many hops, as impact counts them, that handler is from the start, and whether limit cut the list; throws NotFoundError when the entity does not exist.
+   */
+  async endpoints(entityId: string, options: CodeEndpointsOptions = {}): Promise<EndpointsResult> {
+    return codeEndpoints(this.graph, entityId, options);
   }
 
   /**
@@ -543,7 +549,7 @@ export class Code {
     skipped.push(...taken.map(takenSkip));
     const foreign = new Set(taken);
     for (const model of chosen) model.source.context = foreign.has(model.source.source_id);
-    const project = { roots: real, names: prefixes, files: parsed, configs: await configsOf(real) };
+    const project = { roots: real, names: prefixes, files: parsed, configs: found.configs };
     assignIds(project);
     const edges = new Map<string, ResolvedEdge[]>();
     for (const edge of await this.storedEdges(parsed, resolve(project))) {
@@ -691,6 +697,10 @@ export class Code {
           source_diff: null,
         });
         continue;
+      }
+      for (const rel of fact.relations) {
+        const key = LAPSING[rel.type];
+        if (key !== undefined) rel.properties[key] ??= null;
       }
       const result = await unlessTaken(
         path,

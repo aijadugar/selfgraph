@@ -41,8 +41,33 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`\bdapi[a-f0-9]{32}`, "[redacted]"],
   ["", String.raw`\bgsk_[A-Za-z0-9]{40,}`, "[redacted]"],
   ["", String.raw`\blin_(?:api|oauth)_[A-Za-z0-9]{32,}`, "[redacted]"],
+  ["", String.raw`\bGOCSPX-[A-Za-z0-9_-]{20,}`, "[redacted]"],
+  ["", String.raw`\bhv[brs]\.[A-Za-z0-9_-]{24,}`, "[redacted]"],
+  ["", String.raw`\bATATT3[A-Za-z0-9_=-]{20,}`, "[redacted]"],
+  ["", String.raw`\bntn_[A-Za-z0-9]{40,}`, "[redacted]"],
+  ["", String.raw`\bsecret_[A-Za-z0-9]{43}\b`, "[redacted]"],
+  ["", String.raw`\bsbp_[a-f0-9]{40}`, "[redacted]"],
+  ["", String.raw`\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}`, "[redacted]"],
+  ["", String.raw`\br8_[A-Za-z0-9]{30,}`, "[redacted]"],
+  ["", String.raw`\bSK[a-f0-9]{32}\b`, "[redacted]"],
+  ["", String.raw`\bsk\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
+  ["", String.raw`\b[MNO][DTJZ][A-Z][W-Z0-5][A-Za-z0-9_-]{19,24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}`, "[redacted]"],
+  ["", String.raw`\bAGE-SECRET-KEY-1[A-Z0-9]{50,}`, "[redacted]"],
+  ["", String.raw`\bdp\.(?:st|pt|ct|sa|scim|audit)\.(?:[a-z0-9_-]{2,35}\.)?[A-Za-z0-9]{40,}`, "[redacted]"],
+  ["", "(?<![A-Za-z0-9_-])key-(?=[A-Za-z]*[0-9])[A-Za-z0-9]{32}(?![A-Za-z0-9_-])", "[redacted]"],
   [String.raw`\bhttps?://hooks\.slack\.com/services/`, "[A-Za-z0-9_/-]{20,}", "[redacted]"],
   [String.raw`\bhttps?://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/`, "[0-9]+/[A-Za-z0-9_-]{20,}", "[redacted]"],
+  [
+    String.raw`\bAuthorization["']?:[ \t]*["']?Token[ \t]+`,
+    "(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}",
+    "[redacted]",
+  ],
+  [
+    String.raw`["']auth["'][ \t\r\n]*:[ \t\r\n]*["']`,
+    String.raw`(?=[A-Za-z]*[0-9+/=]|[A-Za-z]{24})(?=(?:[A-Za-z0-9+/]{4})*?(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6))(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?=["'])`,
+    "[redacted]",
+  ],
+  ["[?&;]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
   [
     `${NAME}=[ \\t]*`,
     `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
@@ -50,6 +75,32 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ],
   [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"],
 ];
+
+/**
+ * Join each run of prefix patterns under one word boundary, so a scan tests the boundary once per position.
+ *
+ * @return (Array<readonly [string, string, string]>): the shared patterns to compile, in the same order of preference.
+ */
+function branches(): Array<readonly [string, string, string]> {
+  const out: Array<readonly [string, string, string]> = [];
+  let run: string[] = [];
+  const flush = () => {
+    if (run.length) out.push(["", String.raw`\b(?:${run.join("|")})`, "[redacted]"]);
+    run = [];
+  };
+  for (const row of PATTERNS) {
+    if (!row[0] && row[1].startsWith(String.raw`\b`)) {
+      run.push(row[1].slice(2));
+    } else {
+      flush();
+      out.push(row);
+    }
+  }
+  flush();
+  return out;
+}
+
+const BRANCHES = branches();
 
 /**
  * Find the first non-empty match of a pattern at or after a position.
@@ -79,7 +130,7 @@ function nextMatch(pattern: RegExp, text: string, from: number): RegExpExecArray
  */
 function replacement(match: RegExpExecArray, index: number, counts: number[]): string {
   if (index === 0) {
-    for (const [group, [, , mask]] of PATTERNS.entries()) {
+    for (const [group, [, , mask]] of BRANCHES.entries()) {
       if (match[2 * group + 2] !== undefined) {
         counts[group === 0 ? 1 : 0]! += 1;
         return `${match[2 * group + 1]}${mask}`;
@@ -99,7 +150,7 @@ export class Redactor {
    * @param extra (readonly string[]): extra regular expressions whose matches are masked as secrets.
    */
   constructor(extra: readonly string[] = []) {
-    const shared = new RegExp(PATTERNS.map(([before, secret]) => `(${before})(${secret})`).join("|"), "gi");
+    const shared = new RegExp(BRANCHES.map(([before, secret]) => `(${before})(${secret})`).join("|"), "gi");
     this.patterns = [shared, ...extra.map((p) => new RegExp(`(?:${p})`, "gi"))];
   }
 

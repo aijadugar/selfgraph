@@ -23,6 +23,7 @@ export type DeclarationSpec =
       field?: string;
       kinds?: Record<string, string>;
       requires?: string;
+      within?: string[];
       tokens?: Record<string, string>;
       name?: string;
       name_types?: string[];
@@ -102,6 +103,7 @@ export interface ResolveSpec {
   suffixes?: string;
   builtins?: string[];
   package_vars?: boolean;
+  structural?: { basic: string; systems: string; machines: string };
   traits?: boolean;
   shadows?: boolean;
   overloads?: boolean;
@@ -109,6 +111,17 @@ export interface ResolveSpec {
   enclosing?: boolean;
   companions?: boolean;
   linearized?: boolean;
+}
+
+export interface ExportRule {
+  entry?: string;
+  names?: string;
+  upper?: boolean;
+  needs?: string;
+  hides?: string;
+  local?: string;
+  list?: string;
+  statements?: boolean;
 }
 
 export interface LanguageSpec {
@@ -123,6 +136,7 @@ export interface LanguageSpec {
   grammar: GrammarSpec | null;
   tables?: string;
   modules?: string;
+  exports?: ExportRule;
   declarations?: Record<string, DeclarationSpec>;
   elixir?: { call: string; modules: string[]; functions: string[] };
   calls?: Record<string, CallSpec | null>;
@@ -214,6 +228,10 @@ export function inherits(sub: Entity, base: Entity): boolean {
   const rules = tables(language).resolve ?? {};
   return rules.initializers !== undefined || rules.named_initializers === true;
 }
+
+type Check = (from: Entity, to: Entity) => boolean;
+export type Bridge = [holds: string, constructs: Check, extend: string, inherits: Check];
+export const CONSTRUCTION: Bridge = ["CONTAINS", constructs, "EXTENDS", inherits];
 
 /**
  * Tell whether an indexed entity is test code, by its file's path or its language's test module names.

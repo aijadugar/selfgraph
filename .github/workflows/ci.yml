@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: ["20.19.0", "22"]
+        os: ${{ fromJSON(github.event_name == 'merge_group' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        node: ${{ fromJSON(github.event_name == 'merge_group' && '["20.19.0", "22"]' || '["20.19.0"]') }}
     env:
       SELFGRAPH_TEST_PREBUILT: "1"
     steps:
@@ -143,7 +143,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'merge_group' && '["3.10", "3.11", "3.12", "3.13"]' || '["3.10"]') }}
         shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -167,13 +167,14 @@ jobs:
       - name: Run every test on every Python version
         run: |
           cov=()
-          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+          if [ "$PYTHON_VERSION" = "3.12" ]; then
             cov=(--cov=selfgraph --cov-report=term)
           fi
           pytest -n auto --dist worksteal --durations=10 --test-shard "$SHARD/2" "${cov[@]}"
         env:
           COVERAGE_CORE: sysmon
           KUZU_PATH: ${{ runner.temp }}/selfgraph-kuzu
+          PYTHON_VERSION: ${{ matrix.python-version }}
           SELFGRAPH_TEST_STORES: kuzu
           SHARD: ${{ matrix.shard }}
 
@@ -207,7 +208,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ["20", "22", "24"]
+        node-version: ${{ fromJSON(github.event_name == 'merge_group' && '["20", "22", "24"]' || '["20"]') }}
         shard: [1, 2, 3]
     defaults:
       run:
@@ -282,23 +283,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { store: neo4j, shard: 1, shards: 3, workers: 2, databases: 2 }
-          - { store: neo4j, shard: 2, shards: 3, workers: 2, databases: 2 }
-          - { store: neo4j, shard: 3, shards: 3, workers: 2, databases: 2 }
-          - { store: falkordb, shard: 1, shards: 2, workers: 3, databases: 3 }
-          - { store: falkordb, shard: 2, shards: 2, workers: 3, databases: 3 }
-          - { store: memgraph, shard: 1, shards: 2, workers: 3, databases: 3 }
-          - { store: memgraph, shard: 2, shards: 2, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 1, shards: 6, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 2, shards: 6, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 3, shards: 6, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 4, shards: 6, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 5, shards: 6, workers: 3, databases: 3 }
-          - { store: hydradb, shard: 6, shards: 6, workers: 3, databases: 3 }
-          - { store: sqlite, shard: 1, shards: 1, workers: auto }
-          - { store: ladybug, shard: 1, shards: 2, workers: 3 }
-          - { store: ladybug, shard: 2, shards: 2, workers: 3 }
+        include: >-
+          ${{ fromJSON(github.event_name == 'merge_group' && '[
+          {"store": "neo4j", "shard": 1, "shards": 3, "workers": 2, "databases": 2},
+          {"store": "neo4j", "shard": 2, "shards": 3, "workers": 2, "databases": 2},
+          {"store": "neo4j", "shard": 3, "shards": 3, "workers": 2, "databases": 2},
+          {"store": "falkordb", "shard": 1, "shards": 2, "workers": 3, "databases": 3},
+          {"store": "falkordb", "shard": 2, "shards": 2, "workers": 3, "databases": 3},
+          {"store": "memgraph", "shard": 1, "shards": 2, "workers": 3, "databases": 3},
+          {"store": "memgraph", "shard": 2, "shards": 2, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 1, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 2, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 3, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 4, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 5, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "hydradb", "shard": 6, "shards": 6, "workers": 3, "databases": 3},
+          {"store": "sqlite", "shard": 1, "shards": 1, "workers": "auto"},
+          {"store": "ladybug", "shard": 1, "shards": 2, "workers": 3},
+          {"store": "ladybug", "shard": 2, "shards": 2, "workers": 3}
+          ]' || '[{"store": "sqlite", "shard": 1, "shards": 1, "workers": "auto"}]') }}
     env:
       HYDRADB_PORT: "17687"
       SELFGRAPH_TEST_DATABASES: ${{ matrix.databases }}
@@ -346,24 +349,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { store: neo4j, shard: 1, shards: 3 }
-          - { store: neo4j, shard: 2, shards: 3 }
-          - { store: neo4j, shard: 3, shards: 3 }
-          - { store: falkordb, shard: 1, shards: 2, databases: 4 }
-          - { store: falkordb, shard: 2, shards: 2, databases: 4 }
-          - { store: memgraph, shard: 1, shards: 2, databases: 4 }
-          - { store: memgraph, shard: 2, shards: 2, databases: 4 }
-          - { store: hydradb, shard: 1, shards: 6, databases: 4 }
-          - { store: hydradb, shard: 2, shards: 6, databases: 4 }
-          - { store: hydradb, shard: 3, shards: 6, databases: 4 }
-          - { store: hydradb, shard: 4, shards: 6, databases: 4 }
-          - { store: hydradb, shard: 5, shards: 6, databases: 4 }
-          - { store: hydradb, shard: 6, shards: 6, databases: 4 }
-          - { store: sqlite, shard: 1, shards: 1 }
-          - { store: ladybug, shard: 1, shards: 3 }
-          - { store: ladybug, shard: 2, shards: 3 }
-          - { store: ladybug, shard: 3, shards: 3 }
+        include: >-
+          ${{ fromJSON(github.event_name == 'merge_group' && '[
+          {"store": "neo4j", "shard": 1, "shards": 3},
+          {"store": "neo4j", "shard": 2, "shards": 3},
+          {"store": "neo4j", "shard": 3, "shards": 3},
+          {"store": "falkordb", "shard": 1, "shards": 2, "databases": 4},
+          {"store": "falkordb", "shard": 2, "shards": 2, "databases": 4},
+          {"store": "memgraph", "shard": 1, "shards": 2, "databases": 4},
+          {"store": "memgraph", "shard": 2, "shards": 2, "databases": 4},
+          {"store": "hydradb", "shard": 1, "shards": 6, "databases": 4},
+          {"store": "hydradb", "shard": 2, "shards": 6, "databases": 4},
+          {"store": "hydradb", "shard": 3, "shards": 6, "databases": 4},
+          {"store": "hydradb", "shard": 4, "shards": 6, "databases": 4},
+          {"store": "hydradb", "shard": 5, "shards": 6, "databases": 4},
+          {"store": "hydradb", "shard": 6, "shards": 6, "databases": 4},
+          {"store": "sqlite", "shard": 1, "shards": 1},
+          {"store": "ladybug", "shard": 1, "shards": 3},
+          {"store": "ladybug", "shard": 2, "shards": 3},
+          {"store": "ladybug", "shard": 3, "shards": 3}
+          ]' || '[{"store": "sqlite", "shard": 1, "shards": 1}]') }}
     env:
       HYDRADB_PORT: "17688"
       SELFGRAPH_TEST_DATABASES: ${{ matrix.databases }}
@@ -422,7 +427,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ["16", "17"]
+        pg: ${{ fromJSON(github.event_name == 'merge_group' && '["16", "17"]' || '["17"]') }}
     env:
       PG: ${{ matrix.pg }}
       HYDRADB_REF: 58390740c6d7f0b2f572b5c0c0170ef59da4a3c5

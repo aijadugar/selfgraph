@@ -28,3 +28,18 @@ def test_growing_pages_read_every_row_under_a_server_row_cap(server_cap: int | N
     calls: list[tuple[int, int]] = []
     assert asyncio.run(_ops._paged(_lister(12_345, calls, server_cap))) == list(range(12_345))
     assert len(calls) <= 12
+
+
+@pytest.mark.parametrize(("kind", "type"), [("relation", "KNOWS"), ("preference", "PREFERS")])
+def test_versions_of_many_ids_are_whole_under_a_server_row_cap(kind, type):
+    ids = [f"{kind}:{i:03}" for i in range(100)]
+    asked: list[int] = []
+
+    class Capped:
+        async def edge_versions(self, ns, from_label, to_label, wanted):
+            asked.append(len(wanted))
+            return [{"type": type, "props": {"id": i, "revision": n}} for i in wanted for n in range(13)][:1200]
+
+    found = asyncio.run(_ops._relation_versions(Capped(), "n", ids, kind))
+    assert {i: [e["props"]["revision"] for e in rows] for i, rows in found.items()} == {i: list(range(13)) for i in ids}
+    assert asked == [100, 50, 25, 25, 50, 25, 25]

@@ -209,9 +209,9 @@ def test_term_links_skips_walks_for_a_single_term(monkeypatch):
 
     monkeypatch.setattr(retrieval, "_reach_set", counting)
     adjacency = {"thing:a": {"thing:b"}, "thing:b": {"thing:a"}}
-    assert retrieval._term_links({"a": {"thing:a"}}, adjacency, 3, set()) == ([], [])
+    assert retrieval._term_links({"a": {"thing:a"}}, adjacency, 3, set()) == ([], [], None)
     assert calls == []
-    assert retrieval._term_links({"a": {"thing:a"}, "b": {"thing:a"}}, adjacency, 3, set()) == ([], [])
+    assert retrieval._term_links({"a": {"thing:a"}, "b": {"thing:a"}}, adjacency, 3, set()) == ([], [], 0)
     assert len(calls) == 1
 
 

@@ -40,6 +40,7 @@ _SINGULARS = {
     "series": "series",
     "species": "species",
 }
+_IRREGULAR = {"people": "person", "children": "child", "indice": "index", "matrice": "matrix"}
 _KEEP_S = frozenset({"alias", "atlas", "bias", "canvas", "gas", "iris"})
 _NOT_US = frozenset(
     {
@@ -101,7 +102,7 @@ def _keeps_s(token: str) -> bool:
     )
 
 
-def stem(token: str) -> str:
+def _strip_plural(token: str) -> str:
     """Strip a plural ending so "customers" and "customer", or "addresses" and "address", compare equal.
 
     A singular whose final s belongs to the word, as _keeps_s finds, keeps it, and its -es plural loses the es, so
@@ -131,6 +132,16 @@ def stem(token: str) -> str:
     if token.endswith("s") and not token.endswith("ss") and len(token) > 3:
         return token[:-1]
     return token
+
+
+def stem(token: str) -> str:
+    """Give the singular of a token, irregular plurals included, so "children", "childrens", and "child" compare equal.
+
+    @param token (str): a casefolded token.
+    @return (str): the token without its plural ending, or the singular that _IRREGULAR gives for the rest.
+    """
+    base = _strip_plural(token)
+    return _IRREGULAR.get(base, base)
 
 
 def _spaced(name: str) -> str:

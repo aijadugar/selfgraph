@@ -349,6 +349,31 @@ def test_invalid_neo4j_ontology_and_schema_objects_raise():
             Schema.from_neo4j_ontology(bad)
 
 
+def test_neo4j_import_reads_types_ignoring_case_and_refuses_what_it_cannot_read(caplog):
+    properties = [{"name": "email", "type": "string"}, {"name": "age", "type": "Integer"}, {"name": "note"}]
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        schema = Schema.from_neo4j_ontology({"node_types": [{"label": "Person", "properties": properties}]})
+    assert [(p.name, p.type) for p in schema.entities[0].properties] == [
+        ("email", "string"),
+        ("age", "integer"),
+        ("note", "string"),
+    ]
+    assert caplog.messages == ["neo4j ontology: Person.note has no type and is read as STRING"]
+    bad = {"node_types": [{"label": "Person", "properties": [{"name": "email", "required": "yes"}]}]}
+    with pytest.raises(ValidationError, match=r"^Person.properties\[0\].required must be true or false, got 'yes'$"):
+        Schema.from_neo4j_ontology(bad)
+    unset = {"node_types": [{"label": "Person", "properties": [{"name": "email", "type": "STRING", "required": None}]}]}
+    with pytest.raises(ValidationError, match="required must be true or false, got None") as refused:
+        Schema.from_neo4j_ontology(unset)
+    assert refused.value.field == "required"
+    with pytest.raises(ValidationError) as err:
+        Schema.from_neo4j_ontology({"node_types": [{"label": ["Person", "Employee"]}]})
+    assert str(err.value) == (
+        "node_types[0].label must be one label, got ['Person', 'Employee']; a node type has one label, "
+        "and multi-label nodes are not supported"
+    )
+
+
 def test_constraint_property_names_must_be_a_list():
     for bad, name in ((1, "number"), (True, "boolean"), (1.5, "number"), ("age", "string")):
         with pytest.raises(

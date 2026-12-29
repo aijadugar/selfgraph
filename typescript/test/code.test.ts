@@ -244,6 +244,66 @@ function suite(spec: StoreSpec): void {
     expect([call!.from_entity, call!.properties.lines]).toEqual(["function:app/unicode.py:after", [7]]);
   });
 
+  it("names a chained call without the arguments and comments of the inner calls", async () => {
+    const files = {
+      "web.js":
+        'fetch("/users", /* all */ { cache: "no-store" }).then((r) => r.json())\n' +
+        "fetch(url) // why\n  .then(done).catch(log)\nplain.go(1)\n",
+      "A.java": "class A { void f() { a.b(1)/* c */.c(2).d(); new B(3).e(); } }",
+      "a.rb": "user.name.upcase\nitems.map { |x| x + 1 }.join(',')\n",
+    };
+    const ids = [
+      "callsite:a.java:a.b",
+      "callsite:a.java:a.b().c",
+      "callsite:a.java:a.b().c().d",
+      "callsite:a.java:b",
+      "callsite:a.java:new-b().e",
+      "callsite:a.rb:items.map",
+      "callsite:a.rb:items.map().join",
+      "callsite:a.rb:user.name",
+      "callsite:a.rb:user.name.upcase",
+      "callsite:web.js:fetch",
+      "callsite:web.js:fetch().then",
+      "callsite:web.js:fetch().then#2",
+      "callsite:web.js:fetch().then().catch",
+      "callsite:web.js:plain.go",
+      "callsite:web.js:r.json",
+    ];
+    const root = tempDir("code-chains-");
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
+    const g = open();
+    const sites = async () =>
+      new Map((await g.entities.list({ type: "CallSite", limit: 50 })).items.map((e) => [e.id, e.name]));
+    await g.code.index(root);
+    const first = await sites();
+    expect([...first.keys()].sort()).toEqual([...ids].sort());
+    expect(first.get("callsite:web.js:fetch().then#2")).toBe("fetch().then");
+    writeFileSync(join(root, "web.js"), files["web.js"].replace("no-store", "reload").replace("all", "some"));
+    await g.code.index(root);
+    expect([...(await sites()).keys()].sort()).toEqual([...ids].sort());
+  });
+
+  it("moves no chained call to another id when an argument or comment is edited", async () => {
+    const root = tempDir("code-chain-edit-");
+    const g = open();
+    for (const [js, ruby, lines] of [
+      ["fetch(1).then(a);\nfetch(2).then(b);\n", "user.name.upcase\nuser.name.upcase\n", [1, 2]],
+      ["fetch(1).then(a);\nfetch(1).then(b);\n", "user. # who\n  name.upcase\nuser.name.upcase\n", [1, 3]],
+    ] as const) {
+      writeFileSync(join(root, "a.js"), js);
+      writeFileSync(join(root, "a.rb"), ruby);
+      await g.code.index(root);
+      const sites = await relations(g, { type: "CALL_SITE" });
+      expect(Object.fromEntries(sites.map((r) => [r.to_entity, r.properties.lines]))).toEqual({
+        "callsite:a.js:fetch": [1, 2],
+        "callsite:a.js:fetch().then": [1],
+        "callsite:a.js:fetch().then#2": [2],
+        "callsite:a.rb:user.name": lines,
+        "callsite:a.rb:user.name.upcase": lines,
+      });
+    }
+  });
+
   it("skips or notices bad files with reasons", async () => {
     const g = open();
     const result = await g.code.index(FIXTURE);

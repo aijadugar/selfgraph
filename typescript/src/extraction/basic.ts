@@ -28,20 +28,40 @@ const ENDS_IN_DOT = `${DOT}\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30`;
 const DOT_START = `(?<![${WORD_CLASS}${MARK_CLASS}${ENDS_IN_DOT}])[${DOT}]`;
 const NAME = `(?:${DOT_START})?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
 const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
-const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
+const CAP = new RegExp(
+  `(${NAME}(?:[${PY_WS_CLASS}]+(?:of[${PY_WS_CLASS}]+)?${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`,
+  "gu",
+);
+const ITEM = new RegExp(
+  `^[${PY_WS_CLASS}]*(?:[-*+\u2022][${PY_WS_CLASS}]|[0-9]+[.)][${PY_WS_CLASS}]|[^${PY_WS_CLASS}:]+:(?:[${PY_WS_CLASS}]|$))`,
+  "u",
+);
+const ROW = new RegExp(`\\||[^${PY_WS_CLASS}]\\t+[^${PY_WS_CLASS}]|[,;]["']?[${LETTER_CLASS}]`, "u");
+const HAS_WORD = new RegExp(`[${WORD_CLASS}]`, "u");
+const LOWER_START = new RegExp(`^[${PY_WS_CLASS}]*(?![${UPPERCASE_CLASS}])[${LETTER_CLASS}]`, "u");
+const LOWER_END = new RegExp(
+  `(?:^|[${PY_WS_CLASS}])(?![${UPPERCASE_CLASS}])[${LETTER_CLASS}][^${PY_WS_CLASS}]*[${PY_WS_CLASS}]*$`,
+  "u",
+);
+const ARTICLES = new Set(["the", "la", "le", "les", "el", "los", "las", "die", "der", "das"]);
+const BEFORE_OF = new Set(
+  "all any both either few half many more most much neither none one part several some that these this those three two".split(
+    " ",
+  ),
+);
 const CASELESS = new RegExp(CASELESS_LETTER, "u");
 const NON_ASCII = /\P{ASCII}/u;
 const SENT = new RegExp(`(?<=[.!?])[${PY_WS_CLASS}]+`, "u");
 const OPENERS = new Set(
   [
-    "about across after afterwards again already also although always and anyway apparently as at",
-    "basically because before besides but by consequently currently despite during each earlier",
-    "eventually every finally for fortunately from furthermore hello hence hi honestly how however if in",
-    "initially instead into later luckily maybe meanwhile moreover never nevertheless next nonetheless",
-    "now often on once or otherwise overall perhaps please previously recently since so sometimes soon",
-    "still then therefore though through throughout thus today tomorrow tonight unfortunately unless",
-    "until upon usually via what when whenever where whereas which while why with within without yes",
-    "yesterday yet",
+    "about across action actions after afterwards again agenda agreed already also although always and anyway",
+    "apparently as asked at attendees basically because before besides but by called consequently currently decided",
+    "despite discussed during each earlier emailed eventually every finally for fortunately from furthermore hello",
+    "hence hi honestly how however if in initially instead into joined later luckily maybe meanwhile met moreover",
+    "never nevertheless next nonetheless note notes now often on once or otherwise overall participants perhaps please",
+    "previously recently reviewed sent since so sometimes soon spoke still subject summary talked then therefore",
+    "though through throughout thus today todo told tomorrow tonight unfortunately unless until upon usually via what",
+    "when whenever where whereas which while why with within without yes yesterday yet",
   ]
     .join(" ")
     .split(" "),
@@ -70,6 +90,19 @@ function clean(name: string): string {
 }
 
 /**
+ * Tell whether a word at the start of a capitalised run is dropped: an opener, or the "of" one leaves behind.
+ *
+ * @param word (string): the cleaned word.
+ * @param beforeOf (boolean): "of" follows, so a word such as one, most, or those is dropped too.
+ * @return (boolean): true when the name starts after the word.
+ */
+function skipped(word: string, beforeOf: boolean): boolean {
+  if (word === "of" || (beforeOf && BEFORE_OF.has(lower(word)))) return true;
+  const tail = Array.from(word).slice(1).join("");
+  return OPENERS.has(lower(word)) && tail === lower(tail);
+}
+
+/**
  * Return the cleaned name in a capitalised run without leading sentence openers or a possessive 's that ends it.
  *
  * @param match (RegExpMatchArray): a match of the capitalised-run pattern.
@@ -83,15 +116,55 @@ function nameOf(match: RegExpMatchArray): string {
     lead[last] = lead[last]!.slice(0, -2);
     words[last] = lead[last]!;
   }
-  const opener = (word: string) => {
-    const tail = Array.from(word).slice(1).join("");
-    return OPENERS.has(lower(word)) && tail === lower(tail);
-  };
   let skip = 0;
-  while (skip < lead.length && opener(lead[skip]!)) skip++;
+  while (skip < lead.length && skipped(lead[skip]!, lead[skip + 1] === "of")) skip++;
   const rest = lead.slice(skip);
   if (rest.length === 0 || (rest.length === 1 && ALONE.has(lower(rest[0]!)))) return "";
   return clean(words.slice(skip).join(" "));
+}
+
+/**
+ * Tell whether a line goes on with the sentence of the line before it, as wrapped prose does.
+ *
+ * @param prev (string): the line before.
+ * @param line (string): the line.
+ * @return (boolean): true when both hold a word, the line is no list item or key: value field, neither is a table row, and one of them ends or starts with a lowercase word.
+ */
+function goesOn(prev: string, line: string): boolean {
+  if ([prev, line].some((one) => !HAS_WORD.test(one) || ROW.test(one)) || ITEM.test(line)) return false;
+  return LOWER_END.test(prev) || LOWER_START.test(line);
+}
+
+/**
+ * Split text into sentences, ending one also at a line break that wrapped prose would not have.
+ *
+ * @param text (string): the text.
+ * @return (string[][]): the lines of each sentence.
+ */
+function units(text: string): string[][] {
+  const found: string[][] = [];
+  for (const sentence of text.split(SENT)) {
+    let prev = "";
+    for (const line of pySplitLines(sentence)) {
+      if (!found.length || !goesOn(prev, line)) found.push([]);
+      found[found.length - 1]!.push(line);
+      prev = line;
+    }
+  }
+  return found;
+}
+
+/**
+ * Drop a leading article from a name when the text also has the name without it.
+ *
+ * @param name (string): the name.
+ * @param names (Set<string>): every name in the text.
+ * @return (string): the name without the article, or the name as it is.
+ */
+function bare(name: string, names: Set<string>): string {
+  const space = name.indexOf(" ");
+  const rest = space < 0 ? "" : name.slice(space + 1);
+  return space >= 0 && ARTICLES.has(lower(name.slice(0, space))) && names.has(rest) ? rest : name;
 }
 
 /**
@@ -103,9 +176,12 @@ function nameOf(match: RegExpMatchArray): string {
 function regexExtract(text: string): { entities: RawEntity[]; relations: RawRelation[] } {
   const entities: RawEntity[] = [];
   const relations: RawRelation[] = [];
-  for (const sentence of text.split(SENT)) {
-    const found = pySplitLines(sentence).flatMap((line) => Array.from(line.matchAll(CAP)));
-    const names = [...new Set(found.map(nameOf).filter((n) => n))];
+  const found = units(text).map((unit) =>
+    unit.flatMap((line) => Array.from(line.matchAll(CAP), nameOf)).filter((n) => n),
+  );
+  const every = new Set(found.flat());
+  for (const unit of found) {
+    const names = [...new Set(unit.map((n) => bare(n, every)))];
     entities.push(...names.map((name) => ({ type: FALLBACK_TYPE, name })));
     for (let i = 0; i + 1 < names.length; i++) {
       relations.push({ from_name: names[i]!, type: "RELATED_TO", to_name: names[i + 1]! });

@@ -72,6 +72,13 @@ try {
 }
 ```
 
+The first run can print two lines on stderr that are safe to ignore. Node 22
+prints `ExperimentalWarning: SQLite is an experimental feature` when
+`SQLiteStore` loads `node:sqlite`. Without the `js-tiktoken` package, SelfGraph
+logs `js-tiktoken is not installed; token counts and chunks fall back to a length
+estimate`, and runs with estimated token counts; `npm install js-tiktoken` gives
+exact ones.
+
 These entities derive the ids `person:jane-doe` and `company:acme` from their
 `type` and `name`. See [Ids](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md#ids) for the id contract and explicit ids.
 

@@ -28,6 +28,7 @@ _ENTITY_SYSTEM = (
     "thing: a person, company, product, place, concept, or document. For each entity "
     "return a concise canonical `name`, a short `type` (e.g. Person, Company, Product), and "
     "any entity `aliases`, or an empty list if there are none. "
+    "Keep each name in the language and script the text uses; do not translate it. "
     "Do not invent entities that are not supported by the text."
 )
 _ENTITY_USER = "Extract every entity from the text below.\n" + _TEXT
@@ -67,7 +68,7 @@ _DECISION_USER = "Extract every decision from the text below, with its ordered j
 
 
 DEFAULT_PROMPTS = ExtractionPrompts(
-    entities=PromptTemplate(system=_ENTITY_SYSTEM, user=_ENTITY_USER, version="entities-v3"),
+    entities=PromptTemplate(system=_ENTITY_SYSTEM, user=_ENTITY_USER, version="entities-v4"),
     relations=PromptTemplate(system=_RELATION_SYSTEM, user=_RELATION_USER, version="relations-v3"),
     preferences=PromptTemplate(system=_PREFERENCE_SYSTEM, user=_PREFERENCE_USER, version="preferences-v2"),
     decisions=PromptTemplate(system=_DECISION_SYSTEM, user=_DECISION_USER, version="decisions-v4"),

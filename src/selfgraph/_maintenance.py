@@ -783,11 +783,16 @@ async def rename_entity_type(runner: GraphPrimitives, ns: str, old: str, new: st
     """
     key = _ops.entity_type_key(old)
     entities = [e for e in await scan_entities(runner, ns) if _ops.entity_type_key(e.type) == key]
-    return await _retype(runner, ns, entities, _ops._clean_text(old), new, apply)
+    return (await _retype(runner, ns, entities, _ops._clean_text(old), new, apply))[0]
 
 
 async def retype_entity(
-    runner: GraphPrimitives, ns: str, eid: str, new: str, schema_check: _ops.SchemaCheck | None = None
+    runner: GraphPrimitives,
+    ns: str,
+    eid: str,
+    new: str,
+    schema_check: _ops.SchemaCheck | None = None,
+    apply: bool = True,
 ) -> RetypeResult:
     """Give one entity a new type and id, and move everything that references it to the new id, as a rename does.
 
@@ -796,7 +801,8 @@ async def retype_entity(
     @param eid (str): the entity id.
     @param new (str): the new type, already validated.
     @param schema_check (SchemaCheck | None): checks the entity under its new type against the schema before the write.
-    @return (RetypeResult): the entity under its new id, its old id and type, and what moved.
+    @param apply (bool): write the change; False only plans it, and raises the ConflictError the write would.
+    @return (RetypeResult): the entity under its new id, its old id and type, what moved, and each moved id's new id.
     """
     eid = _ids.canonical_entity_id(eid)
     entity = await _ops.get_entity(runner, ns, eid)
@@ -806,11 +812,14 @@ async def retype_entity(
     if schema_check is not None:
         subject = EntityInput.model_construct(id=nid, type=new, name=entity.name, properties=entity.properties)
         await schema_check(runner, Extraction(entities=[subject]))
-    moved = await _retype(runner, ns, [entity], entity.type, new, True)
+    moved, new_ids = await _retype(runner, ns, [entity], entity.type, new, apply)
+    if moved.conflicts:
+        raise ConflictError("Entity", moved.conflicts[0])
     result = RetypeResult(
-        entity=await _ops.get_entity(runner, ns, nid),
+        entity=await _ops.get_entity(runner, ns, nid) if apply else entity.model_copy(update={"id": nid, "type": new}),
         old_id=eid,
         old_type=entity.type,
+        new_ids=new_ids,
         **moved.model_dump(include={"relations", "preferences", "decisions"}),
     )
     changed = (result.entity.id, result.entity.type) != (eid, entity.type)
@@ -820,12 +829,12 @@ async def retype_entity(
 
 async def _retype(
     runner: GraphPrimitives, ns: str, entities: list[Entity], old: str, new: str, apply: bool
-) -> RenameTypeResult:
+) -> tuple[RenameTypeResult, dict[str, str]]:
     """Give some entities a new type and id, and move everything that references them to the new ids.
 
     Each old entity is first marked with its new id, everything is written at its new id before the old one is deleted,
     and the old entities go last, so a run cut off part way leaves them for the next run to finish; the new id of a
-    marked entity is that unfinished run, not a conflict.
+    marked entity is that unfinished run, not a conflict. Another unfinished move of one of them is refused.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -833,7 +842,8 @@ async def _retype(
     @param old (str): the type reported as renamed.
     @param new (str): the new type, already validated.
     @param apply (bool): write the change; False only plans it.
-    @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
+    @return (tuple[RenameTypeResult, dict[str, str]]): what moves, and the new ids already stored, with each moved
+        relation, preference, and decision id to its new id; raises ConflictError on apply when a new id is stored.
     """
     await _ops._lock_nodes(runner, ns, L_ENTITY, [e.id for e in entities] if apply else [])
     renamed = {e.id: f"{_ids.slug(new)}:{e.id.split(':', 1)[1]}" for e in entities}
@@ -867,8 +877,18 @@ async def _retype(
             for e in await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED)
         ),
     }
+    pids = {e["props"]["id"]: _preference_id_after(e, swap) for e in prefs}
+    dids = _decision_ids(await _ops.get_traces(runner, ns, sorted(tids)), swap)
+    new_ids = dict(sorted({**rids, **pids, **dids}.items()))
     stored = await _ops._nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
+    await _ops.require_finished(runner, ns, stored, {eid: ("retype_to", nid) for eid, nid in moved.items()})
     taken = await _ops._nodes_by_id(runner, ns, L_ENTITY, list(moved.values()))
+
+    def own(eid: str, found: dict) -> bool:
+        return stored[eid].get("retype_to") == found["id"] and stored[eid].get("move_id") == found.get("moved_in")
+
+    begun = {eid: _ops.begin_move(stored[eid], "retype_to", nid) for eid, nid in moved.items()}
+    gone = {eid: _ops.move_marks(stored[eid]) for eid in moved}
     result = RenameTypeResult(
         dry_run=not apply,
         old=old,
@@ -877,10 +897,10 @@ async def _retype(
         relations=len(rids),
         preferences=len({e["props"]["id"] for e in prefs}),
         decisions=len(tids),
-        conflicts=sorted(nid for eid, nid in moved.items() if nid in taken and stored[eid].get("retype_to") != nid),
+        conflicts=sorted(nid for eid, nid in moved.items() if nid in taken and not own(eid, taken[nid])),
     )
     if not apply:
-        return result
+        return result, new_ids
     if result.conflicts:
         raise ConflictError("Entity", result.conflicts[0])
     for e in entities:
@@ -892,27 +912,21 @@ async def _retype(
             encode_entity_props(
                 ns=ns, **{**e.model_dump(exclude={"warnings", "outcome"}), "id": swap(e.id), "type": new}
             )
-            | _ops.property_history(stored.get(e.id)),
+            | {k: v for k, v in _ops.property_history(stored[e.id]).items() if k not in gone.get(e.id, ())}
+            | ({"moved_in": begun[e.id]["move_id"]} if e.id in begun else {}),
         )
         for e in entities
     ]
     await _ops._precheck_nodes(runner, ns, L_ENTITY, rows)
-    await runner.upsert_nodes(ns, L_ENTITY, [(eid, {**stored[eid], "retype_to": nid}) for eid, nid in moved.items()])
+    await runner.upsert_nodes(ns, L_ENTITY, list(begun.items()))
     await runner.upsert_nodes(ns, L_ENTITY, rows, extra_label=new)
     rids = await move_relations(runner, ns, edges, moved)
     await _move_evidence(runner, ns, moved)
     for row in (await _ops._nodes_by_id(runner, ns, L_PROFILE, profiles)).values():
         await _ops._ensure_profile(runner, ns, swap(row["subject_entity"]), from_iso(row["created_at"]))
-    pids, rows = {}, []
+    rows = []
     for e in prefs:
-        p, stance, subject, value = (
-            e["props"],
-            preference_stance_of(e["type"]),
-            swap(e["props"]["subject_entity"]),
-            swap(e["to_id"]),
-        )
-        derived = p["id"] == _ids.preference_id(p["subject_entity"], stance, p["key"], e["to_id"])
-        pids[p["id"]] = _ids.preference_id(subject, stance, p["key"], value) if derived else p["id"]
+        p, subject, value = e["props"], swap(e["props"]["subject_entity"]), swap(e["to_id"])
         props = {**p, "id": pids[p["id"]], "subject_entity": subject, "about_entity": swap(p.get("about_entity"))}
         rows.append((e["type"], _ids.profile_id(subject), value, props))
     for *_, props in rows:
@@ -937,7 +951,35 @@ async def _retype(
     await _move_traces(runner, ns, await _ops._traces_touching_entities(runner, ns, eids), swap, rids)
     await runner.delete_nodes(ns, L_PROFILE, profiles)
     await _ops.delete_entity_nodes(runner, ns, eids)
-    return result
+    return result, new_ids
+
+
+def _preference_id_after(edge: dict, swap: Callable[[Any], Any]) -> str:
+    """The id a preference takes when its entities move: derived again when it was derived, else kept.
+
+    @param edge (dict): the preference edge.
+    @param swap (Callable[[Any], Any]): each entity id to its new id.
+    @return (str): its new id.
+    """
+    p, stance = edge["props"], preference_stance_of(edge["type"])
+    if p["id"] != _ids.preference_id(p["subject_entity"], stance, p["key"], edge["to_id"]):
+        return p["id"]
+    return _ids.preference_id(swap(p["subject_entity"]), stance, p["key"], swap(edge["to_id"]))
+
+
+def _decision_ids(traces: Iterable[DecisionTrace], swap: Callable[[Any], Any]) -> dict[str, str]:
+    """The id each decision takes when its actor moves: derived again when it was derived, else kept.
+
+    @param traces (Iterable[DecisionTrace]): the decisions.
+    @param swap (Callable[[Any], Any]): each entity id to its new id.
+    @return (dict[str, str]): each decision id to its new id.
+    """
+    return {
+        d.id: _ids.decision_id(swap(d.actor_entity), d.title)
+        if d.id == _ids.decision_id(d.actor_entity, d.title)
+        else d.id
+        for d in traces
+    }
 
 
 async def _move_traces(
@@ -952,10 +994,9 @@ async def _move_traces(
     @param rids (Mapping[str, str]): each moved relation id to its new id.
     @return (dict[str, str]): each decision id to its new id.
     """
-    dids = {}
-    for d in await _ops.get_traces(runner, ns, sorted(tids)):
-        derived = d.id == _ids.decision_id(d.actor_entity, d.title)
-        dids[d.id] = _ids.decision_id(swap(d.actor_entity), d.title) if derived else d.id
+    traces = await _ops.get_traces(runner, ns, sorted(tids))
+    dids = _decision_ids(traces, swap)
+    for d in traces:
         await _ops.upsert_trace(
             runner,
             ns,

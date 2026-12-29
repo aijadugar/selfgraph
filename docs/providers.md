@@ -43,7 +43,9 @@ chat = LLMConfig(
 graph = SelfGraph(store, llm=chat)
 ```
 
-Install the optional generation dependencies for the chosen route in TypeScript.
+In TypeScript, install `ai` and the AI SDK package for the route's provider, for
+example `npm install ai @ai-sdk/openai` when the route is `openai`.
+[TypeScript](typescript.md#install) lists the package for each provider.
 
 ```typescript
 import { type LLMConfig, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
@@ -56,6 +58,45 @@ const chat: LLMConfig = {
   api_key: process.env.GATEWAY_TOKEN!,
 };
 const graph = new SelfGraph(store, { llm: chat });
+```
+
+## Ollama and other OpenAI-compatible servers
+
+For Ollama, set `provider` to `ollama` and `base_url` to the server root, such as
+`http://localhost:11434`; `http://localhost:11434/v1` works too. Python calls
+Ollama's own API through litellm, and TypeScript calls its OpenAI-compatible API
+under `/v1` with `@ai-sdk/openai-compatible`.
+
+```python
+LLMConfig(provider="ollama", model="llama3.1", base_url="http://localhost:11434")
+```
+
+For any other server with an OpenAI-compatible chat API, such as vLLM or LM
+Studio, give a provider name neither SDK knows, such as `local`, and the
+`base_url` that ends where `/chat/completions` starts. Both SDKs then call
+`<base_url>/chat/completions` and send the output schema as a `json_schema`
+response format, as they do for `provider="openai"` with a `base_url`.
+
+```python
+LLMConfig(provider="local", model="qwen3-8b", base_url="http://localhost:8000/v1", api_key="token")
+```
+
+For Anthropic, `base_url` is the server root or the same with `/v1`; both SDKs
+call `<root>/v1/messages`.
+
+Pass `extra_headers` for headers a gateway needs on every call, such as a tenant
+id, and `extra_body` for fields to add to each request body. They are sent with
+LLM calls only, not with embedding calls. Header values are secrets, as `api_key`
+is: a printed or dumped `LLMConfig` shows them as `**********`.
+
+```python
+LLMConfig(
+    provider="openai",
+    model="gpt-4o-mini",
+    base_url="https://gateway.example.test/v1",
+    extra_headers={"x-tenant": "acme"},
+    extra_body={"route": "eu"},
+)
 ```
 
 An `LLMConfig` also takes `timeout`, `concurrency`, and `max_tokens`, the most

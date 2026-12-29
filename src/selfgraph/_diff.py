@@ -15,6 +15,7 @@ from ._serde import (
     L_TOMBSTONE,
     L_TRACE,
     _loads,
+    _stored_json,
     aware,
     decode_entity,
     decode_relation,
@@ -23,7 +24,20 @@ from ._serde import (
     from_iso,
     to_iso,
 )
-from .models import TIMELINE_CHANGES, Certification, DecisionTrace, GraphDiff, Preference, Relation, TimelineEvent
+from .models import (
+    TIMELINE_CHANGES,
+    Certification,
+    DecisionTrace,
+    Entity,
+    EntityUpdate,
+    GraphDiff,
+    Preference,
+    PropertyChange,
+    Relation,
+    RevisedPreference,
+    RevisedRelation,
+    TimelineEvent,
+)
 from .protocols import GraphPrimitives
 from .resolution import decode_merges
 from .resources._common import cursor_json, cursor_text, encode_cursor
@@ -49,6 +63,55 @@ def _own(relation: Relation) -> list[Certification]:
     @return (list[Certification]): its own certifications.
     """
     return [c for c in relation.certifications if aware(relation.created_at) <= aware(c.at)]
+
+
+def property_changes(old: dict[str, Any], new: dict[str, Any]) -> dict[str, PropertyChange]:
+    """The property keys whose values differ between two sets of properties, with the old and new value of each.
+
+    @param old (dict[str, Any]): the properties before.
+    @param new (dict[str, Any]): the properties after.
+    @return (dict[str, PropertyChange]): the changed keys in sorted order.
+    """
+    keys = sorted(set(old) | set(new))
+    return {
+        k: PropertyChange(old=old.get(k), new=new.get(k))
+        for k in keys
+        if k not in old or k not in new or not _ops._json_equal(old[k], new[k])
+    }
+
+
+def _revised(versions: list[Any], properties: dict[tuple[str, int], dict[str, Any]]) -> None:
+    """Set each revised version's changes from the properties of its previous revision, None when it is not stored.
+
+    @param versions (list[Any]): the revised relation or preference versions.
+    @param properties (dict[tuple[str, int], dict[str, Any]]): the properties of every version read, by id and
+        revision.
+    @return (None): nothing.
+    """
+    for version in versions:
+        before = properties.get((version.id, version.revision - 1))
+        version.changes = None if before is None else property_changes(before, version.properties)
+
+
+def _entity_updates(
+    entity: Entity, row: dict[str, Any], within: Callable[[datetime | None], bool]
+) -> list[EntityUpdate]:
+    """The property edits of one entity written in the window, read from its stored property history.
+
+    @param entity (Entity): the entity as stored now.
+    @param row (dict[str, Any]): its stored node properties.
+    @param within (Callable[[datetime | None], bool]): whether a known time falls in the window.
+    @return (list[EntityUpdate]): one update per edit in the window, oldest first.
+    """
+    history = [h for h in _stored_json(row, "history_json", [], list) if isinstance(h, dict)]
+    states = [h.get("properties") or {} for h in history] + [entity.properties]
+    updates = []
+    for i, h in enumerate(history):
+        at = from_iso(h.get("until"))
+        if at is not None and within(at):
+            changes = property_changes(states[i], states[i + 1])
+            updates.append(EntityUpdate(id=entity.id, type=entity.type, name=entity.name, at=at, changes=changes))
+    return updates
 
 
 def _retire(
@@ -93,8 +156,10 @@ def _relation(
     @return (None): nothing.
     """
     if within(relation.created_at):
-        target = result.relations_added if relation.revision == 1 else result.relations_revised
-        target.append(relation)
+        if relation.revision == 1:
+            result.relations_added.append(relation)
+        else:
+            result.relations_revised.append(RevisedRelation(**dict(relation)))
     _retire(retired, relation, within)
     own = _own(relation)
     if any(within(c.at) for c in own):
@@ -119,16 +184,20 @@ async def _relations(
     """
     retired: dict[tuple[str, datetime], Relation] = {}
     written: dict[str, datetime] = {}
+    stored: dict[tuple[str, int], dict[str, Any]] = {}
     async for page in _nodes(runner, ns, L_ENTITY):
         for row in page:
             entity = decode_entity(row)
             written[entity.id] = aware(entity.created_at)
             if within(entity.created_at):
                 result.entities_created.append(entity)
+            result.entities_updated += _entity_updates(entity, row, within)
         for row in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, "from_in", [row["id"] for row in page]):
             relation = _ops._relation_of(row)
+            stored[(relation.id, relation.revision)] = relation.properties
             written[relation.id] = min(written.get(relation.id, aware(relation.created_at)), aware(relation.created_at))
             _relation(relation, within, result, retired)
+    _revised(result.relations_revised, stored)
     async for page in _nodes(runner, ns, L_TOMBSTONE):
         for row in page:
             tombstone = decode_tombstone(row)
@@ -137,9 +206,13 @@ async def _relations(
             if within(tombstone.deleted_at):
                 target = result.entities_deleted if tombstone.kind == "entity" else result.relations_deleted
                 target.append(tombstone)
+            first, deleted = len(result.relations_revised), {}
             for props in _loads(row.get("versions_json"), []):
                 ends = {"from_entity": row["from_entity"], "to_entity": row["to_entity"], "type": tombstone.type}
-                _relation(decode_relation(props, **ends), within, result, retired)
+                relation = decode_relation(props, **ends)
+                deleted[(relation.id, relation.revision)] = relation.properties
+                _relation(relation, within, result, retired)
+            _revised(result.relations_revised[first:], deleted)
     result.relations_retired = _by_retirement(retired)
 
 
@@ -159,14 +232,19 @@ async def graph_diff(runner: GraphPrimitives, ns: str, since: datetime, until: d
 
     await _relations(runner, ns, within, result)
     retired: dict[tuple[str, datetime], Any] = {}
+    properties: dict[tuple[str, int], dict[str, Any]] = {}
     async for page in _nodes(runner, ns, L_PROFILE):
         for row in await _ops._edges_into(runner, ns, L_PROFILE, L_ENTITY, "from_in", [row["id"] for row in page]):
             preference = _ops._preference_of(row)
+            properties[(preference.id, preference.revision)] = preference.properties
             if within(preference.created_at):
-                target = result.preferences_added if preference.revision == 1 else result.preferences_revised
-                target.append(preference)
+                if preference.revision == 1:
+                    result.preferences_added.append(preference)
+                else:
+                    result.preferences_revised.append(RevisedPreference(**dict(preference)))
             _retire(retired, preference, within)
     result.preferences_retired = _by_retirement(retired)
+    _revised(result.preferences_revised, properties)
     async for page in _nodes(runner, ns, L_TRACE):
         rows = [row for row in page if within(from_iso(row["created_at"])) or within(from_iso(row["updated_at"]))]
         for trace in await _ops.decode_traces(runner, ns, rows):
@@ -193,6 +271,7 @@ async def graph_diff(runner: GraphPrimitives, ns: str, since: datetime, until: d
     ):
         versions.sort(key=lambda v: (v.id, v.revision))
     result.entities_created.sort(key=lambda e: e.id)
+    result.entities_updated.sort(key=lambda u: (u.id, aware(u.at)))
     for tombstones in (result.entities_deleted, result.relations_deleted):
         tombstones.sort(key=lambda t: (t.id, aware(t.deleted_at)))
     return result
@@ -203,10 +282,11 @@ def about_entity(result: GraphDiff, entity_id: str) -> GraphDiff:
 
     @param result (GraphDiff): the diff of the whole namespace, filtered in place.
     @param entity_id (str): the canonical entity id.
-    @return (GraphDiff): the same diff, holding only the entity's own creation and delete and the relations,
+    @return (GraphDiff): the same diff, holding only the entity's own creation, edits, and delete and the relations,
         preferences, decisions, and merges that name it.
     """
     result.entities_created = [e for e in result.entities_created if e.id == entity_id]
+    result.entities_updated = [u for u in result.entities_updated if u.id == entity_id]
     result.entities_deleted = [t for t in result.entities_deleted if t.id == entity_id]
     result.relations_deleted = [t for t in result.relations_deleted if entity_id in (t.from_entity, t.to_entity)]
     for name in ("added", "retired", "revised", "certified", "uncertified"):
@@ -252,6 +332,7 @@ def timeline(diff: GraphDiff) -> list[TimelineEvent]:
 
     when = {
         "entity_created": timed(diff.entities_created, lambda e: e.created_at),
+        "entity_updated": timed(diff.entities_updated, lambda u: u.at),
         "relation_added": timed(diff.relations_added, lambda r: r.created_at),
         "relation_revised": timed(diff.relations_revised, lambda r: r.created_at),
         "relation_retired": timed(diff.relations_retired, lambda r: r.invalidated_known_at),

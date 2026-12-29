@@ -84,7 +84,7 @@ def test_cli_and_mcp_retrieve_from_entity_ids(capsys, tmp_path):
     with mcp_session("by-ids-mcp") as srv:
         run(srv.insert_facts(FACTS))
         found = run(srv.retrieve(entity_ids=["service:db"], depth=1))
-        assert found["seeds"] == [{"id": "service:db", "score": 1.0}]
+        assert found["seeds"] == [{"id": "service:db", "score": 1.0, "matched": []}]
         assert "DB -[RUNS_ON]-> H1" in found["context"]
         with pytest.raises(ValidationError, match="pass a query or entity_ids"):
             run(srv.retrieve())

@@ -52,6 +52,8 @@ def test_empty_reads_explain_empty_graph_and_missing_matches():
     graph = fresh_graph("empty-reasons", level="light")
     assert run(graph.retrieve("nobody")).reason == "empty_graph"
     assert run(graph.search("nobody")).reason == "empty_graph"
+    [empty] = run(graph.check_answerable("who runs Acme")).missing_information
+    assert (empty.reason, empty.terms) == ("empty_graph", ["runs", "acme"])
     run(graph.entities.create("Ada", "Person"))
     assert run(graph.retrieve("unmatched")).reason == "no_seeds_matched"
     assert run(graph.search("unmatched")).reason == "no_matches"

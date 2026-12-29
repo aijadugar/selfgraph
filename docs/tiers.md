@@ -26,7 +26,7 @@ Cheapest tier first.
 
 | Capability | Tiers | Set with |
 |------------|-------|----------|
-| Extraction | `off`, `regex`, `spacy`, `llm` | `extraction=` on the graph |
+| Extraction | `off`, `regex`, `spacy`, `llm` | `extraction=` on the graph or an insert |
 | [Resolution](resolution.md) | `exact`, `default`, `fuzzy`, `llm` | `resolver=` on the graph or an insert |
 | [Contradictions](schema.md#contradictions) | `off`, `warn`, `supersede`, `llm` | `contradiction=` on the graph or a write |
 | [Retrieval seeds](retrieval.md#seeding-tiers) | `bm25`, `synonyms`, `embeddings` | `seeds=` on the graph or a `retrieve` |
@@ -43,6 +43,9 @@ Cheapest tier first.
 | Retrieval seeds | `bm25` | `synonyms` | `embeddings` with an `embedder=`, else `synonyms` |
 | Traversal | `bfs` | `bfs` | `ppr` |
 | Reranking | `off` | `off` | `embeddings` with an `embedder=`, else `lexical` |
+
+With `llm=` set, extraction uses the LLM at every level, `light` and `balanced`
+included; pass `extraction="regex"` or `"spacy"` to keep it off (see [Rules](#rules)).
 
 `level="max"` needs an LLM and raises `ValidationError` without one. So do
 `resolver="llm"`, `contradiction="llm"`, and `extraction="llm"`.

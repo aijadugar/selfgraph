@@ -1,9 +1,12 @@
 import math
+import time
+from datetime import datetime, timezone
+from functools import partial
 
 import pytest
 from helpers import cli, fresh_graph, kuzu_main, mcp_session, run
 
-from selfgraph import Extraction, ValidationError
+from selfgraph import Extraction, ValidationError, _ops
 
 LINKS = [("WORKS_AT", "company:acme"), ("LIVES_IN", "city:paris"), ("LIKES", "fruit:mango")]
 PLACES = [("Person", "Ann"), ("Company", "Acme"), ("City", "Paris"), ("Fruit", "Mango")]
@@ -25,6 +28,8 @@ NOTES = [
     "Ann joined from Oslo in May.",
 ]
 VARIED = [NOTES[0], NOTES[3], NOTES[1], NOTES[2]]
+
+LIVES_IN = {"type": "LIVES_IN", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["City"]}}
 
 
 class Judge:
@@ -107,6 +112,17 @@ def test_lexical_reranks_the_context_before_the_budget_and_keeps_the_subgraph():
     assert tight == LEXICAL[: len(tight)]
     assert "GRAPH | Paris [City]" in tight
     assert "GRAPH | Paris [City]" not in run(g.retrieve("Ann Paris", budget_tokens=22)).context
+
+
+def test_lexical_rerank_does_not_score_the_entity_type_label():
+    g = fresh_graph("rerank-type")
+    firms = [f"Firm{i}" for i in range(6)]
+    entities = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ["Acme", *firms])]
+    links = [("WORKS_AT", "Acme"), *(("VISITED", n) for n in firms)]
+    relations = [{"from_entity": "person:ann", "type": t, "to_entity": f"company:{n.lower()}"} for t, n in links]
+    run(g.insert.facts({"entities": entities, "relations": relations}))
+    context = run(g.retrieve("which company employs Ann", rerank="lexical", budget_tokens=60)).context
+    assert "Ann -[WORKS_AT]-> Acme" in context
 
 
 @pytest.mark.parametrize("rerank", ["off", "lexical"])
@@ -197,3 +213,183 @@ def test_lexical_retrieve_ranks_code_parts_above_a_partial_match():
     run(g.insert.facts({"entities": [{"type": "Function", "name": n} for n in ("parser", "HTTP2Parser")]}))
     found = run(g.retrieve("http parser", rerank="lexical", numbered=True))
     assert found.evidence[0].text == "HTTP2Parser [Function]"
+
+
+def lives(city, year, **fields):
+    entities = [{"type": "Person", "name": "Ann"}, {"type": "City", "name": city}]
+    relation = {"from_entity": "person:ann", "type": "LIVES_IN", "to_entity": f"city:{city.lower()}"}
+    return {"entities": entities, "relations": [{**relation, "event_time": f"{year}-03-01", **fields}]}
+
+
+def moves(*cities, **options):
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede", **options)
+    for i, city in enumerate(cities):
+        year = 2010 + i
+        text = f"Ann lives in {city}." if i < len(cities) - 1 else f"In the spring Ann moved to {city} for a new job."
+        run(g.insert.text(text, source_id=city, event_time=f"{year}-03-01", facts=lives(city, year)))
+    return g
+
+
+def quoted(g, query="Where does Ann live?", **options):
+    records = run(g.retrieve(query, **options)).context_records
+    return [(r.source_id, r.labels) for r in records if r.kind == "passage"]
+
+
+def test_a_superseded_passage_is_marked_and_comes_last():
+    g = moves("Hamburg", "Munich")
+    ordered = [("Munich", []), ("Hamburg", ["superseded"])]
+    for options in ({}, {"rerank": "lexical"}, {"diversity": 0.8}, {"strategy": "ppr"}):
+        assert quoted(g, **options) == ordered
+    assert quoted(g, None, entity_ids=["person:ann"]) == ordered
+    for fmt in ("prompt", "compact", "markdown"):
+        context = run(g.retrieve("Where does Ann live?", context_format=fmt)).context
+        assert context.index("SOURCE | In the spring") < context.index("SOURCE [superseded] | Ann lives in Hamburg.")
+    assert "Hamburg" not in run(g.retrieve("Where does Ann live?", budget_tokens=25)).context
+
+
+def test_a_passage_is_judged_at_the_time_read():
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede")
+    run(g.insert.text("Ann lives in Hamburg.", source_id="Hamburg", event_time="2010", facts=lives("Hamburg", 2010)))
+    time.sleep(0.01)
+    known = datetime.now(timezone.utc)
+    time.sleep(0.01)
+    run(g.insert.text("Ann lives in Munich.", source_id="Munich", event_time="2012", facts=lives("Munich", 2012)))
+    assert quoted(g, as_of="2011-06-01") == [("Hamburg", [])]
+    assert quoted(g, known_at=known) == [("Hamburg", [])]
+    assert quoted(g, as_of="2013-06-01") == [("Munich", []), ("Hamburg", ["superseded"])]
+
+
+def test_superseded_passages_do_not_take_the_places_of_current_ones():
+    g = moves("Hamburg", "Berlin", "Paris", "Oslo", "Rome", "Madrid", "Lisbon", "Vienna", "Munich")
+    found = quoted(g)
+    assert found[0] == ("Munich", [])
+    assert [labels for _, labels in found[1:]] == [["superseded"]] * 5
+
+
+def test_a_passage_that_backs_anything_current_is_not_superseded():
+    g = moves("Hamburg", "Munich")
+    old = lives("Hamburg", 2010)
+    pick = {"title": "Ann picks the Hamburg flat", "actor_entity": "person:ann"}
+    likes = {"from_entity": "person:ann", "type": "LIKES", "to_entity": "city:hamburg"}
+    run(g.insert.text("Ann lives in Hamburg and likes it.", source_id="both", facts=old | {"decisions": [pick]}))
+    run(
+        g.insert.text(
+            "Ann lives in Hamburg, a city she likes.",
+            source_id="liked",
+            facts=old | {"relations": [*old["relations"], likes]},
+        )
+    )
+    run(g.insert.text("Ann lives by the sea.", source_id="plain", facts={"entities": old["entities"]}))
+    marked = dict(quoted(g))
+    assert marked == {"Munich": [], "both": [], "liked": [], "plain": [], "Hamburg": ["superseded"]}
+
+
+def test_a_long_source_marks_only_the_chunk_a_superseded_fact_names():
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede")
+    text = "# Home\n\nAnn lives in Hamburg{}.\n\n# Work\n\nAnn lives for her work{}."
+    insert = partial(g.insert.text, chunking="markdown")
+    run(insert(text.format("", ""), source_id="unplaced", facts=lives("Hamburg", 2010)))
+    placed = text.format(" by the lake", " there")
+    stored = run(insert(placed, source_id="placed", facts={"entities": [{"type": "Person", "name": "Ann"}]}))
+    home = f"{stored.source_version}:chunk:0"
+    evidence = [{"source_id": "placed", "chunk_id": home}]
+    run(insert(placed, source_id="placed", facts=lives("Hamburg", 2010, evidence=evidence)))
+    run(g.insert.facts(lives("Munich", 2012)))
+    records = run(g.retrieve("Where does Ann live?")).context_records
+    assert len([r for r in records if r.kind == "passage"]) == 4
+    assert [r.id for r in records if "superseded" in r.labels] == [home]
+
+
+def test_a_current_copy_of_a_superseded_passage_stands_for_it():
+    g = moves("Hamburg", "Munich")
+    text = "Ann lives in Hamburg."
+    likes = {"from_entity": "person:ann", "type": "LIKES", "to_entity": "city:hamburg"}
+    entities = lives("Hamburg", 2010)["entities"]
+    run(g.insert.text(text, source_id="Zcopy", facts={"entities": entities, "relations": [likes]}))
+    assert dict(quoted(g)) == {"Munich": [], "Zcopy": []}
+    assert dict(quoted(g, "Hamburg")) == {"Zcopy": []}
+    g = moves("Hamburg", "Munich")
+    run(g.insert.text(text, source_id="Zcopy", facts={"entities": [], "relations": []}))
+    assert dict(quoted(g)) == {"Munich": [], "Zcopy": []}
+
+
+def test_a_long_superseded_source_reads_its_evidence_and_facts_once(monkeypatch):
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede")
+    text = "\n\n".join(f"# Home {i}\n\nAnn lives in Hamburg {i}." for i in range(80))
+    insert = partial(g.insert.text, text, source_id="long", chunking="markdown")
+    version = run(insert(facts={"entities": [{"type": "Person", "name": "Ann"}]})).source_version
+    evidence = [{"source_id": "long", "chunk_id": f"{version}:chunk:{i}"} for i in range(80)]
+    run(insert(facts=lives("Hamburg", 2010, evidence=evidence)))
+    run(g.insert.facts(lives("Munich", 2012)))
+    judged, reads = [], []
+    superseded, match = _ops.superseded_facts, type(g.store).match_nodes
+
+    async def facts(runner, ns, ids, as_of):
+        judged.append(ids)
+        return await superseded(runner, ns, ids, as_of)
+
+    async def matched(self, ns, label, **options):
+        if label == "Evidence" and "source_version" in (options.get("any_of") or {}):
+            reads.append(options.get("skip", 0))
+        return await match(self, ns, label, **options)
+
+    monkeypatch.setattr(_ops, "superseded_facts", facts)
+    monkeypatch.setattr(type(g.store), "match_nodes", matched)
+    assert [labels for _, labels in quoted(g)] == [["superseded"]] * 6
+    assert len(judged) == 1 and len(set(reads)) == len(reads) >= 1
+
+
+def billing(g, reversed_count=4):
+    run(g.insert.facts({"entities": [{"type": "Service", "name": "Billing"}]}))
+    for i in range(reversed_count):
+        run(
+            g.decisions.create(
+                f"Run Billing on database option {i}",
+                id=f"decision:{i}",
+                outcome_entity="service:billing",
+                status="reversed",
+                summary="picked for cost and speed after long talks in the team",
+            )
+        )
+    run(g.decisions.create("Run Billing on CockroachDB", id="decision:9", outcome_entity="service:billing"))
+    return g
+
+
+def picked(g, **options):
+    records = run(g.retrieve("Billing database", **options)).context_records
+    return [r.id for r in records if r.kind == "decision"]
+
+
+def test_reversed_decisions_come_after_the_others_at_the_same_distance():
+    g = billing(fresh_graph("reversed"))
+    behind = [f"decision:{i}" for i in range(4)]
+    for options in ({}, {"rerank": "lexical"}, {"diversity": 0.8}, {"rerank": "lexical", "diversity": 0.8}):
+        assert picked(g, **options) == ["decision:9", *behind]
+        assert picked(g, budget_tokens=150, **options)[0] == "decision:9"
+    assert [d.id for d in run(g.retrieve("Billing", max_nodes=1)).subgraph.decisions] == ["decision:9"]
+
+
+def test_a_nearer_reversed_decision_stays_ahead_of_a_farther_one():
+    g = billing(fresh_graph("reversed"), 1)
+    run(g.insert.facts({"entities": [{"type": "Tool", "name": "Kafka"}]}))
+    run(g.relations.create("service:billing", "USES", "tool:kafka"))
+    run(g.decisions.create("Keep Kafka", id="decision:far", outcome_entity="tool:kafka"))
+    assert picked(g) == ["decision:9", "decision:0", "decision:far"]
+
+
+def test_a_decision_reversed_later_is_ranked_by_its_status_then():
+    g = fresh_graph("reversed")
+    run(g.insert.facts({"entities": [{"type": "Service", "name": "Billing"}]}))
+    run(g.decisions.create("Run Billing on MySQL", id="decision:1", outcome_entity="service:billing"))
+    run(g.decisions.create("Run Billing on Postgres", id="decision:2", outcome_entity="service:billing"))
+    run(g.decisions.create("Freeze the database budget", id="decision:3"))
+    time.sleep(0.01)
+    then = datetime.now(timezone.utc)
+    time.sleep(0.01)
+    for i in (1, 3):
+        run(g.decisions.update(f"decision:{i}", status="reversed"))
+    assert picked(g) == ["decision:2", "decision:1", "decision:3"]
+    past = run(g.retrieve("Billing database", as_of=then)).context_records
+    assert [(r.id, r.labels) for r in past if r.kind == "decision"] == [
+        (f"decision:{i}", ["unsourced"]) for i in (1, 2, 3)
+    ]

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Attributes } from "@opentelemetry/api";
 import { SelfGraphError } from "../errors.js";
 import type {
@@ -17,6 +18,34 @@ type Api = typeof import("@opentelemetry/api");
 const STATUSES = ["added", "updated", "unchanged", "removed"] as const;
 
 let loading: Promise<Api | null> | null = null;
+
+type Usage = { input_tokens: number; output_tokens: number; reported: boolean };
+
+const usageScope = new AsyncLocalStorage<Usage>();
+
+/**
+ * Count the tokens one LLM call reports toward its span and the insert that made it.
+ *
+ * @param inputTokens (number | undefined): the prompt tokens, or undefined when the provider sent none.
+ * @param outputTokens (number | undefined): the reply tokens, or undefined when the provider sent none.
+ */
+export function addUsage(inputTokens: number | undefined, outputTokens: number | undefined): void {
+  const sink = usageScope.getStore();
+  if (sink === undefined || (inputTokens === undefined && outputTokens === undefined)) return;
+  sink.input_tokens += inputTokens || 0;
+  sink.output_tokens += outputTokens || 0;
+  sink.reported = true;
+}
+
+/**
+ * The token counts a span gathered.
+ *
+ * @param sink (Usage): the counts.
+ * @return (Record<string, number> | null): input_tokens and output_tokens, or null when no call reported them.
+ */
+function used(sink: Usage): Record<string, number> | null {
+  return sink.reported ? { input_tokens: sink.input_tokens, output_tokens: sink.output_tokens } : null;
+}
 
 /**
  * Import the OpenTelemetry API once, or report that it is not installed.
@@ -56,6 +85,41 @@ export async function traced<T>(
     const call = run;
     run = () => countLlm(attributes["selfgraph.llm.task"], call);
   }
+  const outer = usageScope.getStore();
+  const sink: Usage = { input_tokens: 0, output_tokens: 0, reported: false };
+  try {
+    const result = await usageScope.run(sink, () => spanned(name, attributes, run, sink, describe));
+    const usage = used(sink);
+    if (usage !== null && typeof result === "object" && result !== null && "usage" in result) {
+      (result as { usage: unknown }).usage = usage;
+    }
+    return result;
+  } finally {
+    if (outer !== undefined && sink.reported) {
+      outer.input_tokens += sink.input_tokens;
+      outer.output_tokens += sink.output_tokens;
+      outer.reported = true;
+    }
+  }
+}
+
+/**
+ * Run a call inside a span, as traced does, adding the tokens an LLM call reports to its span.
+ *
+ * @param name (string): the span name.
+ * @param attributes (Attributes): the attributes known before the call.
+ * @param run (() => Promise<T>): the call.
+ * @param sink (Usage): the token counts the call gathers.
+ * @param describe ((result: T) => Attributes): the attributes of its result.
+ * @return (T): the call's result.
+ */
+async function spanned<T>(
+  name: string,
+  attributes: Attributes,
+  run: () => Promise<T>,
+  sink: Usage,
+  describe?: (result: T) => Attributes,
+): Promise<T> {
   const otel = await api();
   if (otel === null) return run();
   return otel.trace.getTracer("selfgraph").startActiveSpan(name, { attributes }, async (span) => {
@@ -69,6 +133,13 @@ export async function traced<T>(
       span.setStatus({ code: otel.SpanStatusCode.ERROR, message: code });
       throw exc;
     } finally {
+      const usage = name === "selfgraph.llm" ? used(sink) : null;
+      if (usage !== null) {
+        span.setAttributes({
+          "gen_ai.usage.input_tokens": usage.input_tokens,
+          "gen_ai.usage.output_tokens": usage.output_tokens,
+        });
+      }
       span.end();
     }
   });

@@ -33,7 +33,10 @@ await graph.relations.delete_many([r.id, other.id])   # one DeleteResult for the
 missing record or a bad field writes nothing, and each id may appear once.
 `delete_many` skips ids that are not stored. On the auto-commit backends
 (HydraDB, Kuzu, LadybugDB, FalkorDB) a store failure partway through can leave
-earlier batches written.
+earlier batches written. The CLI has them as `entity update-many FILE`,
+`entity delete-many ID...`, and the same under `relation` (see [cli.md](cli.md#bulk-updates-and-deletes)),
+and MCP as the `update_entities`, `delete_entities`, `update_relations`, and
+`delete_relations` tools of the `admin` profile.
 
 The id helpers compute the id an insert derives:
 
@@ -74,6 +77,7 @@ entity_id("Company", "Acme, Inc.")              # 'company:acme'
 acme = await graph.entities.create("Acme", "Company")
 jane = await graph.entities.create("Jane Doe", "Person", aliases=["Jane"], properties={"role": "CEO"})
 await graph.entities.get("company:acme")
+await graph.entities.get_many(["company:acme", "person:jane"])   # [Entity | None], in the order given
 await graph.entities.evidence("company:acme", limit=50)   # Page of EvidenceRecord
 await graph.entities.update("company:acme", name="Acme Inc")
 await graph.entities.delete("company:acme")
@@ -127,7 +131,10 @@ A derived entity id slugs both the type and name:
 - the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
   so full-width, ligature, and case variants (`Ａｃｍｅ`, `Straße`, `STRASSE`,
   `İstanbul`) share one form;
-- whitespace runs turned into one hyphen;
+- whitespace runs turned into one hyphen, except between Han or kana
+  characters, where they are dropped, so `山田 太郎` and `山田太郎` share an id;
+- the Arabic tatweel (U+0640), which only stretches a word, dropped, so `محـمد`
+  and `محمد` share an id;
 - `+`, `#`, `%`, and `!` spelled out as the words `plus`, `sharp`, `percent`,
   and `bang`, and a minus sign (`-` or `−`) at the start of a word and before a
   digit spelled out as `minus`;
@@ -135,6 +142,8 @@ A derived entity id slugs both the type and name:
   the word `dot`;
 - each run of symbols and emoji kept as a word of its own, except the marks
   `©`, `®`, `℠`, and `™`, which are dropped;
+- an apostrophe (`'` or `’`) inside a word dropped, so `O'Reilly` and `OReilly`
+  share `person:oreilly`;
 - other punctuation dropped from the name. Combining marks, such as the vowel
   signs of Devanagari or Thai, are part of the word and stay.
 
@@ -173,13 +182,20 @@ In the same way, a graph written before a word-leading dot was spelled out holds
 `.NET` under `language:net`, and keeps that id.
 `entities.get(entity_id("Language", ".NET"))` now looks for `language:dot-net`
 and finds nothing, while an insert still lands on the old entity by name in every
-mode but `exact`.
+mode but `exact`. When `language:net` is only a placeholder, it has no name to
+match, so the insert creates `language:dot-net`.
 
 A graph written before a minus sign, `%`, and `!` were spelled out holds `-5°C`
 under `temperature:5-°-c` and `!=` under `operator:=`, and keeps those ids, with
 any name that shared the id, such as `5°C`, stored as an alias. An insert of
 `-5°C` still lands on the old entity by name in every mode but `exact`, while
 `entity_id("Temperature", "-5°C")` now gives `temperature:minus-5-°-c`.
+
+A graph written before the tatweel and spaces between Han or kana were dropped
+holds `山田 太郎` under `person:山田-太郎` and `محـمد` under `person:محـمد`, and
+keeps those ids. `entity_id` now gives `person:山田太郎` and `person:محمد`, while
+an insert of the same name still lands on the old entity by name in every mode
+but `exact`.
 
 Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
 and the lowercase, uppercase, and case-folding mappings, from fixed tables of
@@ -193,14 +209,19 @@ retrieval tokens use the same tables.
 **Organization names.** For organization-like types, the name also drops a
 leading `The` and trailing suffixes until one word is left. A suffix that ends
 the name spelled with a dot after each letter (`S.A.`, `A.G.`, `L.L.C.`) is
-dropped like `SA`, `AG`, and `LLC`. Dotted letters elsewhere stay separate words
+dropped like `SA`, `AG`, and `LLC`, so `Acme B.V.` and
+`Acme Pty Ltd` are both `company:acme`. Dotted letters elsewhere stay separate words
 (`A.G. Edwards` is `company:a-g-edwards`), and so do other words, such as `Labs`
 or `U.S.` (`company:acme-labs`, `company:u-s-steel`). Other types keep every word (`work:the-trial`).
 
 | | Values (any case) |
 |---|---|
 | Organization-like types | `Company`, `Organization`, `Organisation`, `Org`, `Corporation`, `Corp`, `Business`, `Firm`, `Institution`, `Agency`, `Employer`, `Vendor`, `Bank` |
-| Dropped suffixes | `Inc`, `Incorporated`, `Corp`, `Corporation`, `Co`, `Company`, `Ltd`, `Limited`, `LLC`, `LLP`, `LP`, `PLC`, `Group`, `Holdings`, `GmbH`, `AG`, `SA`, `NV`, `The` |
+| Dropped suffixes | `Inc`, `Incorporated`, `Corp`, `Corporation`, `Co`, `Company`, `Ltd`, `Limited`, `LLC`, `LLP`, `LP`, `PLC`, `Group`, `Holdings`, `GmbH`, `AG`, `SA`, `NV`, `SAS`, `Pty`, `KK`, `BV`, `AB`, `Oy`, `SRL`, `SpA`, `Pvt`, `The` |
+
+`SpA` is dropped only as written `SpA`, `S.p.A.`, or `S.P.A.`, since spa is also
+an ordinary word: `Day Spa` and `DAY SPA` are `company:day-spa`, and an
+all-capitals `ACME SPA` keeps its own id, `company:acme-spa`.
 
 So `Acme Group` and `Acme Holdings` both become `company:acme` and merge. Pass an
 explicit `id` to keep them apart.
@@ -208,7 +229,8 @@ explicit `id` to keep them apart.
 A graph written before dotted suffixes were dropped holds `Repsol S.A.` under
 `company:repsol-s-a`, and keeps that id. `entities.get(entity_id("Company", "Repsol S.A."))`
 now looks for `company:repsol` and finds nothing, while an insert of the same
-name still lands on the old entity by name in every mode but `exact`. To join it
+name still lands on the old entity by name in every mode but `exact`. When
+`company:repsol` is stored too, its id matches first and the insert writes to it. To join it
 with `company:repsol`, use `entities.merge("company:repsol", "company:repsol-s-a")`,
 or reinsert the sources into a fresh namespace.
 
@@ -254,12 +276,21 @@ raises `ValidationError`.
 | `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
 
+Only properties are versioned. An `as_of` or `known_at` read of an entity
+returns the properties it had then, with its current name, aliases, external
+ids, and type. After renaming `Acme` to `Acme Global` and moving its `city` from
+`Pune` to `Delhi`, a read as of a time before the update returns `Acme Global`
+with `{"city": "Pune"}`.
+
 Aliases are cleaned like names (trimmed, NFC-normalized, and without invisible
 characters that never change how a name reads, such as zero-width spaces, soft
 hyphens, and the Hangul filler U+3164) before they are stored or compared, so
 `" Other"` is stored as `Other`. `remove_aliases` is cleaned the same way.
 Inserts, `create`, and `update` silently drop a blank alias, or one equal to the
-entity's name ignoring case. That includes a rename to one of its aliases.
+entity's name ignoring case. That includes a rename to one of its aliases. Of
+aliases that differ only in case one is kept, the first with a capital letter if
+any, since an all-lowercase alias cannot trigger a merge: `ZZ`, `zz`, and `Zz`
+are stored as `ZZ`.
 
 ### Changing an entity's type
 
@@ -271,15 +302,18 @@ preference, and decision ids are derived again, and its evidence, profile,
 decision links, and the merge records it survived follow. Other entities of the
 old type stay as they are.
 
-The result holds the moved `entity`, its `old_id` and `old_type`, and how many
-`relations`, `preferences`, and `decisions` moved. Retyping the new id back to
+The result holds the moved `entity`, its `old_id` and `old_type`, how many
+`relations`, `preferences`, and `decisions` moved, and `new_ids`, which maps
+each of their ids to the id it has now, so ids saved elsewhere can follow.
+`dry_run=True` writes nothing and returns the same result, or raises the same
+error. Retyping the new id back to
 `old_type` undoes it and restores every id. A new id that is already stored
 raises `ConflictError` before anything is written. With a schema, an alias
 becomes its type name, and an undeclared type gives an `unknown_entity_type`
 warning, or fails in strict mode. The entity is checked against its new type's
 properties as `create` checks it, so a missing required property or a wrong
 property type fails in strict mode. Like `rename_type`, a retype
-[rewrites history](maintenance.md#rename_type). The CLI is `selfgraph entity retype ID TYPE`
+[rewrites history](maintenance.md#rename_type). The CLI is `selfgraph entity retype ID TYPE [--dry-run]`
 and the MCP tool is `retype_entity`.
 
 ```python
@@ -396,6 +430,14 @@ relation.
 Creating a retired relation again reasserts it as the next revision, carrying
 nothing over, with a `relation_reasserted` warning on the `selfgraph` logger.
 
+A retired version's `invalidated_reason` (TypeScript type `EndReason`) says why it ended: `ended` by
+[`end`](#ending-a-relation), `superseded` by a rival relation, `judge` for one
+the [LLM judge](schema.md#llm-judged-contradictions) retired, or `source` when
+its source no longer states it. It is `null` while the version is not retired,
+including an older revision a later revision of the same relation replaced.
+Preference versions carry the same field. A judge retirement written before
+this field existed reads as `superseded`.
+
 ### Correcting a start time
 
 `update(id, event_time=T)` says the new values start at T, so the version
@@ -452,6 +494,7 @@ ended = await graph.relations.end(
     seat.id, at="2004-03-01", evidence=[{"source_id": "doc:filing", "quote": "Ann resigned from the board"}]
 )
 ended.invalidated_at   # 2004-03-01, with no invalidated_by
+ended.invalidated_reason   # "ended"
 ```
 
 - `evidence` takes the same records as `update`, such as the quote saying it
@@ -459,9 +502,17 @@ ended.invalidated_at   # 2004-03-01, with no invalidated_by
   `relations.evidence(id)`, and counted in the ended version's `source_count`.
 - `as_of` and range reads (`valid_from`, `valid_to`) after T, and `retrieve`
   with `as_of`, no longer return it. Reads before T still do.
-- It no longer holds a [max_count](schema.md#contradictions) slot, so a later
-  relation at that endpoint retires nothing. The relations it retired stay
-  retired.
+- At T the relation releases its [max_count](schema.md#contradictions) slot.
+  With `contradiction="supersede"`, if a newer relation displaces it before
+  its scheduled end, it ends when the replacement takes effect. An earlier
+  `known_at` still sees the original schedule. A replacement starting at or
+  after T leaves the end unchanged. The newest statement ranks first, whether
+  or not its relation has a scheduled end. Certified relations keep their
+  scheduled end and warn with `certified_kept`; shortening an uncertified
+  scheduled end returns a supersession warning. A later explicit end recorded
+  after a future supersession does not extend the relation past the
+  supersession. If the replacement is deleted or moved beyond T, the original
+  explicit end still applies. The relations it retired stay retired.
 - `at` defaults to now. A T in the future keeps the relation current until then.
   A T at or before the version's start fails with `invalid_argument` and
   `field="at"`. Ending a retired relation fails with `relation_invalidated`.
@@ -578,7 +629,9 @@ await graph.decisions.create(
   stored decision. Use distinct titles or an explicit `id` for distinct decisions.
 - An insert that restates a stored decision keeps every field it leaves out. A
   missing field or an empty `steps` or `alternative_entities` keeps the stored
-  value, and a given one replaces it. A new decision without a `status` is
+  value, and a given one replaces it, except over MCP in the
+  [`core` profile](mcp.md#argument-rules), and in an
+  [export](retrieval.md#export-as-facts) older than the stored decision. A new decision without a `status` is
   `"completed"`, and so is one without a `status` that was `reversed` only
   because its [source stopped stating it](inserting.md#replacing-a-source).
   `DecisionTraceInput.status` is therefore `None` until the insert fills it. To clear a field, use `decisions.update(clear=[...])`.
@@ -640,7 +693,7 @@ await graph.sources.erase("crm-export-2024")
 - `retire` does what `insert.sync` does for a removed file (see
   [Replacing a source](inserting.md#replacing-a-source)): a relation or
   preference only this source states is retired, a decision is marked reversed,
-  and shared facts drop it from `source_count`. Nothing is deleted, so `as_of`
+  and shared facts drop it from `source_count` and lose the property values only it stated. Nothing is deleted, so `as_of`
   before `at` still reads them. `at` defaults to now and may not be in the
   future. The result's `source_diff.retired` lists the retired relations and
   `warnings` carries one `fact_retired_by_source` per retired fact. Retiring a
@@ -697,6 +750,24 @@ async for entity in graph.entities.iterate(type="Company"):
 
 `list` returns one `Page`. Pass its `next_cursor` to read the next. `iterate`
 follows the cursor for you. Pass `None` as the cursor to start.
+
+`limit` is the page size: 1 to 1000, default 50. A larger one raises
+`ValidationError: limit must be <= 1000`. On `iterate` it is the size of each
+page it reads, not a cap: `iterate` yields every match.
+
+A page iterates over its items and has their length: `for entity in page` and
+`len(page)` in Python, `for (const entity of page)` and `page.length` in
+TypeScript. Its JSON is still `{items, next_cursor}`, and a list has no total.
+To count, use `count`, which takes the type filter `list` does:
+
+```python
+await graph.entities.count(type="Company")   # 12
+await graph.relations.count(type="WORKS_AT")  # current relations, as list returns them
+```
+
+On SQLite, Kuzu, LadybugDB, Neo4j, Memgraph, and FalkorDB `count` is one grouped
+query. On HydraDB and Postgres, and for relations while a scheduled fact is
+pending, it reads the matching items page by page.
 
 Cursors are opaque:
 

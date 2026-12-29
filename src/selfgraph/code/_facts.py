@@ -8,10 +8,11 @@ from typing import Any
 from ..ids import canonical_entity_id, content_hash
 from ._languages import DATA, tables
 from ._model import FileModel, ProjectModel, ResolvedEdge, Span
-from ._resolve import PLACES
+from ._resolve import FUNC_KINDS, PLACES
 
-__all__ = ["MAX_ID_BYTES", "assign_ids", "file_facts"]
+__all__ = ["CALL_EDGES", "MAX_ID_BYTES", "assign_ids", "file_facts"]
 
+CALL_EDGES = frozenset({"CALLS", "CONSTRUCTS"})
 MAX_ID_BYTES = 1000
 _TYPES: dict[str, str] = DATA["types"]
 
@@ -122,10 +123,11 @@ def assign_ids(project: ProjectModel) -> None:
         scope = _module_scope(model.source.language)
         for ref in model.modules:
             ref.id = module_ids[(scope, ref.module)]
-        callees = list(dict.fromkeys(call.callee for call in model.calls))
-        call_ids = dict(zip(callees, _unique(f"callsite:{path}:{callee}" for callee in callees), strict=True))
-        for call in model.calls:
-            call.id = call_ids[call.callee]
+        keys = [(call.label or call.callee, i if "()" in call.label else -1) for i, call in enumerate(model.calls)]
+        names = list(dict.fromkeys(keys))
+        call_ids = dict(zip(names, _unique(f"callsite:{path}:{name}" for name, _ in names), strict=True))
+        for call, key in zip(model.calls, keys, strict=True):
+            call.id = call_ids[key]
         for route in model.routes:
             route.id = endpoint_ids[(route.method, route.path)]
 
@@ -160,7 +162,9 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
     entities: list[dict[str, Any]] = [file_entity]
     relations: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    def relate(from_id: str, rtype: str, to_id: str, span: Span, quote: str, many: bool, how: str = "") -> None:
+    def relate(
+        from_id: str, rtype: str, to_id: str, span: Span, quote: str, many: bool, how: str = ""
+    ) -> dict[str, Any]:
         """Add a relation, or merge new evidence and its line into the one with the same ends and type.
 
         @param from_id (str): the source entity id.
@@ -170,7 +174,7 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
         @param quote (str): the bounded excerpt that starts the span.
         @param many (bool): whether the relation keeps every line in "lines" rather than one "line".
         @param how (str): the resolution kind, or "" for none.
-        @return (None): nothing.
+        @return (dict[str, Any]): the relation's properties.
         """
         evidence = _evidence(path, span, quote)
         rel = relations.get((from_id, rtype, to_id))
@@ -178,7 +182,7 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
             props: dict[str, Any] = {"lines": [span.line]} if many else {"line": span.line}
             if how:
                 props["resolution"] = how
-            relations[(from_id, rtype, to_id)] = {
+            rel = relations[(from_id, rtype, to_id)] = {
                 "from_entity": from_id,
                 "type": rtype,
                 "to_entity": to_id,
@@ -189,6 +193,7 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
             rel["evidence"].append(evidence)
             if many and span.line not in rel["properties"]["lines"]:
                 rel["properties"]["lines"].append(span.line)
+        return rel["properties"]
 
     for decl in model.declarations:
         entity: dict[str, Any] = {
@@ -205,6 +210,8 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
                 "signature": decl.signature,
             },
         }
+        if decl.kind in FUNC_KINDS:
+            entity["properties"]["exported"] = decl.visible
         if decl.name != decl.qualified:
             entity["aliases"] = [decl.name]
         entities.append(entity)
@@ -218,13 +225,16 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
             props = {"language": scope, "relative": ref.relative}
             entities.append({"id": ref.id, "type": "Module", "name": ref.module, "properties": props})
         relate(model.id, "USES_MODULE", ref.id, ref.span, ref.excerpt, True)
+    linked = {(edge.span.start, edge.span.end) for edge in edges if edge.type in CALL_EDGES}
     for call in model.calls:
         if call.id not in seen:
             seen.add(call.id)
             props = {"path": path, "language": language}
-            entities.append({"id": call.id, "type": "CallSite", "name": call.callee, "properties": props})
+            entities.append({"id": call.id, "type": "CallSite", "name": call.label or call.callee, "properties": props})
         caller = model.id if call.caller is None else model.declarations[call.caller].id
-        relate(caller, "CALL_SITE", call.id, call.span, call.excerpt, True)
+        stated = relate(caller, "CALL_SITE", call.id, call.span, call.excerpt, True)
+        if (call.span.start, call.span.end) not in linked:
+            stated["unresolved"] = stated.get("unresolved", 0) + 1
     for route in model.routes:
         if route.id not in seen:
             seen.add(route.id)

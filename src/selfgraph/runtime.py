@@ -79,6 +79,7 @@ from .llm.tasks import LLMTasks, check_llm_tasks
 from .models import (
     _SECRET_MASK,
     LLM_CONCURRENCY,
+    LLM_MAX_RETRIES,
     LLM_TIMEOUT,
     CodeIndexResult,
     CypherResult,
@@ -102,7 +103,7 @@ from .resolution import require_resolver
 from .retrieval import _fold
 from .schema import Schema, as_schema, require_contradiction_mode, require_schema_mode
 from .stores._cypher import parse_auth
-from .tiers import PRESETS, clamp, require_level
+from .tiers import PRESETS, ExtractionTier, clamp, require_level, require_tier
 
 __all__ = [
     "SETTING_KEYS",
@@ -186,12 +187,15 @@ class GraphSettings:
     llm_timeout: float | str | None = None
     llm_concurrency: int | str | None = None
     llm_max_tokens: int | str | None = None
+    llm_max_retries: int | str | None = None
+    llm_requests_per_minute: int | str | None = None
     schema: str | Schema | Mapping[str, Any] | None = None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None = None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None = None
     schema_mode: str | None = None
     resolver: str | None = None
     contradiction: str | None = None
+    extraction: str | None = None
     level: str | None = None
     max_tier: str | None = None
     read_only: bool | str | None = None
@@ -1030,12 +1034,14 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
     _require_store_file(folder, read_only)
     if not read_only:
         _private_default(folder, "hydradb")
+    start = _start_local(settings.start_local)
     local = LocalHydraDBStore(
         folder,
         database=settings.database,
         tenant=settings.tenant,
         sub_tenant=settings.sub_tenant,
-        start=_start_local(settings.start_local),
+        start=start,
+        setup=not read_only or bool(start),
     )
     if not settings.store and not read_only:
         opened = local.initialize
@@ -1182,6 +1188,21 @@ async def _read_apart(path: str, options: dict[str, Any]) -> AsyncIterator[_Read
         await child.wait()
 
 
+@asynccontextmanager
+async def _held(store: GraphStore, options: dict[str, Any]) -> AsyncIterator[SelfGraph]:
+    """Hold a store through a graph that is closed even when nothing ever opened it.
+
+    @param store (GraphStore): the store to hold.
+    @param options (dict[str, Any]): the telemetry options of the graph.
+    @return (AsyncIterator[SelfGraph]): the graph, not yet initialized.
+    """
+    graph = SelfGraph(store=store, **options)
+    try:
+        yield graph
+    finally:
+        await graph.close()
+
+
 async def _copy_graph(
     source: GraphStore | str,
     target: GraphStore,
@@ -1204,7 +1225,8 @@ async def _copy_graph(
     """
     options = options or {}
     reading = _read_apart(source, options) if isinstance(source, str) else _read_store(source, options)
-    async with reading as (names, skipped, export), SelfGraph(store=target, **options) as writer:
+    async with _held(target, options) as writer, reading as (names, skipped, export):
+        await writer.initialize()
         if only is not None:
             if only not in names and only not in skipped:
                 raise ValidationError(
@@ -1360,6 +1382,23 @@ async def migrate_graph(
     return {"from": source, "to": target, "namespaces": copied}
 
 
+async def migrate(source: GraphStore, target: GraphStore) -> list[dict[str, Any]]:
+    """Copy every namespace of one store, history included, into another store that holds none of those namespaces.
+
+    Each namespace goes through export_snapshot and import_snapshot. A failure removes the rows already copied
+    that nothing changed since. Both stores are closed afterwards unless an open SelfGraph still holds them.
+
+    Args:
+        source: the store to copy from.
+        target: the store to copy into; a namespace it already holds data in fails before anything is written.
+
+    Returns:
+        the namespace and the nodes and edges written, for each namespace copied.
+    """
+    hint = "drop each there first, or copy into another store"
+    return await _copy_graph(source, target, type(target).__name__, hint, shared=True)
+
+
 _LLM_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _SQLITE_BUSY_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _LLM_CONCURRENCY_NUMBER = re.compile(r"\+?([0-9]+)")
@@ -1389,11 +1428,12 @@ def _llm_timeout(value: float | str | None) -> float:
     return seconds
 
 
-def _positive_integer(value: int | str | None, field: str) -> int | None:
+def _positive_integer(value: int | str | None, field: str, least: int = 1) -> int | None:
     """Parse a positive integer setting such as llm_concurrency.
 
     @param value (int | str | None): the setting, or None or empty when unset.
     @param field (str): the setting's name for the error.
+    @param least (int): the smallest value allowed, 1, or 0 for a non-negative setting.
     @return (int | None): the integer, or None when unset.
     """
     if value is None or value == "":
@@ -1403,8 +1443,9 @@ def _positive_integer(value: int | str | None, field: str) -> int | None:
         match = _LLM_CONCURRENCY_NUMBER.fullmatch(text)
         digits = match[1].lstrip("0") if match else None
         text = int(digits or "0") if digits is not None and len(digits) <= len(str(MAX_SAFE_INTEGER)) else None
-    if type(text) is not int or not 1 <= text <= MAX_SAFE_INTEGER:
-        raise ValidationError(f"{field} must be a positive integer, got {value!r}", code="invalid_setting", field=field)
+    if type(text) is not int or not least <= text <= MAX_SAFE_INTEGER:
+        kind = "positive" if least else "non-negative"
+        raise ValidationError(f"{field} must be a {kind} integer, got {value!r}", code="invalid_setting", field=field)
     return text
 
 
@@ -1449,6 +1490,25 @@ def _llm_max_tokens(value: int | str | None) -> int | None:
     @return (int | None): the limit, or None for the default.
     """
     return _positive_integer(value, "llm_max_tokens")
+
+
+def _llm_max_retries(value: int | str | None) -> int:
+    """Parse the LLM max_retries setting: how many times a failed call is retried, a non-negative integer, default 3.
+
+    @param value (int | str | None): the setting, or None for the default.
+    @return (int): the number of retries.
+    """
+    parsed = _positive_integer(value, "llm_max_retries", 0)
+    return LLM_MAX_RETRIES if parsed is None else parsed
+
+
+def _llm_requests_per_minute(value: int | str | None) -> int | None:
+    """Parse the LLM requests_per_minute setting: the most requests to start in a minute, a positive integer.
+
+    @param value (int | str | None): the setting, or None when unset.
+    @return (int | None): the limit, or None for no limit.
+    """
+    return _positive_integer(value, "llm_requests_per_minute")
 
 
 def _redact_setting(value: bool | str | Sequence[str] | None) -> bool | list[str]:
@@ -1580,6 +1640,8 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
     timeout = _llm_timeout(settings.llm_timeout)
     concurrency = _llm_concurrency(settings.llm_concurrency)
     max_tokens = _llm_max_tokens(settings.llm_max_tokens)
+    max_retries = _llm_max_retries(settings.llm_max_retries)
+    requests_per_minute = _llm_requests_per_minute(settings.llm_requests_per_minute)
     try:
         return LLMConfig(
             provider=provider,
@@ -1589,6 +1651,8 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
             timeout=timeout,
             concurrency=concurrency,
             max_tokens=max_tokens,
+            max_retries=max_retries,
+            requests_per_minute=requests_per_minute,
         )
     except ValidationError as exc:
         named = "model" if exc.field == "provider" and not settings.llm_provider else exc.field
@@ -1683,9 +1747,13 @@ def _check_settings(settings: GraphSettings) -> GraphSettings:
         require_contradiction_mode(settings.contradiction)
     if settings.resolver is not None:
         require_resolver(settings.resolver)
+    if settings.extraction is not None:
+        require_tier("extraction", settings.extraction)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
     _llm_max_tokens(settings.llm_max_tokens)
+    _llm_max_retries(settings.llm_max_retries)
+    _llm_requests_per_minute(settings.llm_requests_per_minute)
     _sqlite_busy_timeout(settings.sqlite_busy_timeout)
     read_only = _switch(settings.read_only)
     pin_namespace = _pinned_namespace(settings)
@@ -1709,6 +1777,8 @@ def _check_settings(settings: GraphSettings) -> GraphSettings:
             raise needs_llm("resolver 'llm'")
         if clamp("contradiction", settings.contradiction or preset["contradiction"], cap) == "llm":
             raise needs_llm("contradiction 'llm'")
+        if settings.extraction is not None and clamp("extraction", settings.extraction, cap) == "llm":
+            raise needs_llm("extraction 'llm'")
     with naming_variable(given, "schema"):
         schema = as_schema(cast(Schema | None, _json_setting(settings.schema, "schema")))
     with naming_variable(given, "instructions"):
@@ -1763,6 +1833,7 @@ def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> Sel
             schema_mode=settings.schema_mode or "warn",
             resolver=settings.resolver,
             contradiction=settings.contradiction,
+            extraction=cast(ExtractionTier | None, settings.extraction),
             level=settings.level or "balanced",
             max_tier=settings.max_tier or "max",
             redact=_redact_setting(settings.redact),

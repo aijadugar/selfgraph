@@ -133,6 +133,22 @@ function suite(spec: StoreSpec): void {
     );
   });
 
+  it("places a deleted declaration in a past read where it was by then", async () => {
+    const g = await graph();
+    const index = (rows: string) =>
+      g.insert.text(`stats.py\ntotal 1 2\n${rows}`, { source_id: "stats.py", replace_source: true });
+    const { created_at: gone } = await index("");
+    expect((await g.entities.get("function:stats.py:helper"))!.properties).toEqual({});
+    await new Promise((done) => setTimeout(done, 5));
+    await index("helper 20 24\n");
+    await index("avg 5 6\n");
+    const cut = (at: number) => `--- a/stats.py\n+++ b/stats.py\n@@ -${at},5 +3,0 @@\n${"-x\n".repeat(5)}`;
+    const deleted = async (at: number, as_of: Date | null) => (await g.code.changeImpact(cut(at), { as_of })).deleted;
+    expect(await deleted(8, gone)).toEqual(["function:stats.py:helper", "function:stats.py:helper.inner"]);
+    expect(await deleted(20, gone)).toEqual([]);
+    expect(await deleted(20, null)).toEqual(["function:stats.py:helper"]);
+  });
+
   it("counts a renamed file as changed and its old declarations as deleted", async () => {
     const g = open({ extractor: declarations });
     for (const [source_id, text] of [

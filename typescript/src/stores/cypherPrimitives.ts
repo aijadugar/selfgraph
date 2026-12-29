@@ -105,6 +105,7 @@ export function noReply(exc: unknown): boolean {
 }
 
 const WRITE_BATCH = 500;
+export const MAX_WRITE_BYTES = 8 * 1024 * 1024;
 const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock", "_keys"]);
 export const LOOKUP_INDEXES: ReadonlyArray<readonly [string, string]> = [
   [L_EVIDENCE, "target_id"],
@@ -200,19 +201,52 @@ export function sortedEntries(equals: Props | null | undefined): Array<[string, 
 }
 
 /**
- * Split keyed write rows into runs of at most WRITE_BATCH that share a key, in write order.
+ * The size of a write row as JSON, refusing one larger than a write statement may carry.
+ *
+ * @param row (unknown): the row about to be written.
+ * @param limit (number): the most bytes one statement may carry.
+ * @return (number): the row's size in bytes.
+ */
+export function rowBytes(row: unknown, limit: number): number {
+  const json = JSON.stringify(row, (_key, value) => (typeof value === "bigint" ? String(value) : value)) ?? "";
+  const size = Buffer.byteLength(json, "utf8");
+  if (size > limit) {
+    throw new StoreError(
+      `a node or edge row of ${size} bytes is over the ${limit} bytes one write statement may carry; split large property values or text`,
+      { code: "write_too_large" },
+    );
+  }
+  return size;
+}
+
+/**
+ * Split keyed write rows into runs of at most WRITE_BATCH, and maxBytes when given, that share a key, in order.
  *
  * @param rows (Iterable<readonly [K, Props]>): [key, row] pairs; a key change (compared as JSON) starts a new batch.
+ * @param maxBytes (number | null): the most bytes of JSON rows one batch may carry, or null for no limit.
  * @return (Array<[K, Props[]]>): [key, rows] batches, one UNWIND statement each.
  */
-export function writeBatches<K>(rows: Iterable<readonly [K, Props]>): Array<[K, Props[]]> {
+export function writeBatches<K>(
+  rows: Iterable<readonly [K, Props]>,
+  maxBytes: number | null = null,
+): Array<[K, Props[]]> {
   const batches: Array<[K, Props[]]> = [];
   let lastKey: string | undefined;
+  let size = 0;
   for (const [key, row] of rows) {
     const json = JSON.stringify(key);
     const last = batches.at(-1);
-    if (last === undefined || json !== lastKey || last[1].length >= WRITE_BATCH) batches.push([key, [row]]);
-    else last[1].push(row);
+    const rowSize = maxBytes === null ? 0 : rowBytes(row, maxBytes);
+    if (
+      last === undefined ||
+      json !== lastKey ||
+      last[1].length >= WRITE_BATCH ||
+      (maxBytes !== null && size + rowSize > maxBytes)
+    ) {
+      batches.push([key, [row]]);
+      size = 0;
+    } else last[1].push(row);
+    size += rowSize;
     lastKey = json;
   }
   return batches;
@@ -237,6 +271,18 @@ export function toCount(rows: CypherResult["rows"]): number {
  */
 export function countsByNs(rows: CypherResult["rows"]): Map<string, number> {
   return new Map(rows.filter((row) => row.ns != null).map((row) => [row.ns as string, Math.trunc(Number(row.n))]));
+}
+
+/**
+ * The n column of each row as a number, keyed by its t column, leaving out rows whose t is not a nonempty string.
+ *
+ * @param rows (Array<Record<string, unknown>>): the rows of a count query grouped by type.
+ * @return (Map<string, number>): the count per type.
+ */
+export function typeCounts(rows: Array<Record<string, unknown>>): Map<string, number> {
+  return new Map(
+    rows.flatMap((row) => (typeof row.t === "string" && row.t ? [[row.t, Math.trunc(Number(row.n))] as const] : [])),
+  );
 }
 
 /**
@@ -445,7 +491,17 @@ export const ENTITY_KEYS_DONE = { id: "backfilled", ns: "" };
 export abstract class CypherPrimitives extends CypherRunner implements GraphPrimitives {
   protected readonly nodePageMaps: boolean = false;
   protected readonly countedNodeDelete: boolean = false;
+  protected readonly maxWriteBytes: number | null = null;
   protected readonly propertyMaps: boolean = false;
+
+  /**
+   * Refuse properties larger than one write statement of this store may carry.
+   *
+   * @param props (Props): the properties about to be written.
+   */
+  private requireSize(props: Props): void {
+    if (this.maxWriteBytes !== null) rowBytes(props, this.maxWriteBytes);
+  }
 
   /**
    * The RETURN item that reads a node or edge, as its property map when the server mixes other fields into it.
@@ -501,6 +557,7 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     const extra = options.extra_label != null ? `, n:${quoteLabel(options.extra_label)}` : "";
     requireKeys(props);
     const written = withKeys(label, props);
+    this.requireSize(written);
     await this._run(`MERGE (n:${label} {id:$id, ns:$ns}) SET n += $props${extra}`, { id, ns, props: written });
     if (label === L_ENTITY) await this.writeEntityKeys(ns, new Map([[id, written._keys as string[] | null]]));
   }
@@ -522,7 +579,10 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     const extra = options.extra_label != null ? `, n:${quoteLabel(options.extra_label)}` : "";
     for (const [, props] of rows) requireKeys(props);
     const written = rows.map(([id, props]) => [id, withKeys(label, props)] as const);
-    for (const [, batch] of writeBatches(written.map(([id, props]) => [null, { id, props }] as const))) {
+    for (const [, batch] of writeBatches(
+      written.map(([id, props]) => [null, { id, props }] as const),
+      this.maxWriteBytes,
+    )) {
       await this._run(`UNWIND $rows AS row MERGE (n:${label} {id: row.id, ns: $ns}) SET n += row.props${extra}`, {
         rows: batch,
         ns,
@@ -569,17 +629,18 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     rows: readonly EdgeWrite[],
   ): Promise<void> {
     for (const [, , , props] of rows) requireKeys(props);
-    await this.writeEdgeKeys(
-      ns,
-      fromLabel,
-      rows.map(([, fromId, , props]) => [fromId, props]),
-    );
     const keyed = rows.map(([type, fromId, toId, props]) => {
       const row = { f: fromId, t: toId, rid: props.id ?? null, rev: props.revision ?? null, props };
       return [[type, "id" in props && "revision" in props], row] as const;
     });
     const match = `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f, ns: $ns}), (b:${toLabel} {id: row.t, ns: $ns}) `;
-    for (const [[type, versioned], batch] of writeBatches(keyed)) {
+    const batches = writeBatches(keyed, this.maxWriteBytes);
+    await this.writeEdgeKeys(
+      ns,
+      fromLabel,
+      rows.map(([, fromId, , props]) => [fromId, props]),
+    );
+    for (const [[type, versioned], batch] of batches) {
       const rel = quoteLabel(type);
       const write = versioned
         ? `MERGE (a)-[r:${rel} {id: row.rid, ns: $ns, revision: row.rev}]->(b)`
@@ -639,19 +700,18 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
   }
 
   /**
-   * Read the distinct entity types and current relation types of a namespace, in the database.
+   * Count a namespace's entities by stored type and its current relations between entities by type, in the database.
    *
    * @param ns (string): namespace.
-   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   * @return ([Map<string, number>, Map<string, number>]): the count of each entity type, and of each relation type.
    */
-  async catalog(ns: string): Promise<[string[], string[]]> {
-    const entities = await this._run(`MATCH (n:${L_ENTITY} {ns: $ns}) RETURN DISTINCT n.type AS t`, { ns });
+  async catalog(ns: string): Promise<[Map<string, number>, Map<string, number>]> {
+    const entities = await this._run(`MATCH (n:${L_ENTITY} {ns: $ns}) RETURN n.type AS t, count(*) AS n`, { ns });
     const relations = await this._run(
-      `MATCH (a:${L_ENTITY} {ns: $ns})-[r]->(b:${L_ENTITY} {ns: $ns}) WHERE r.is_current = true RETURN DISTINCT type(r) AS t`,
+      `MATCH (a:${L_ENTITY} {ns: $ns})-[r]->(b:${L_ENTITY} {ns: $ns}) WHERE r.is_current = true RETURN type(r) AS t, count(*) AS n`,
       { ns },
     );
-    const values = (rows: Array<{ t?: unknown }>) => rows.flatMap((r) => (typeof r.t === "string" ? [r.t] : []));
-    return [values(entities.rows), values(relations.rows)];
+    return [typeCounts(entities.rows), typeCounts(relations.rows)];
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {
@@ -782,6 +842,7 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     props: Props,
   ): Promise<boolean> {
     requireKeys(props);
+    this.requireSize(props);
     await this.writeEdgeKeys(ns, fromLabel, [[fromId, props]]);
     const match = `MATCH (a:${fromLabel} {id:$from, ns:$ns}), (b:${toLabel} {id:$to, ns:$ns}) `;
     const params: Record<string, unknown> = { from: fromId, to: toId, ns, props };
@@ -894,6 +955,7 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
 
   async updateCurrentEdge(ns: string, id: string, props: Props): Promise<void> {
     requireKeys(props);
+    this.requireSize(props);
     const found = await this.byId(ns, id);
     if (found === null) return;
     const [pattern, params] = found;

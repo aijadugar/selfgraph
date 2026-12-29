@@ -144,7 +144,32 @@
   [
    "Person",
    "O'Reilly Media LLC",
-   "person:o-reilly-media-llc"
+   "person:oreilly-media-llc"
+  ],
+  [
+   "Person",
+   "Acme SpA",
+   "person:acme-spa"
+  ],
+  [
+   "Person",
+   "Acme S.p.A.",
+   "person:acme-s-p-a"
+  ],
+  [
+   "Person",
+   "Day Spa",
+   "person:day-spa"
+  ],
+  [
+   "Person",
+   "DAY SPA",
+   "person:day-spa"
+  ],
+  [
+   "Person",
+   "Acme Pty Ltd",
+   "person:acme-pty-ltd"
   ],
   [
    "Person",
@@ -372,7 +397,32 @@
   [
    "Big Company",
    "O'Reilly Media LLC",
-   "big-company:o-reilly-media-llc"
+   "big-company:oreilly-media-llc"
+  ],
+  [
+   "Big Company",
+   "Acme SpA",
+   "big-company:acme-spa"
+  ],
+  [
+   "Big Company",
+   "Acme S.p.A.",
+   "big-company:acme-s-p-a"
+  ],
+  [
+   "Big Company",
+   "Day Spa",
+   "big-company:day-spa"
+  ],
+  [
+   "Big Company",
+   "DAY SPA",
+   "big-company:day-spa"
+  ],
+  [
+   "Big Company",
+   "Acme Pty Ltd",
+   "big-company:acme-pty-ltd"
   ],
   [
    "Big Company",
@@ -600,7 +650,32 @@
   [
    "  Org ",
    "O'Reilly Media LLC",
-   "org:o-reilly-media"
+   "org:oreilly-media"
+  ],
+  [
+   "  Org ",
+   "Acme SpA",
+   "org:acme"
+  ],
+  [
+   "  Org ",
+   "Acme S.p.A.",
+   "org:acme"
+  ],
+  [
+   "  Org ",
+   "Day Spa",
+   "org:day-spa"
+  ],
+  [
+   "  Org ",
+   "DAY SPA",
+   "org:day-spa"
+  ],
+  [
+   "  Org ",
+   "Acme Pty Ltd",
+   "org:acme"
   ],
   [
    "  Org ",
@@ -828,7 +903,32 @@
   [
    "\u00dcberType",
    "O'Reilly Media LLC",
-   "\u00fcbertype:o-reilly-media-llc"
+   "\u00fcbertype:oreilly-media-llc"
+  ],
+  [
+   "\u00dcberType",
+   "Acme SpA",
+   "\u00fcbertype:acme-spa"
+  ],
+  [
+   "\u00dcberType",
+   "Acme S.p.A.",
+   "\u00fcbertype:acme-s-p-a"
+  ],
+  [
+   "\u00dcberType",
+   "Day Spa",
+   "\u00fcbertype:day-spa"
+  ],
+  [
+   "\u00dcberType",
+   "DAY SPA",
+   "\u00fcbertype:day-spa"
+  ],
+  [
+   "\u00dcberType",
+   "Acme Pty Ltd",
+   "\u00fcbertype:acme-pty-ltd"
   ],
   [
    "\u00dcberType",
@@ -1056,7 +1156,32 @@
   [
    "a\u3000b",
    "O'Reilly Media LLC",
-   "a-b:o-reilly-media-llc"
+   "a-b:oreilly-media-llc"
+  ],
+  [
+   "a\u3000b",
+   "Acme SpA",
+   "a-b:acme-spa"
+  ],
+  [
+   "a\u3000b",
+   "Acme S.p.A.",
+   "a-b:acme-s-p-a"
+  ],
+  [
+   "a\u3000b",
+   "Day Spa",
+   "a-b:day-spa"
+  ],
+  [
+   "a\u3000b",
+   "DAY SPA",
+   "a-b:day-spa"
+  ],
+  [
+   "a\u3000b",
+   "Acme Pty Ltd",
+   "a-b:acme-pty-ltd"
   ],
   [
    "a\u3000b",
@@ -1284,7 +1409,32 @@
   [
    "Company",
    "O'Reilly Media LLC",
-   "company:o-reilly-media"
+   "company:oreilly-media"
+  ],
+  [
+   "Company",
+   "Acme SpA",
+   "company:acme"
+  ],
+  [
+   "Company",
+   "Acme S.p.A.",
+   "company:acme"
+  ],
+  [
+   "Company",
+   "Day Spa",
+   "company:day-spa"
+  ],
+  [
+   "Company",
+   "DAY SPA",
+   "company:day-spa"
+  ],
+  [
+   "Company",
+   "Acme Pty Ltd",
+   "company:acme"
   ],
   [
    "Company",
@@ -1512,7 +1662,32 @@
   [
    "Organization",
    "O'Reilly Media LLC",
-   "organization:o-reilly-media"
+   "organization:oreilly-media"
+  ],
+  [
+   "Organization",
+   "Acme SpA",
+   "organization:acme"
+  ],
+  [
+   "Organization",
+   "Acme S.p.A.",
+   "organization:acme"
+  ],
+  [
+   "Organization",
+   "Day Spa",
+   "organization:day-spa"
+  ],
+  [
+   "Organization",
+   "DAY SPA",
+   "organization:day-spa"
+  ],
+  [
+   "Organization",
+   "Acme Pty Ltd",
+   "organization:acme"
   ],
   [
    "Organization",
@@ -1740,7 +1915,32 @@
   [
    "Work",
    "O'Reilly Media LLC",
-   "work:o-reilly-media-llc"
+   "work:oreilly-media-llc"
+  ],
+  [
+   "Work",
+   "Acme SpA",
+   "work:acme-spa"
+  ],
+  [
+   "Work",
+   "Acme S.p.A.",
+   "work:acme-s-p-a"
+  ],
+  [
+   "Work",
+   "Day Spa",
+   "work:day-spa"
+  ],
+  [
+   "Work",
+   "DAY SPA",
+   "work:day-spa"
+  ],
+  [
+   "Work",
+   "Acme Pty Ltd",
+   "work:acme-pty-ltd"
   ],
   [
    "Work",
@@ -1968,7 +2168,32 @@
   [
    " Bank ",
    "O'Reilly Media LLC",
-   "bank:o-reilly-media"
+   "bank:oreilly-media"
+  ],
+  [
+   " Bank ",
+   "Acme SpA",
+   "bank:acme"
+  ],
+  [
+   " Bank ",
+   "Acme S.p.A.",
+   "bank:acme"
+  ],
+  [
+   " Bank ",
+   "Day Spa",
+   "bank:day-spa"
+  ],
+  [
+   " Bank ",
+   "DAY SPA",
+   "bank:day-spa"
+  ],
+  [
+   " Bank ",
+   "Acme Pty Ltd",
+   "bank:acme"
   ],
   [
    " Bank ",
@@ -2196,7 +2421,32 @@
   [
    "U\u0308ber",
    "O'Reilly Media LLC",
-   "\u00fcber:o-reilly-media-llc"
+   "\u00fcber:oreilly-media-llc"
+  ],
+  [
+   "U\u0308ber",
+   "Acme SpA",
+   "\u00fcber:acme-spa"
+  ],
+  [
+   "U\u0308ber",
+   "Acme S.p.A.",
+   "\u00fcber:acme-s-p-a"
+  ],
+  [
+   "U\u0308ber",
+   "Day Spa",
+   "\u00fcber:day-spa"
+  ],
+  [
+   "U\u0308ber",
+   "DAY SPA",
+   "\u00fcber:day-spa"
+  ],
+  [
+   "U\u0308ber",
+   "Acme Pty Ltd",
+   "\u00fcber:acme-pty-ltd"
   ],
   [
    "U\u0308ber",
@@ -2424,7 +2674,32 @@
   [
    "\u0130\u0327",
    "O'Reilly Media LLC",
-   "i\u0327\u0307:o-reilly-media-llc"
+   "i\u0327\u0307:oreilly-media-llc"
+  ],
+  [
+   "\u0130\u0327",
+   "Acme SpA",
+   "i\u0327\u0307:acme-spa"
+  ],
+  [
+   "\u0130\u0327",
+   "Acme S.p.A.",
+   "i\u0327\u0307:acme-s-p-a"
+  ],
+  [
+   "\u0130\u0327",
+   "Day Spa",
+   "i\u0327\u0307:day-spa"
+  ],
+  [
+   "\u0130\u0327",
+   "DAY SPA",
+   "i\u0327\u0307:day-spa"
+  ],
+  [
+   "\u0130\u0327",
+   "Acme Pty Ltd",
+   "i\u0327\u0307:acme-pty-ltd"
   ],
   [
    "\u0130\u0327",
@@ -6741,7 +7016,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -6786,7 +7062,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -6796,7 +7073,8 @@
     "relations": [],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -6857,7 +7135,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -6902,7 +7181,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -6964,7 +7244,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7060,7 +7341,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7139,7 +7421,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7190,27 +7473,9 @@
     "relations": [
      {
       "id": null,
-      "from_entity": "thing:acme-handbook",
-      "type": "RELATED_TO",
-      "to_entity": "thing:acme",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
       "from_entity": "thing:acme",
       "type": "RELATED_TO",
       "to_entity": "thing:jane-doe",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:company-handbook",
-      "type": "RELATED_TO",
-      "to_entity": "thing:ann",
       "properties": {},
       "event_time": null,
       "evidence": []
@@ -7227,7 +7492,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7281,7 +7547,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7402,21 +7669,14 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
    "text": "Attendees:\r\nAnn Smith\r\nBob  Lee\fCarol\tKing",
    "facts": {
     "entities": [
-     {
-      "id": null,
-      "type": "Thing",
-      "name": "Attendees",
-      "aliases": [],
-      "external_ids": {},
-      "properties": {}
-     },
      {
       "id": null,
       "type": "Thing",
@@ -7442,38 +7702,11 @@
       "properties": {}
      }
     ],
-    "relations": [
-     {
-      "id": null,
-      "from_entity": "thing:attendees",
-      "type": "RELATED_TO",
-      "to_entity": "thing:ann-smith",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:ann-smith",
-      "type": "RELATED_TO",
-      "to_entity": "thing:bob-lee",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:bob-lee",
-      "type": "RELATED_TO",
-      "to_entity": "thing:carol-king",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     }
-    ],
+    "relations": [],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7564,81 +7797,9 @@
     "relations": [
      {
       "id": null,
-      "from_entity": "thing:acme-report",
-      "type": "RELATED_TO",
-      "to_entity": "thing:ann",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
       "from_entity": "thing:ann",
       "type": "RELATED_TO",
       "to_entity": "thing:acme",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:acme",
-      "type": "RELATED_TO",
-      "to_entity": "thing:bob-lee",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:bob-lee",
-      "type": "RELATED_TO",
-      "to_entity": "thing:initech-inc",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:initech-inc",
-      "type": "RELATED_TO",
-      "to_entity": "thing:globex",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:globex",
-      "type": "RELATED_TO",
-      "to_entity": "thing:hooli",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:hooli",
-      "type": "RELATED_TO",
-      "to_entity": "thing:soylent",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:soylent",
-      "type": "RELATED_TO",
-      "to_entity": "thing:umbrella",
-      "properties": {},
-      "event_time": null,
-      "evidence": []
-     },
-     {
-      "id": null,
-      "from_entity": "thing:umbrella",
-      "type": "RELATED_TO",
-      "to_entity": "thing:stark",
       "properties": {},
       "event_time": null,
       "evidence": []
@@ -7646,7 +7807,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7699,7 +7861,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7803,7 +7966,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7874,7 +8038,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7893,7 +8058,8 @@
     "relations": [],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7920,7 +8086,8 @@
     "relations": [],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -7991,7 +8158,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -8078,7 +8246,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -8165,7 +8334,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   },
   {
@@ -8252,7 +8422,8 @@
     ],
     "preferences": [],
     "decisions": [],
-    "extraction_fingerprint": null
+    "extraction_fingerprint": null,
+    "exported_at": null
    }
   }
  ],
@@ -8329,7 +8500,8 @@
    ],
    "preferences": [],
    "decisions": [],
-   "extraction_fingerprint": null
+   "extraction_fingerprint": null,
+   "exported_at": null
   }
  },
  "as_of": {
@@ -10050,7 +10222,7 @@
    [
     "New York Times",
     "The New York Times",
-    1.0
+    0.92
    ],
    [
     "Zo\u00eb \u00c5ngstr\u00f6m",
@@ -10065,7 +10237,7 @@
    [
     "\u0930\u093e\u092e \u0915\u0941\u092e\u093e\u0930",
     "\u0930\u093e\u092e  \u0915\u0941\u092e\u093e\u0930",
-    1.0
+    0.98
    ],
    [
     "Cafe\u0301 Ole\u0301",
@@ -10095,7 +10267,7 @@
    [
     "\ud83d\ude80 Rocket Co",
     "Rocket Co",
-    1.0
+    0.9393939393939394
    ],
    [
     "a",
@@ -10532,6 +10704,31 @@
     "Bank of Austria",
     "Bank of Australia",
     true
+   ],
+   [
+    "Windows 10",
+    "Windows 10 Pro",
+    true
+   ],
+   [
+    "Mary Smith",
+    "Mary Smith-Jones",
+    true
+   ],
+   [
+    "John Kennedy",
+    "John F Kennedy",
+    false
+   ],
+   [
+    "Acme Widgets",
+    "Acme Widgets Inc",
+    false
+   ],
+   [
+    "Acme Day",
+    "Acme Day Spa",
+    true
    ]
   ],
   "existing": [
@@ -10638,7 +10835,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "company:big-blue"
+     ]
     }
    ],
    [
@@ -10651,7 +10851,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "company:big-blue"
+     ]
     }
    ],
    [
@@ -10664,7 +10867,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "company:big-blue"
+     ]
     }
    ],
    [
@@ -10680,7 +10886,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "external_id"
+     "reason": "external_id",
+     "matched": [
+      "ticker=IBM"
+     ]
     }
    ],
    [
@@ -10696,7 +10905,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "external_id"
+     "reason": "external_id",
+     "matched": [
+      "ticker=IBM"
+     ]
     }
    ],
    [
@@ -10712,7 +10924,10 @@
     {
      "target_id": "company:big-blue",
      "confidence": 1.0,
-     "reason": "external_id"
+     "reason": "external_id",
+     "matched": [
+      "ticker=IBM"
+     ]
     }
    ],
    [
@@ -10728,7 +10943,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10744,7 +10960,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10760,7 +10977,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10773,7 +10991,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "ibm labs",
+      "IBM Labs"
+     ]
     }
    ],
    [
@@ -10786,7 +11008,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "ibm labs",
+      "IBM Labs"
+     ]
     }
    ],
    [
@@ -10799,7 +11025,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "ibm labs",
+      "IBM Labs"
+     ]
     }
    ],
    [
@@ -10815,7 +11045,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "IBM Research",
+      "IBM Research"
+     ]
     }
    ],
    [
@@ -10831,7 +11065,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "IBM Research",
+      "IBM Research"
+     ]
     }
    ],
    [
@@ -10847,7 +11085,11 @@
     {
      "target_id": "company:ibm-research",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "IBM Research",
+      "IBM Research"
+     ]
     }
    ],
    [
@@ -10860,7 +11102,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10873,7 +11116,11 @@
     {
      "target_id": "person:jonathan-smith",
      "confidence": 0.9714285714285714,
-     "reason": "similarity"
+     "reason": "similarity",
+     "matched": [
+      "Jonathon Smith",
+      "Jonathan Smith"
+     ]
     }
    ],
    [
@@ -10886,7 +11133,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10899,7 +11147,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10912,7 +11161,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10925,7 +11175,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -10938,7 +11189,11 @@
     {
      "target_id": "person:jonathan-smith",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonathan Smith",
+      "Jonathan Smith"
+     ]
     }
    ],
    [
@@ -10951,7 +11206,11 @@
     {
      "target_id": "person:jonathan-smith",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonathan Smith",
+      "Jonathan Smith"
+     ]
     }
    ],
    [
@@ -10964,7 +11223,11 @@
     {
      "target_id": "person:jonathan-smith",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonathan Smith",
+      "Jonathan Smith"
+     ]
     }
    ],
    [
@@ -10977,7 +11240,11 @@
     {
      "target_id": "person:a",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Sam",
+      "Sam"
+     ]
     }
    ],
    [
@@ -10990,7 +11257,11 @@
     {
      "target_id": "person:a",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Sam",
+      "Sam"
+     ]
     }
    ],
    [
@@ -11003,7 +11274,11 @@
     {
      "target_id": "person:a",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Sam",
+      "Sam"
+     ]
     }
    ],
    [
@@ -11016,7 +11291,11 @@
     {
      "target_id": "person:zoe",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2",
+      "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3"
+     ]
     }
    ],
    [
@@ -11029,7 +11308,11 @@
     {
      "target_id": "person:zoe",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2",
+      "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3"
+     ]
     }
    ],
    [
@@ -11042,7 +11325,11 @@
     {
      "target_id": "person:zoe",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2",
+      "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3"
+     ]
     }
    ],
    [
@@ -11055,7 +11342,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11068,7 +11356,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11081,7 +11370,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11095,7 +11385,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11109,7 +11400,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11123,7 +11415,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11136,7 +11429,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11149,7 +11443,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11162,7 +11457,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11175,7 +11471,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11188,7 +11485,11 @@
     {
      "target_id": "person:employee1",
      "confidence": 0.98,
-     "reason": "similarity"
+     "reason": "similarity",
+     "matched": [
+      "Employee 1",
+      "Employee1"
+     ]
     }
    ],
    [
@@ -11201,7 +11502,11 @@
     {
      "target_id": "person:employee1",
      "confidence": 0.98,
-     "reason": "similarity"
+     "reason": "similarity",
+     "matched": [
+      "Employee 1",
+      "Employee1"
+     ]
     }
    ],
    [
@@ -11214,7 +11519,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11227,7 +11533,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11240,7 +11547,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11253,7 +11561,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11266,7 +11575,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11279,7 +11589,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11292,7 +11603,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11305,7 +11617,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11318,7 +11631,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11331,7 +11645,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11344,7 +11659,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11357,7 +11673,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11370,7 +11687,10 @@
     {
      "target_id": "product:model-a",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "product:model-a"
+     ]
     }
    ],
    [
@@ -11383,7 +11703,10 @@
     {
      "target_id": "product:model-a",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "product:model-a"
+     ]
     }
    ],
    [
@@ -11396,7 +11719,10 @@
     {
      "target_id": "product:model-a",
      "confidence": 1.0,
-     "reason": "id"
+     "reason": "id",
+     "matched": [
+      "product:model-a"
+     ]
     }
    ],
    [
@@ -11409,7 +11735,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "robert johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11422,7 +11752,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "robert johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11435,7 +11769,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "robert johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11448,7 +11786,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11461,7 +11800,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11474,7 +11814,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11490,7 +11831,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11506,7 +11848,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11522,7 +11865,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11538,7 +11882,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Robert Johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11554,7 +11902,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Robert Johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11570,7 +11922,11 @@
     {
      "target_id": "person:robert-johnson",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Robert Johnson",
+      "Robert Johnson"
+     ]
     }
    ],
    [
@@ -11583,7 +11939,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11596,7 +11953,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11609,7 +11967,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11622,7 +11981,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11635,7 +11995,11 @@
     {
      "target_id": "person:jonathan-smithers",
      "confidence": 0.9764705882352941,
-     "reason": "similarity"
+     "reason": "similarity",
+     "matched": [
+      "Jonathon Smithers",
+      "Jonathan Smithers"
+     ]
     }
    ],
    [
@@ -11648,7 +12012,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11661,7 +12026,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11674,7 +12040,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11687,7 +12054,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11703,7 +12071,11 @@
     {
      "target_id": "person:jonny",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonny S",
+      "Jonny S"
+     ]
     }
    ],
    [
@@ -11719,7 +12091,11 @@
     {
      "target_id": "person:jonny",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonny S",
+      "Jonny S"
+     ]
     }
    ],
    [
@@ -11735,7 +12111,11 @@
     {
      "target_id": "person:jonny",
      "confidence": 0.95,
-     "reason": "alias"
+     "reason": "alias",
+     "matched": [
+      "Jonny S",
+      "Jonny S"
+     ]
     }
    ],
    [
@@ -11748,7 +12128,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11761,7 +12142,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ],
    [
@@ -11774,7 +12156,8 @@
     {
      "target_id": null,
      "confidence": 0.0,
-     "reason": "no_match"
+     "reason": "no_match",
+     "matched": []
     }
    ]
   ],
@@ -15373,6 +15756,103 @@
     [],
     []
    ]
+  ]
+ ],
+ "distinct_strict": [
+  [
+   "Austria",
+   "Australia",
+   true
+  ],
+  [
+   "Niger",
+   "Nigeria",
+   true
+  ],
+  [
+   "Microsoft",
+   "Microsft",
+   false
+  ],
+  [
+   "Postgres",
+   "PostgreSQL",
+   false
+  ],
+  [
+   "Schwarzenegger",
+   "Schwartzeneger",
+   false
+  ],
+  [
+   "Tchaikovsky",
+   "Tchaikovskii",
+   false
+  ],
+  [
+   "Kathryn Smith",
+   "Katherine Smith",
+   true
+  ],
+  [
+   "Bank of Austria",
+   "Bank of Australia",
+   true
+  ],
+  [
+   "Windows 10",
+   "Windows 10 Pro",
+   true
+  ],
+  [
+   "Mary Smith",
+   "Mary Smith-Jones",
+   true
+  ],
+  [
+   "John Kennedy",
+   "John F Kennedy",
+   false
+  ],
+  [
+   "Acme Widgets",
+   "Acme Widgets Inc",
+   false
+  ],
+  [
+   "Acme Day",
+   "Acme Day Spa",
+   true
+  ],
+  [
+   "Photoshop",
+   "Photoshop Pro",
+   true
+  ],
+  [
+   "Vitamin",
+   "Vitamin C",
+   true
+  ],
+  [
+   "Acme Widgets",
+   "Acme Widgets SpA",
+   false
+  ],
+  [
+   "Acme Widgets",
+   "Acme Widgets S.p.A.",
+   false
+  ],
+  [
+   "Wal Mart Stores",
+   "Walmart Stores",
+   false
+  ],
+  [
+   "CompanyA",
+   "Company A",
+   false
   ]
  ]
 }

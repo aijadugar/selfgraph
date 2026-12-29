@@ -105,6 +105,40 @@ export function decodeKeyCursor(cursor: unknown, kind: string, scope: unknown[])
 }
 
 /**
+ * Make a page that iterates over its items and has their length, keeping only items and next_cursor as its own keys.
+ *
+ * @param items (T[]): the records on the page.
+ * @param next_cursor (string | null): the cursor of the next page, or null on the last page.
+ * @return (Page<T>): the page.
+ */
+export function pageOf<T>(items: T[], next_cursor: string | null): Page<T> {
+  return Object.defineProperties({ items, next_cursor } as Page<T>, {
+    length: {
+      get(this: Page<T>) {
+        return this.items.length;
+      },
+    },
+    [Symbol.iterator]: {
+      value(this: Page<T>) {
+        return this.items[Symbol.iterator]();
+      },
+    },
+  });
+}
+
+/**
+ * Count the items an iteration yields.
+ *
+ * @param items (AsyncIterable<unknown>): the items.
+ * @return (Promise<number>): how many there are.
+ */
+export async function countOf(items: AsyncIterable<unknown>): Promise<number> {
+  let n = 0;
+  for await (const _ of items) n++;
+  return n;
+}
+
+/**
  * Yield every item across pages by following the list cursor.
  *
  * @param list ((cursor: string | null) => Promise<Page<T>>): a list function taking a cursor.
@@ -183,6 +217,18 @@ export abstract class Resource {
   constructor(protected readonly graph: GraphAccess) {}
 
   /**
+   * Read the store's count of each entity type and current relation type, when the store has a catalog read.
+   *
+   * @return ([Map<string, number>, Map<string, number>] | null): the two counts by type, or null without a catalog read.
+   */
+  protected catalog(): Promise<[Map<string, number>, Map<string, number>] | null> {
+    return this.graph.read((store, ns) => {
+      const { catalog } = store as { catalog?: (ns: string) => Promise<[Map<string, number>, Map<string, number>]> };
+      return catalog ? catalog.call(store, ns) : Promise.resolve(null);
+    });
+  }
+
+  /**
    * Check a new type against the schema: warn when it is not declared, or fail in strict mode.
    *
    * @param kind (string): "entity" or "relation".
@@ -212,7 +258,7 @@ export abstract class Resource {
     const limit = pageLimit(options);
     const offset = decodeCursor(options.cursor);
     const rows = await this.graph.read((store, ns) => fetch(store, ns, { skip: offset, limit: limit + 1 }));
-    return { items: rows.slice(0, limit), next_cursor: rows.length > limit ? encodeCursor(offset + limit) : null };
+    return pageOf(rows.slice(0, limit), rows.length > limit ? encodeCursor(offset + limit) : null);
   }
 
   /**
@@ -238,6 +284,6 @@ export abstract class Resource {
     const after = decodeKeyCursor(options.cursor, kind, scope);
     const rows = await this.graph.read((store, ns) => fetch(store, ns, { skip: 0, limit: limit + 1, after }));
     const next = rows.length > limit ? encodeCursor(JSON.stringify([...scope, rows[limit - 1]!.id])) : null;
-    return { items: rows.slice(0, limit), next_cursor: next };
+    return pageOf(rows.slice(0, limit), next);
   }
 }

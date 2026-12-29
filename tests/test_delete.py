@@ -3,7 +3,16 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from helpers import AUTO_COMMIT, create_entities, cut_store_write, fresh_graph, new_graph, run, skip_on_generic
+from helpers import (
+    AUTO_COMMIT,
+    create_entities,
+    cut_store_write,
+    fresh_graph,
+    new_graph,
+    run,
+    skip_on_generic,
+    store_calls,
+)
 
 from selfgraph import NotFoundError
 from selfgraph._serde import L_STEP, L_TRACE
@@ -254,3 +263,35 @@ def test_an_entity_delete_cut_off_at_any_write_drops_the_alternative_after_a_ret
             run(g.entities.delete("company:neo4j"))
         assert run(g.decisions.get("decision:d1")).alternative_entities == whole, f"cut at write {cut}: {writes[cut]}"
         assert run(g.decisions.update("decision:d1", rationale="later")).rationale == "later"
+
+
+def test_deleting_a_hub_entity_takes_as_many_store_calls_with_many_relations_and_decisions(monkeypatch):
+    counts = []
+    for size in (4, 16):
+        g = fresh_graph("hub")
+        links = [
+            {"id": f"relation:l{i}", "from_entity": "person:hub", "type": "KNOWS", "to_entity": f"person:p{i}"}
+            for i in range(size)
+        ]
+        stepped = [
+            {"id": f"decision:s{i}", "title": f"S{i}", "actor_entity": f"person:p{i}", "steps": [f"relation:l{i}"]}
+            for i in range(size)
+        ]
+        led = [{"id": f"decision:a{i}", "title": f"A{i}", "actor_entity": "person:hub"} for i in range(size)]
+        kept = [
+            {"id": f"decision:k{i}", "title": f"K{i}", "alternative_entities": ["person:hub", f"person:p{i}"]}
+            for i in range(size)
+        ]
+        people = [{"type": "Person", "name": name} for name in ("hub", *(f"p{i}" for i in range(size)))]
+        run(g.insert.facts({"entities": people, "relations": links, "decisions": [*stepped, *led, *kept]}))
+        gone = []
+
+        async def delete(g=g, gone=gone):
+            gone.append(await g.entities.delete("person:hub"))
+
+        counts.append(len(store_calls(g, monkeypatch, delete)))
+        assert (gone[0].deleted_relation_versions, gone[0].deleted_decisions) == (size, 2 * size)
+        left = {d.id: d.alternative_entities for d in run(g.decisions.list(limit=100)).items}
+        assert left == {f"decision:k{i}": [f"person:p{i}"] for i in range(size)}
+        assert run(g.store.match_nodes(g.namespace, L_STEP)) == []
+    assert counts[0] == counts[1]

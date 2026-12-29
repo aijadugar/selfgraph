@@ -392,8 +392,13 @@ def test_a_held_fact_does_not_retire_the_same_fact_an_older_version_stated():
     g = quoted_graph("quotes-replace", [works, leads])
     first = run(g.insert.text("Ann works at Acme. Ann leads Globex.", source_id="note"))
     kept, gone = (next(r.id for r in first.relations if r.type == t) for t in ("WORKS_AT", "LEADS"))
+    ends = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": "thing:acme"}
+    ann = {"type": "Thing", "name": "Ann", "properties": {"shift": "late"}}
+    role = {"entities": [ann], "relations": [{**ends, "properties": {"role": "cook"}}]}
+    run(g.insert.text("Ann works at Acme. Ann leads Globex.", source_id="note", facts=role))
     g._llm.responses["_QuotedRelationsOut"] = {"relations": [{**works, "quote": "Ann is employed by Acme"}]}
     second = run(g.insert.text("Ann works at Acme.", source_id="note", replace_source=True))
     assert [h.reason for h in second.held] == ["quote_not_found"]
     assert second.source_diff.retired == [gone]
-    assert [r.id for r in run(g.relations.list()).items] == [kept]
+    assert [(r.id, r.properties) for r in run(g.relations.list()).items] == [(kept, {"role": "cook"})]
+    assert run(g.entities.get("thing:ann")).properties == {}

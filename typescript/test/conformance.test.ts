@@ -276,7 +276,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("counts tokens and splits chunks the same around a NEL or a byte order mark in both languages", async () => {
     const result = await tokenChunks();
     expect(result).toEqual(py("token_chunks", "-", "-"));
-    expect(result[2]).toEqual({ tokens: 2, chunks: [[0, 3]] });
+    expect(result[2]).toEqual({ tokens: 2, estimate: 2, chunks: [[0, 3]] });
   });
 
   it("decides ignore patterns and file languages the same in both languages", () => {
@@ -531,6 +531,13 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         contradiction: "supersede",
       });
       expect(mask(fromTs)).toEqual(mask(fromPy));
+      expect(fromTs).toMatchObject({
+        scheduled_end: [["person:bob"], ["person:ann"]],
+        scheduled_end_restored: [["person:ann"], []],
+        scheduled_rank: [["person:ann"], ["person:ann"]],
+        scheduled_warnings: ["relation_superseded"],
+        late_end: [["company:two"], "2030-01-01T00:00:00Z", ["company:one"], []],
+      });
       expect(fromTs).toMatchObject({ retired_before_reassertion: [[1, "2021-01-01T00:00:00Z"]] });
       expect(fromTs).toMatchObject({
         retired_on_future_revision: [[1, { role: "retirement:one" }, "2024-01-01T00:00:00Z", false]],

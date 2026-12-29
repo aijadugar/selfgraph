@@ -142,6 +142,20 @@ describe("ids match Python byte for byte", () => {
     expect(entityId("Comp\u200bany\u3164", "Acme Inc")).toBe("company:acme");
   });
 
+  it("does not split a name at a tatweel", () => {
+    expect(entityId("Person", "محـمد")).toBe(entityId("Person", "محمد"));
+    expect(entityId("Person", "محمد")).toBe("person:محمد");
+    expect(entityId("Person", "\u0640")).toBe("person:\u0640");
+  });
+
+  it("does not split a name at a space between Han or kana", () => {
+    for (const name of ["山田太郎", "山田 太郎", "山田\u3000太郎"])
+      expect(entityId("Person", name)).toBe("person:山田太郎");
+    expect(entityId("Person", "ﾔﾏﾀﾞ ﾀﾛｳ")).toBe("person:ヤマダタロウ");
+    expect(entityId("Person", "김 철수")).toBe("person:김-철수");
+    expect(entityId("Person", "Li 山田")).toBe("person:li-山田");
+  });
+
   it("treats a name made only of format characters as empty", () => {
     for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b", "\u3164"])
       expect(() => entityId("Person", name), JSON.stringify(name)).toThrow(/entity name cannot be empty/);

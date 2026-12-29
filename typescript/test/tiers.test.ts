@@ -368,6 +368,21 @@ function suite(spec: StoreSpec): void {
     expect(open({ extractor: { extract: async () => ({}) } }).tiers.extraction).toBe("custom");
   });
 
+  it("insert.text and sync take an extraction tier per call", async () => {
+    const judge = new Judge();
+    const g = open({ llm: judge });
+    expect((await g.insert.text("Ann met Bob.", { extraction: "regex" })).tiers.extraction).toBe("regex");
+    await g.insert.sync({ "call-extraction": "Ann met Bob." }, { extraction: "regex" });
+    expect(judge.prompts).toEqual([]);
+    await expect(
+      open({ extraction: "regex" }).insert.text("Ann met Bob.", { extraction: "llm" }),
+    ).rejects.toMatchObject({ code: "llm_required" });
+    await expect(g.insert.text("Ann met Bob.", { extraction: "ner" as never })).rejects.toMatchObject({
+      field: "extraction",
+      message: "extraction must be one of off, regex, spacy, llm, got 'ner'",
+    });
+  });
+
   it("max_tier caps graph and per-call options", async () => {
     const g = open({ llm: new Judge(), level: "max", max_tier: "balanced" });
     expect(g.tiers.extraction).toBe("regex");
@@ -451,6 +466,7 @@ function suite(spec: StoreSpec): void {
       GLOBEX,
       new Date(Date.UTC(2022, 0, 1)),
     ]);
+    expect(old.invalidated_reason).toBe("judge");
     const past = await g.retrieve("Ann", { as_of: "2021-06-01" });
     expect(past.subgraph.relations.map((r) => r.id)).toEqual([ACME]);
   });

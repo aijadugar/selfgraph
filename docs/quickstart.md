@@ -84,6 +84,19 @@ with SyncSelfGraph(store=SQLiteStore(":memory:")) as graph:
     graph.entities.create("Acme", "Company")
 ```
 
+Each call blocks until it ends. Called from async code, it blocks that event
+loop for the whole call, so async code should use `SelfGraph`. One lock runs
+calls from several threads one at a time.
+
+To use one graph from both sides, wrap it with `SyncSelfGraph.from_graph(graph)`,
+or read `sync_graph.graph` for the `SelfGraph` behind a `SyncSelfGraph`. Blocking
+calls run on the wrapper's own event loop, and closing either one closes the
+graph. Await the calls still running on your event loop before you close the
+wrapper there, since closing it blocks that loop while it waits for them. On
+SQLite, Kuzu and LadybugDB both sides can be used. On a server store (Neo4j,
+Memgraph, FalkorDB, HydraDB), use the graph from one side only, because its
+connections belong to the event loop that opened them.
+
 To build the store and LLM config from settings or environment variables, use
 `SelfGraph.connect(store=..., uri=..., auth=...)` or `SelfGraph.from_env()`. See
 [From settings](backends.md#from-settings).

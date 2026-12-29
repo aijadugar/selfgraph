@@ -13,7 +13,7 @@ from typing import Any
 
 from selfgraph.code._facts import assign_ids
 from selfgraph.code._files import check_roots, walk
-from selfgraph.code._index import _configs, _parse_all
+from selfgraph.code._index import _parse_all
 from selfgraph.code._model import Declaration, FileModel, ProjectModel
 from selfgraph.code._parse import available
 from selfgraph.code._resolve import resolve
@@ -64,7 +64,7 @@ def build(root: str, languages: list[str]) -> ProjectModel:
     real, prefixes = check_roots([root])
     found = walk(real, prefixes, languages=languages, patterns=[], limits=CodeLimits(), available=available)
     models = [model for model in _parse_all(found.files) if model is not None]
-    project = ProjectModel(roots=real, names=prefixes, files=models, configs=_configs(real))
+    project = ProjectModel(roots=real, names=prefixes, files=models, configs=found.configs)
     assign_ids(project)
     return project
 

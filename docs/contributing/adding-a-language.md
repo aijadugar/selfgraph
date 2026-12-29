@@ -21,6 +21,8 @@ Add an entry to `src/selfgraph/code/languages.json`, copying a close language:
 - `resolve`: how calls and imports find their target, such as module `suffixes`,
   `initializers` for constructors, and the `queries` it reads. Module paths join
   with `modules.separator`, or `/` when it is not set.
+- `exports`: the names or modifiers that make a function
+  [exported](../code.md#what-counts-as-exported), unless every one is.
 
 A language that reuses another's tables names it with `"tables"`, as `tsx` does.
 

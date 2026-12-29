@@ -5,11 +5,11 @@ import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import _ops
 from .._ops import AsOf
-from .._serde import L_ENTITY, L_EVIDENCE, decode_entity
+from .._serde import L_ENTITY, L_EVIDENCE, _parse_iso, _stored_json, decode_entity
 from ..errors import ValidationError
 from ..ids import content_hash, normalize_source_text, source_version_id, type_name
 from ..models import ChangeImpactResult, CodeNotice, Entity, ImpactedEntity
@@ -281,6 +281,24 @@ def _span(entity: Entity) -> tuple[int, int] | None:
     return None
 
 
+def _placed(entity: Entity, row: Mapping[str, Any], at: AsOf | None) -> Entity:
+    """Give a declaration whose file does not state its place at a time the last properties before then that did.
+
+    @param entity (Entity): an entity of an indexed file.
+    @param row (Mapping[str, Any]): the entity as stored.
+    @param at (AsOf | None): the time the graph is read at, or None for now.
+    @return (Entity): the entity, with its last properties that have a path when it has none now.
+    """
+    if "path" in entity.properties:
+        return entity
+    history = _stored_json(row, "history_json", [], list)
+    if at is not None:
+        cutoff = at.valid if at.known is None else min(at.valid, at.known)
+        history = [h for h in history if _parse_iso(h["until"]) <= cutoff]
+    last = next((h["properties"] for h in reversed(history) if "path" in h["properties"]), entity.properties)
+    return entity.model_copy(update={"properties": last})
+
+
 def _innermost(decls: list[tuple[Entity, tuple[int, int]]], start: int, end: int) -> list[Entity]:
     """Pick the declarations that own a line of a range that no declaration nested in them also covers.
 
@@ -359,9 +377,9 @@ async def _locate(
     rows = await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "source_id", paths)
     stored = await _ops._nodes_by_id(graph.store, ns, L_ENTITY, list(dict.fromkeys(r["target_id"] for r in rows)))
     found = sorted((decode_entity(p) for p in stored.values()), key=lambda e: e.id)
-    found = [e for e in found if e.properties.get("path") in paths]
     if (asked := _ops.explicit(at)) is not None:
         found = await _ops.entities_as_of(graph.store, ns, found, asked)
+    found = [e for e in (_placed(e, stored[e.id], asked) for e in found) if e.properties.get("path") in paths]
     decls = [(e, s) for e in found if (s := _span(e)) is not None]
     adjacency = await _neighbors(graph, ns, [e.id for e, _ in decls], at)
     live = {e.id for e, _ in decls if any(r.type == "CONTAINS" and r.to_entity == e.id for r in adjacency[e.id])}

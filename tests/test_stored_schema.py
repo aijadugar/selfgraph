@@ -5,6 +5,7 @@ import pytest
 from helpers import kuzu_main, make_store, new_graph, run, unique_ns
 
 from selfgraph import Schema, SelfGraph, ValidationError
+from selfgraph._serde import L_SCHEMA
 
 SCHEMA = {
     "entities": [{"name": "Person"}, {"name": "Company", "aliases": ["org"]}],
@@ -54,6 +55,20 @@ def test_a_different_schema_warns_and_replaces_the_stored_one_on_write(caplog):
     assert new_graph(namespace=ns).schema == Schema.model_validate(SCHEMA)
     run(other.entities.create("Paris", "City"))
     assert new_graph(namespace=ns).schema == other.schema
+
+
+def test_a_passed_schema_replaces_a_stored_one_that_is_no_longer_valid():
+    ns = unique_ns("stored-schema")
+    g = new_graph(namespace=ns, schema=SCHEMA)
+    run(g.entities.create("Ann", "Person"))
+    invalid = json.dumps({"entities": [{"name": "Person", "synonyms": ["the"]}]})
+    run(g.store.upsert_node(ns, L_SCHEMA, L_SCHEMA, {"id": L_SCHEMA, "schema_json": invalid}))
+    with pytest.raises(ValidationError, match="invalid schema"):
+        new_graph(namespace=ns)
+    fixed = new_graph(namespace=ns, schema=SCHEMA)
+    assert _ids(fixed) == ["person:ann"]
+    run(fixed.entities.create("Bob", "Person"))
+    assert new_graph(namespace=ns).schema == fixed.schema
 
 
 def test_an_older_schema_version_never_replaces_a_newer_stored_one(caplog):

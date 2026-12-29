@@ -15,14 +15,19 @@ print(result.context)
 |-------|-------|
 | `reason` | `None` (`null` in TypeScript) when any record reached the context, whatever the format; otherwise `empty_graph`, `no_seeds_matched`, or `no_visible_context`. |
 | `query`, `strategy` | The query and strategy used. |
-| `seeds` | The seed entities as `{id, score, entity}`, best first. With `explain=True`, each also has `parts`; see [score parts](#score-parts). |
+| `tiers` | The [tier](tiers.md#which-tier-ran) that ran for each step, as `{seeds, traversal, rerank}`, such as `{"seeds": "bm25", "traversal": "bfs", "rerank": "off"}`. |
+| `seeds` | The seed entities as `{id, score, matched, entity}`, best first. `matched` lists the query words the entity holds, empty for a seed found another way. With `explain=True`, each also has `parts`; see [score parts](#score-parts). |
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. A decision is collected when the walk keeps one of its step relations or reaches its actor, outcome, or an alternative entity, at most `max_nodes` of them through entities alone. Decisions come nearest first, by the closest of their actor, outcome, alternatives, and step endpoints, then by id. |
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
 | `context_records` | The ordered, complete context records as `{kind, id, text, labels, n, source_id, source_version, source_ids, metadata, start_offset, end_offset, score}`. Passage IDs are chunk IDs and `n` is null when unnumbered. `score` is the [rerank](#reranking) score when a rerank tier ran, else null. See [citing the context](#citing-the-context) for the source fields. |
 | `hubs` | The ids of the hubs the walk reached, as strings: entities with 50 or more current relations. |
 | `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not, and each subject of collected preferences whose key holds more than one value with the same stance. See [conflicting facts](#conflicting-facts). |
 | `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, labels, source_id, source_version, source_ids, metadata, start_offset, end_offset}`. See [citing the context](#citing-the-context). |
+| `truncated` | Only when true: a store cut one of the walk's reads short at an engine limit, so the subgraph and context are partial. See [optional store primitives](backends.md#optional-store-primitives). |
 | `similar` | Only with `reason="empty_graph"` and a match: the namespaces holding data whose names differ from this one only by case or by `-`, `_`, `.`, and spaces, in name order. |
+| `context_tokens` | The tokens in `context`, counted as `budget_tokens` counts them. |
+| `omitted_records` | The collected records the budget left out of `context`: passages, relations, preferences, decisions, and entities. |
+| `max_nodes_reached` | Only when true: `max_nodes` stopped the walk with more entities to reach. Raise `max_nodes` or `depth` limits to see them. |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -74,9 +79,10 @@ emits `[]`. A custom renderer receives the prompt's records and is not trimmed.
 
 The SDKs also accept a synchronous function that takes `ContextData` with
 `subgraph` and `records` and returns a string. The `labels` array on a record
-can contain `certified`, `conflict`, `unsourced`, `via_hub`, or `reversed`. These labels come from
+can contain `certified`, `conflict`, `unsourced`, `via_hub`, `reversed`, or `superseded`. These labels come from
 [certification](trust.md#certification), a [`max_count` conflict](#conflicting-facts),
-[missing evidence](#unsourced-facts), [hub detection](trust.md#hubs), and a decision's `status`, respectively. Treat the record text as retrieved data. Custom renderers are
+[missing evidence](#unsourced-facts), [hub detection](trust.md#hubs), a decision's `status`, and a passage whose
+facts are [no longer current](#superseded-passages), respectively. Treat the record text as retrieved data. Custom renderers are
 responsible for escaping that text for their destination.
 
 ```python
@@ -94,7 +100,8 @@ const result = await graph.retrieve("who runs Acme", {
 
 ### Prompt format
 
-Every source passage line, including blank lines, starts with `SOURCE | `.
+Every source passage line, including blank lines, starts with `SOURCE | `, or with
+`SOURCE [superseded] | ` when the passage is [superseded](#superseded-passages).
 A passage from text inserted with [`chunking="markdown"`](inserting.md#markdown)
 starts with one `SOURCE | [section: Guide > Install]` line naming its heading path.
 Every graph record starts with `GRAPH`, optionally followed by `[certified]`,
@@ -118,7 +125,8 @@ alternatives, and rationale, separated by `; `. A reversed decision carries the 
 mark, as in `GRAPH [reversed] | Decision: Pick the database; outcome MySQL`, so a
 title that contains `status reversed` cannot pass for one. An `active` or
 `completed` decision shows no status. A reversed decision stays
-in the context so an agent can see what was dropped, and every format renders
+in the context so an agent can see what was dropped, but it comes after the other
+decisions at the same distance from the seeds, also after reranking. Every format renders
 the same text. Each part appears only when present and counts toward
 `budget_tokens`.
 
@@ -158,9 +166,31 @@ structured `subgraph` values, IDs, and certification state are unchanged. It is
 a separation of data from SDK trust labels, not a general prompt-injection
 defense. Headers, escaping, and line separators count toward `budget_tokens`.
 Records are counted incrementally, including their joining newlines. Without
-the optional tokenizer, conservative rounding can leave part of the budget
-unused. A tiny budget may return only an incomplete prefix, which carries no
-metadata.
+the optional `tokenizer` extra, tokens are estimated per run of text: one per 4
+ASCII letters, 3 digits, or 2 punctuation marks, one per newline, and one per
+2 UTF-8 bytes of other text, 3 per emoji. The estimate stays above the real
+count on English, names with digits, accented names, and Chinese or Japanese
+text, so it leaves 10 to 40% of the budget unused there. `count_tokens` keeps
+its plain length estimate for chunking. A tiny budget may return only an
+incomplete prefix, which carries no metadata.
+
+A property value longer than 200 characters is cut to its first 200 in its
+context line and ends in `...`, so one long value cannot fill the budget and
+push out the facts behind it. `subgraph` keeps the whole value.
+
+### Superseded passages
+
+A passage is superseded when it backs at least one relation or preference and
+none of them is current any more, such as `Ann lives in Hamburg.` after a newer
+fact [retired](schema.md#contradictions) that relation. It comes after every
+other passage, also after reranking, and takes one of the six passage places
+only when another passage does not need it. It carries the `superseded` label and
+the `SOURCE [superseded] | ` header. With `as_of` or `known_at`, a passage is
+judged by the facts that held then.
+
+When several chunks hold the same text, the passage is superseded only when all of
+them are, and a current one stands for it. A passage that also backs a decision is not marked. Evidence that names no chunk
+marks a passage only when its source is a single chunk.
 
 ### Conflicting facts
 
@@ -245,22 +275,83 @@ await graph.retrieve(
     rerank=None,         # "off", "lexical", or "embeddings"; default by level
     diversity=0.0,       # 0 to 1: move records that repeat a higher one down
     explain=False,       # give each seed the parts of its score
+    max_passages=6,      # source passages to quote, 0 for graph records only
+    types=None,          # keep only entities of these types
+    relation_types=None, # walk and keep only these relation types
+    source_ids=None,     # keep only what these sources support
 )
 ```
 
+Pick `strategy` by the shape of the question:
+
+- `bfs` takes the entities nearest the seeds first. Use it for questions about
+  the seeds and what sits right next to them. It is the default at the `light`
+  and `balanced` levels.
+- `dfs` follows each path to `depth` before its siblings, so `max_nodes` fills
+  along chains rather than with near neighbours. Use it for chains such as
+  dependencies, reporting lines, or a sequence of events.
+- `ppr` walks up to four times `max_nodes` entities (at most 5000) breadth
+  first, then keeps the `max_nodes` that PageRank from the seeds ranks highest.
+  Use it when a query names several entities, or the seeds sit next to hubs,
+  and the best context is what links them rather than what is nearest. It is
+  the default at the `max` level.
+
 `query` and `entity_ids` are mutually exclusive. Supply exactly one.
 Passing both or neither raises `ValidationError`, as does an empty `query`
-(`query cannot be empty`), a negative `depth`, a `k`, `max_nodes`, or
-`budget_tokens` below 1, a whole-number `numbered` below 1 (`numbered=0`), or a
-`diversity` outside 0 to 1.
+(`query cannot be empty`), a negative `depth` or `max_passages`, a `k`, `max_nodes`,
+or `budget_tokens` below 1, a whole-number `numbered` below 1 (`numbered=0`), a
+`diversity` outside 0 to 1, or an empty `types`, `relation_types`, or `source_ids`.
 
 "Default by level" is the value in [what each level picks](tiers.md#what-each-level-picks)
 for the graph's level.
 
 `budget_tokens` counts `cl100k_base` tokens when the `tokenizer` extra
-(tiktoken) is installed, and one token per four characters otherwise. TypeScript
+(tiktoken) is installed, and a stricter estimate otherwise. TypeScript
 uses js-tiktoken the same way, and `setTokenizer(encoder)` there sets another
 counter. Python has no such call: it always uses `cl100k_base` or the estimate.
+
+- `max_passages` caps the source passages, which come before the graph records
+  and take at most 60% of the budget.
+- `types` keeps the entities of those types, with their schema subtypes and
+  aliases, and the relations among them. The walk still passes through other
+  entities, so two people who work at one company are both kept with
+  `types=["Person"]`, without the relations through the company. The
+  `entity_ids` you pass are always kept. The query still starts from entities of
+  any type, so `retrieve("Acme", types=["Person"])` gives the people Acme links to.
+- `relation_types` walks and keeps only relations of those types, a schema
+  alias matching its type. Preferences and decisions are not relations and are
+  kept.
+- `source_ids` keeps the passages of those sources, and the relations,
+  preferences, decisions, and entities whose evidence comes from one of them,
+  with the entities those relations, preferences, and decisions name. A fact with no
+  evidence, such as one written with `relations.create`, is left out.
+
+CLI: `--max-passages`, `--type`, `--relation-type`, `--source-id` (the last
+three repeatable). MCP: `retrieve` with the same names.
+
+## Choosing the settings
+
+The defaults suit a question about a few entities in a small graph. Change one
+setting at a time and read `context_tokens`, `omitted_records`, and
+`max_nodes_reached` to see what it did.
+
+- `k`: lower it, to 5 or so, when the question names one thing and unrelated
+  entities that share a word with it crowd the context. Raise it when the
+  question names many things, or `seeds` misses one you expected.
+- `budget_tokens`: raise it when `omitted_records` is high and the answer is
+  missing; lower it when the model gets lost in a long context or costs too
+  much. A budget does not change what is collected, only what is shown.
+- `rerank="lexical"`: turn it on when a tight budget cuts the records that
+  hold the query's words in favor of nearer ones. It reorders by word match
+  instead of graph distance, so it helps keyword questions and can hurt
+  questions about how things connect.
+- `diversity`: set it to 0.5 to 0.7 when several passages or records say the
+  same thing and push out the one that differs, such as notes repeated across
+  chat turns. Leave it at 0 for a single source.
+- `max_nodes` and `depth`: raise them when `max_nodes_reached` is true and the
+  answer is further out; lower `depth` to 1 for facts about one entity only.
+- `max_passages`: set 0 to answer from graph facts alone, or raise it when the
+  answer is in text no fact holds.
 
 ## Which one do I want: neighbors or retrieve from entity ids?
 
@@ -292,7 +383,9 @@ await graph.retrieve(null, { entity_ids: ["service:auth"], depth: 2, budget_toke
   `ValidationError`.
 - `result.query` is `""` and `result.tiers["seeds"]` is `entity_ids`.
 - Passages rank by the names and aliases of the given entities, in place of
-  query words.
+  query words. A passage behind a reached entity that names none of them, such
+  as a chat turn that says "I", still comes after those that do, so the text
+  behind a returned fact is quoted.
 - `strategy`, `depth`, `max_nodes`, `skip_hubs`, `as_of`, `known_at`, the
   context format, and its trust marks work as they do for a query.
 
@@ -321,7 +414,7 @@ Only records that fit the budget are numbered. A whole number such as
 `numbered=7` starts the numbering there, to continue it across calls. Without
 `numbered`, the context is unchanged and the result has no `evidence`.
 
-Ask the model to cite records as `[n]` or `[n, m]`, then check its answer:
+Ask the model to cite records as `[n]`, `[n, m]`, or `[n-m]`, then check its answer:
 
 ```python
 result = await graph.retrieve("who runs Acme", numbered=True)
@@ -336,12 +429,15 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 |-------|-------|
 | `ok` | True when the answer has words and the other three lists are empty. |
 | `unknown` | Cited numbers that are not in the evidence, sorted. |
-| `uncited` | Sentences with no `[n]`. |
-| `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
+| `uncited` | Sentences with no citation. A sentence with a negation and no other words than common ones and words such as `graph`, `context`, `information`, or `say`, as in "I don't know." or "The graph does not say.", declines to answer and is not listed. |
+| `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing, closest}`, where `closest` is the cited record holding the most of the sentence's terms (the first on a tie), or `None` when none holds any. A sentence whose cited numbers are all unknown is left out. |
 
 - Evidence with no numbered records, such as the result of a retrieve without
   `numbered`, raises a `ValidationError` on `evidence`, and so does evidence
   with two records under one number.
+- `[n]`, `[n, m]`, `[^n]`, and `【n】` are citations. A range `[n-m]` or `[n–m]`
+  with up to three digits on each end cites `n`, `m`, and the numbers between
+  them that the evidence holds, so `[2021-2022]` is no citation.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are every word other than common ones such as `the`,
@@ -383,11 +479,16 @@ TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 | Tier | Seeds from |
 |------|------------|
 | `bm25` | Lexical scoring only. See [scoring and assembly](maintainers/retrieval.md#scoring-and-assembly) for details. |
-| `synonyms` (default) | `bm25`, after adding the name of each schema entity type the query names by alias or synonym. A query for `employers` then seeds `Company` entities. A definition's name adds its entity type. |
+| `synonyms` (default) | `bm25`, after adding the name of each schema entity type the query names by alias or synonym. A query for `employers` then seeds `Company` entities, and entities of its subtypes, such as `Startup` when `Startup` has `Company` as its parent. A definition's name adds its entity type and its subtypes. |
 | `embeddings` | `synonyms`, fused with a ranking by your embedder. Needs `embedder=`. |
 
 `result.tiers["seeds"]` names the tier that ran. With no schema, `synonyms` has
 nothing to add and reports `bm25`.
+
+In `retrieve`, when a seed matches a word of the query, the seeds that match
+only on a number standing alone in a string property are left out, so
+`revenue in 2024` does not seed a person whose phone is `555 2024`. `2024` on
+its own still seeds that person, and `search` keeps them all.
 
 Every tier leaves out an entity whose evidence all comes from replaced source
 versions and that no current relation names, such as a function of a deleted
@@ -441,7 +542,7 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 | Tier | Scores each record by |
 |------|-----------------------|
 | `off` (default) | Nothing. Records keep the nearest first order, with the best seed's entity record first when it has aliases or properties. |
-| `lexical` | BM25 of the query against the record's text, ignoring a plain plural ending. |
+| `lexical` | BM25 of the query against the record's text, ignoring a plain plural ending. An entity record is scored without its `[Type]` label. |
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 
 ```python
@@ -530,7 +631,10 @@ found.hits[0].id  # "function:src/billing.py:charge_card"
 
 - Entities come from the [seeding tiers](#seeding-tiers), with their seed
   score. `types` keeps only those types and their schema subtypes, ignoring
-  case, a schema alias matching its type. `kinds` takes `entity`, `passage`, or both (the default).
+  case, a schema alias matching its type. `types` does not filter passages, so
+  pass `kinds=["entity"]` (`--kind entity`) for entities only. `kinds` takes `entity`, `passage`, or both (the default).
+  `source_ids` keeps only the passages of those sources and the entities with
+  evidence from one of them.
 - Passages are the chunks of every source version `retrieve` could quote,
   scored by BM25 against the chunk text. A passage that holds two query words
   next to each other, in the query's order, gets a bonus for each such pair, so
@@ -543,18 +647,20 @@ found.hits[0].id  # "function:src/billing.py:charge_card"
   full-width `Ｈｙｄｒａ`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
   Japanese, Korean, Thai, Lao, Khmer, and Burmese text is matched by overlapping
   character pairs, combining marks counted as characters, so `火箭` and `ธนาคาร`
-  find a passage that holds them inside a longer run. Tokens are computed when a
+  find a passage that holds them inside a longer run. A query of one such
+  character, such as `猫`, finds a passage that holds it. Tokens are computed when a
   query runs and never stored, so nothing needs reindexing.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both
   sides. A code entity's `signature` and `path` are string properties, so they
   match too. `retrieve` does not split, so its seeds are unchanged.
+- `search` has no cursor. Pass a larger `k` to get more hits.
 - Each kind recalls up to `k` hits, which merge by score before the first `k`
   are kept. With `rerank` off, entity and passage scores are on their own
   scales; a [rerank](#reranking) tier rescores every hit on one.
 - Placeholders are found like any entity, a deleted entity never. `as_of` and
-  `known_at` read as in `retrieve`. An empty `query`, `types`, or `kinds`, an
+  `known_at` read as in `retrieve`. An empty `query`, `types`, `kinds`, or `source_ids`, an
   unknown kind, or a `k` below 1 raises `ValidationError`.
 
 **Cost.** Entities cost what seeding costs. Passages read every chunk of the
@@ -693,6 +799,11 @@ await graph.retrieve("where does Ann work", as_of="2025-06-01", known_at="2025-0
 await graph.retrieve("where does Ann work", known_at="2025-06-10")                      # the same, as_of defaults to known_at
 ```
 
+`known_at` must not be more than a minute ahead of now, as for the `now` of
+`maintenance.decay`; a later one fails with `invalid_argument` and field
+`known_at`, since nothing is known after now and `as_of`, which defaults to it,
+would read scheduled facts as current.
+
 With `known_at`, the `as_of` rules apply only to what was written by then:
 
 | Record | Counts when |
@@ -762,12 +873,15 @@ cursor carries the range as given, so pass the same range on every page.
    entity's relations whose type a query word names (`use` names `USES`) are
    followed first, so a hub's other relations never push them out. When the
    query spells a seed's name or alias, the other matched entities that score
-   below the best are weak (except with embedding seeds): they are walked last,
-   into the room `max_nodes` leaves, and the relations, preferences, and
-   decisions only they reach come after all the others in the context. PageRank
-   ranking gives them almost no restart weight.
-3. **Assemble.** Order source passages by relevance and graph records by
-   distance from the seeds or by rank.
+   below the best are weak (except with embedding seeds). When it spells none,
+   the entities matched only on their own type (`function` in `which function
+   charges a card`) are weak if another one holds a query word in its name or
+   content. Weak entities stay in `seeds` but are walked last, into the room
+   `max_nodes` leaves, and the relations, preferences, and decisions only they
+   reach come after all the others in the context. PageRank ranking gives them
+   almost no restart weight.
+3. **Assemble.** Order source passages by relevance, superseded ones last, and
+   graph records by distance from the seeds or by rank.
    Among equally close relations, those of the best-ranked seed come
    first, then certified ones, then sourced ones, then those whose type a
    query word names, then the newest. The token
@@ -981,7 +1095,13 @@ JSON, since times are `datetime` objects. In TypeScript it is an `ExportFacts` o
   [certifications](trust.md#certification); current preferences; and decisions
   with their steps. Ids are kept.
 - Each list is ordered by id, and a field appears only when it is set, so both
-  SDKs write the same file.
+  SDKs write the same file but for `exported_at`.
+- `exported_at` is when the export began. An insert of facts that carry it does not
+  undo later work: an entity, relation, preference, or decision written since then
+  keeps its stored values, and a relation or preference retired since stays
+  retired, each with a [`stored_kept`](errors.md#stored_kept) warning when the
+  facts say otherwise. To go back to the exported values, remove `exported_at`
+  before the insert.
 - Retired versions, sources and chunks, merge records, and entity evidence are
   left out. Relation evidence is listed without its source version, the way an
   insert without a source records it, once per record that insert would keep.
@@ -989,7 +1109,7 @@ JSON, since times are `datetime` objects. In TypeScript it is an `ExportFacts` o
   to restore them. A decision step whose relation is retired is left out.
 
 Inserting an export into an empty namespace, with the same settings, and
-exporting again gives the same JSON.
+exporting again gives the same JSON but for `exported_at`.
 
 ## Snapshot backup and restore
 
@@ -1032,7 +1152,13 @@ for moving a namespace to another store.
   rows it already wrote, as [backends](backends.md#concurrency) describes; drop
   the namespace before you import again. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
-  node rows in the same snapshot, or nothing is written.
+  node rows in the same snapshot, and a node row may not repeat the label and
+  id of an earlier one, or nothing is written.
+- `replace=True` (`{ replace: true }` in TypeScript) checks the rows, then drops
+  what the namespace holds and restores the snapshot in the same transaction,
+  so a failed import leaves the old data in place. On the auto-commit stores
+  (HydraDB, Kuzu, FalkorDB) the drop and the import are not one unit, and a
+  failed import leaves the namespace dropped; export it first.
 - Edge keys (`EdgeKey` nodes, Kuzu table `E`) and entity keys (`EntityKey`
   nodes) are not exported; `import_snapshot` writes them again as it writes the
   edges and entities.
@@ -1046,8 +1172,11 @@ for moving a namespace to another store.
   restores the snapshot's schema and uses it.
 
 `selfgraph export snapshot FILE` writes the rows as JSONL, one row per line, to
-`FILE`, or to stdout without one or for `-`. `selfgraph import snapshot FILE` restores
-them into the active namespace; `-` reads stdin.
+`FILE`, or to stdout without one or for `-`. When the namespace holds nothing
+and `FILE` exists, it fails with `invalid_argument` on field `file` and leaves
+the file alone, so a mistyped `--namespace` does not replace a backup with an
+empty one; `--force` writes it anyway. `selfgraph import snapshot FILE` restores
+them into the active namespace; `-` reads stdin. `--replace` passes `replace`.
 
 ## Dropping a namespace
 
@@ -1110,13 +1239,14 @@ future, writes follow the clock again instead of the latest time handed out.
 | List | Holds | In the window when |
 |------|-------|--------------------|
 | `entities_created` | `Entity` | `created_at` |
+| `entities_updated` | `EntityUpdate`, one per property edit | `at`, when the edit was written |
 | `relations_added` | `Relation` revision 1 | `created_at` |
-| `relations_revised` | `Relation` revision 2 and later | `created_at` |
+| `relations_revised` | `RevisedRelation`, revision 2 and later | `created_at` |
 | `relations_retired` | `Relation` with `invalidated_by` | `invalidated_known_at` |
 | `relations_certified` | `Relation` version | a certification's `at` |
 | `relations_uncertified` | `Relation` version | a certification's `until` |
 | `preferences_added` | `Preference` revision 1 | `created_at` |
-| `preferences_revised` | `Preference` revision 2 and later | `created_at` |
+| `preferences_revised` | `RevisedPreference`, revision 2 and later | `created_at` |
 | `preferences_retired` | `Preference` with `invalidated_by` | `invalidated_known_at` |
 | `decisions_created` | `DecisionTrace` | `created_at` |
 | `decisions_updated` | `DecisionTrace` | `updated_at`, when later than `created_at` |
@@ -1125,6 +1255,14 @@ future, writes follow the clock again instead of the latest time handed out.
 | `source_versions_added` | `SourceVersion` | `created_at` |
 | `entities_deleted` | `Tombstone` of an entity | `deleted_at` |
 | `relations_deleted` | `Tombstone` of a relation | `deleted_at` |
+
+A `RevisedRelation` or `RevisedPreference` is the version with `changes`: each
+property key whose value differs from the previous revision, as `{"old": ...,
+"new": ...}`, with `null` for a key that was not set or was removed. `changes`
+is `null` when the previous revision is no longer stored, as after a prune with
+`retired_before`. Each value is a `PropertyChange`. An `EntityUpdate` holds the entity's `id`, `type`, `name`, the
+time `at` the edit was written, and its `changes` in the same form, read from the
+property history the entity keeps for `known_at` reads.
 
 A `SourceVersion` holds the stored `id`, `source_id`, `media_type`, `metadata`,
 `event_time`, and `created_at` of one version of a source.
@@ -1154,7 +1292,7 @@ empty lists rather than an error.
 
 | List | Kept when the entity is |
 |------|-------------------------|
-| `entities_created`, `entities_deleted` | the entity |
+| `entities_created`, `entities_updated`, `entities_deleted` | the entity |
 | `relations_*` | `from_entity` or `to_entity` |
 | `preferences_*` | `subject_entity`, `value_entity`, or `about_entity` |
 | `decisions_*` | `actor_entity`, `outcome_entity`, an alternative, or an endpoint of a step |
@@ -1178,7 +1316,7 @@ for event in d.timeline():
 | Field | Holds |
 |-------|-------|
 | `at` | the known time that put the change in the window: the field in the table above, and for certifications the first `at` or `until` inside the window |
-| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `preference_retired`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, `source_version_added`, `entity_deleted`, or `relation_deleted` |
+| `change` | `entity_created`, `entity_updated`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `preference_retired`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, `source_version_added`, `entity_deleted`, or `relation_deleted` |
 | `record` | the record from the matching list, unchanged |
 
 Events are ordered by `at`, then by `change` in the order above, then id, then
@@ -1222,8 +1360,9 @@ preferences by id and retirement time, deleted entities and relations by id and 
 the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
-log. Entity edits and event time corrections are not visible. The result includes
-`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]` and the same
+log. Entity edits other than property changes, such as a new alias, and event time
+corrections are not visible. The result includes
+`limitations: ["Entity edits other than property changes are not visible.", "Event time corrections are not visible."]` and the same
 entries as codes in `limitation_codes: ["entity_edits_not_visible", "event_time_corrections_not_visible"]`. A deleted entity is listed only as a
 tombstone, so its record cannot be recovered, and overwritten retirement history
 is not kept. A delete-triggered restoration is visible as a new relation revision.

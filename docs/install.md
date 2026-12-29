@@ -21,11 +21,20 @@ pipx install "selfgraph[llm,mcp]"
 ```
 
 To add the MCP server to an agent such as Claude Code or Cursor, run
-`selfgraph install` ([quick setup](mcp.md#quick-setup)).
+`selfgraph install` ([quick setup](mcp.md#quick-setup)). If something does not work, run
+[`selfgraph doctor`](cli.md#doctor), which names what is wrong and what to run next.
 
 Upgrading from 0.3 with a graph in `~/.selfgraph/default.kuzu`? Add the `kuzu`
 extra, run `selfgraph migrate` in each project, then run `selfgraph install`
 again for your agents ([upgrading from 0.3](../README.md#upgrading-from-03)).
+
+## Supported platforms
+
+| | Supported | Tested in CI |
+|-|-----------|--------------|
+| Operating system | Linux, macOS, and Windows | Linux for every test job. macOS and Windows run only the tests that keep a folder sync inside its folder, for both SDKs, and the install of the TypeScript SDK's native reader. |
+| Python | 3.10 or newer | 3.10, 3.11, 3.12, and 3.13 on Kuzu; 3.12 on the other stores. |
+| Node | 20 or newer; `SQLiteStore` needs 22.13 or newer | 20, 22, and 24 on Kuzu; 22 on the other stores. |
 
 ## Extras
 
@@ -58,6 +67,9 @@ back to the regex pass. Install one:
 ```bash
 python -m spacy download en_core_web_sm
 ```
+
+For text in another language, install that language's model and name it in
+`SELFGRAPH_SPACY_MODEL`, such as `SELFGRAPH_SPACY_MODEL=de_core_news_sm`.
 
 An entry with no store and no URI uses the project's local HydraDB node, which
 needs no token setting. For an entry with a HydraDB URI, set `SELFGRAPH_AUTH` in

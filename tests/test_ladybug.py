@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from importlib.util import find_spec
+from pathlib import Path
 
 import pytest
 
@@ -58,6 +59,20 @@ asyncio.run(dump())
 """
 
 
+def _with_extensions(home: str) -> str:
+    """Give a test's HOME the LadybugDB extensions of the real one, so a child does not download them again.
+
+    @param home (str): the HOME of the child.
+    @return (str): the same folder.
+    """
+    held, link = Path.home() / ".lbdb", Path(home) / ".lbdb"
+    if os.environ.get("CI"):
+        held.mkdir(exist_ok=True)
+    if held.is_dir() and not link.exists():
+        link.symlink_to(held, target_is_directory=True)
+    return home
+
+
 def _child(code: str, *argv: str, home: str, **extra: str) -> subprocess.CompletedProcess:
     """Run Python code in a child process, since the kuzu and ladybug packages cannot load into one process.
 
@@ -68,7 +83,7 @@ def _child(code: str, *argv: str, home: str, **extra: str) -> subprocess.Complet
     @return (subprocess.CompletedProcess): the finished process, its output captured as text.
     """
     path = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH")) if p)
-    env = {**os.environ, "PYTHONPATH": path, "HOME": home, "USERPROFILE": home, **extra}
+    env = {**os.environ, "PYTHONPATH": path, "HOME": _with_extensions(home), "USERPROFILE": home, **extra}
     for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
         env.pop(key, None)
     return subprocess.run([sys.executable, "-c", code, *argv], capture_output=True, text=True, env=env, timeout=300)
@@ -253,7 +268,7 @@ def _spawn(code: str, *argv: str, home: str) -> subprocess.Popen:
     @return (subprocess.Popen): the running process, its stdin and stdout as text pipes.
     """
     path = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH")) if p)
-    env = {**os.environ, "PYTHONPATH": path, "HOME": home, "USERPROFILE": home}
+    env = {**os.environ, "PYTHONPATH": path, "HOME": _with_extensions(home), "USERPROFILE": home}
     pipe = subprocess.PIPE
     return subprocess.Popen([sys.executable, "-c", code, *argv], stdin=pipe, stdout=pipe, text=True, env=env)
 

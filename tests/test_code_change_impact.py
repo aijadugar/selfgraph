@@ -122,6 +122,21 @@ def test_unknown_paths_and_deleted_declarations():
     )
 
 
+def test_a_past_read_places_a_deleted_declaration_where_it_was_by_then():
+    g = graph()
+    gone = run(g.insert.text("stats.py\ntotal 1 2\n", source_id="stats.py", replace_source=True)).created_at
+    assert run(g.entities.get("function:stats.py:helper")).properties == {}
+    run(g.insert.text("stats.py\ntotal 1 2\nhelper 20 24\n", source_id="stats.py", replace_source=True))
+    run(g.insert.text("stats.py\ntotal 1 2\navg 5 6\n", source_id="stats.py", replace_source=True))
+    first, second = (f"--- a/stats.py\n+++ b/stats.py\n@@ -{at},5 +3,0 @@\n" + "-x\n" * 5 for at in (8, 20))
+    for diff, as_of, deleted in (
+        (first, gone, ["function:stats.py:helper", "function:stats.py:helper.inner"]),
+        (second, gone, []),
+        (second, None, ["function:stats.py:helper"]),
+    ):
+        assert run(g.code.change_impact(diff, as_of=as_of)).deleted == deleted
+
+
 def test_unified_diff_parsing_keeps_added_lines_deletion_points_and_removed_lines():
     text = (
         "--- a/x.py\n+++ b/x.py\n@@ -3,5 +3,3 @@ ctx\n a\n-b\n--- not a header\n+c\n d\n-e\n\\ No newline at end of file\n"

@@ -4,18 +4,18 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
-from functools import partial
 from typing import Any, cast
 
 from neo4j import Query
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EDGE_KEY, LABELS
-from ..errors import SelfGraphError, StoreError, TransientError, mask_uri
+from ..errors import SelfGraphError, StoreError, TransientError, escape_controls, mask_uri
 from ..ids import content_hash
 from ..models import CypherResult, JsonValue
 from ._cypher import (
     LOOKUP_INDEXES,
+    MAX_WRITE_BYTES,
     READ_TIMEOUT,
     CypherPrimitives,
     bolt_auth,
@@ -48,6 +48,7 @@ _SYNTAX_MARKERS = ("syntaxerror", "parsing error")
 _HYDRADB_HINT = "; if this is a HydraDB server use store 'hydradb'"
 _CONFLICT_MARKERS = ("constraintvalidationfailed", "unique constraint violation")
 _OWN_KEY_MARKERS = ("(id, ns)", "(ns, id)")
+_OUT_OF_MEMORY = "memorypooloutofmemory"
 
 
 def _lost_schema_race(exc: BaseException) -> bool:
@@ -87,11 +88,27 @@ def _cypher_transient(lowered: str) -> bool:
     if any(k in lowered for k in _CONFLICT_MARKERS):
         return _own_key_conflict(lowered)
     return ("constraint" in lowered and "already exists" in lowered) or any(
-        k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get")
+        k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get", "entitynotfound")
     )
 
 
-_translate_cypher_error = partial(query_error, engine="Cypher", transient=_cypher_transient)
+def _translate_cypher_error(exc: BaseException, uri: str, database: str | None, has_auth: bool = True) -> StoreError:
+    """Map a Bolt error as query_error does, and a server out of transaction memory to write_too_large.
+
+    @param exc (BaseException): the driver exception.
+    @param uri (str): the Bolt URI, for connection errors.
+    @param database (str | None): the database name, for a missing-database error.
+    @param has_auth (bool): whether the store was given a login, for a rejected one.
+    @return (StoreError): the library error to raise.
+    """
+    if _OUT_OF_MEMORY in str(getattr(exc, "code", "") or "").lower():
+        return StoreError(
+            f"the server ran out of transaction memory: {escape_controls(str(getattr(exc, 'message', None) or exc))}; "
+            "split the write into smaller calls, read less in one query, or raise the server's transaction memory "
+            "limit",
+            code="write_too_large",
+        )
+    return query_error(exc, uri, database, "Cypher", _cypher_transient, has_auth)
 
 
 def _unique_labels(rows: list[dict]) -> set[str]:
@@ -113,6 +130,7 @@ def _unique_labels(rows: list[dict]) -> set[str]:
 class _CypherWriter(CypherPrimitives):
     _node_page_maps = True
     _counted_node_delete = True
+    _max_write_bytes = MAX_WRITE_BYTES
 
     def __init__(self, tx, uri: str, database: str | None, read_timeout: float | None) -> None:
         self._tx = tx
@@ -189,6 +207,7 @@ class _CypherWriter(CypherPrimitives):
 class CypherStore(CypherPrimitives):
     _node_page_maps = True
     _counted_node_delete = True
+    _max_write_bytes = MAX_WRITE_BYTES
 
     def __init__(
         self,
@@ -353,7 +372,10 @@ class CypherStore(CypherPrimitives):
                     lowered = f"{getattr(exc, 'code', '') or ''} {exc}".lower()
                     hint = _HYDRADB_HINT if "syntax" in lowered or "parse error" in lowered else ""
                     detail = getattr(exc, "message", None) or exc
-                    raise StoreError(f"failed creating constraint on {label}: {detail}{hint}") from exc
+                    raise StoreError(
+                        f"failed creating constraint on {label}: {detail}{hint}",
+                        code="wrong_engine" if hint else "query_failed",
+                    ) from exc
 
         if getattr(self, "_memgraph", False):
             await self._initialize_indexes()
@@ -457,7 +479,14 @@ class CypherStore(CypherPrimitives):
                 except SelfGraphError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    raise _translate_cypher_error(exc, self._uri, self._database, has_auth=self._has_auth) from exc
+                    err = _translate_cypher_error(exc, self._uri, self._database, self._has_auth)
+                    if err.code == "connection_lost":
+                        err = StoreError(
+                            f"{err}; it dropped during the commit, so the write may already be stored: read it "
+                            "back before running it again",
+                            code="connection_lost",
+                        )
+                    raise err from exc
 
     async def close(self) -> None:
         """Close the driver and its connection pool; later calls fail with StoreError."""

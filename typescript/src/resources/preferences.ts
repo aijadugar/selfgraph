@@ -78,7 +78,7 @@ export class Preferences extends Resource {
   /**
    * Create a preference; fail if its id exists, except one its opposite stance retired is reasserted.
    *
-   * The preference retires its current opposite stance on the same subject, key, and value with a "preference_superseded" warning, and gets a "preference_value_changed" warning when the subject's key holds other values with the same stance. Use content.upsert_facts for idempotent upserts.
+   * The preference retires its current opposite stance on the same subject, key, and value with a "preference_superseded" warning, and gets a "preference_value_changed" warning when the subject's key holds other values with the same stance. Use insert.facts for idempotent upserts.
    *
    * @param subjectEntity (string): the subject entity id.
    * @param key (string): the preference dimension, e.g. "database".

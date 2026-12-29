@@ -24,6 +24,7 @@ const ENTITY_SYSTEM =
   "thing: a person, company, product, place, concept, or document. For each entity " +
   "return a concise canonical `name`, a short `type` (e.g. Person, Company, Product), " +
   "and any entity `aliases`, or an empty list if there are none. " +
+  "Keep each name in the language and script the text uses; do not translate it. " +
   "Do not invent entities that are not supported by the text.";
 const ENTITY_USER = `Extract every entity from the text below.\n${TEXT}`;
 
@@ -56,7 +57,7 @@ const DECISION_SYSTEM =
 const DECISION_USER = `Extract every decision from the text below, with its ordered justifying steps.\n${TEXT}`;
 
 export const DEFAULT_PROMPTS: Readonly<Record<ObjectType, PromptTemplate>> = Object.freeze({
-  entities: { system: ENTITY_SYSTEM, user: ENTITY_USER, version: "entities-v3" },
+  entities: { system: ENTITY_SYSTEM, user: ENTITY_USER, version: "entities-v4" },
   relations: { system: RELATION_SYSTEM, user: RELATION_USER, version: "relations-v3" },
   preferences: { system: PREFERENCE_SYSTEM, user: PREFERENCE_USER, version: "preferences-v2" },
   decisions: { system: DECISION_SYSTEM, user: DECISION_USER, version: "decisions-v4" },

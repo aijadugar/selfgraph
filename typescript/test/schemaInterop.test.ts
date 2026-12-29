@@ -272,6 +272,36 @@ describe("Neo4j graph schema interop", () => {
     }
   });
 
+  it("reads types ignoring case and refuses what it cannot read", async () => {
+    const properties = [{ name: "email", type: "string" }, { name: "age", type: "Integer" }, { name: "note" }];
+    const { result: schema, warnings } = await captureWarnings(() =>
+      fromNeo4jOntology({ node_types: [{ label: "Person", properties }] }),
+    );
+    expect(schema.entities[0]!.properties.map((p) => [p.name, p.type])).toEqual([
+      ["email", "string"],
+      ["age", "integer"],
+      ["note", "string"],
+    ]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("neo4j ontology: Person.note has no type and is read as STRING");
+    expect(() =>
+      fromNeo4jOntology({ node_types: [{ label: "Person", properties: [{ name: "email", required: "yes" }] }] }),
+    ).toThrow(/^Person.properties\[0\].required must be true or false, got 'yes'$/);
+    const unset = {
+      node_types: [{ label: "Person", properties: [{ name: "email", type: "STRING", required: null }] }],
+    };
+    expect(() => fromNeo4jOntology(unset)).toThrow(
+      expect.objectContaining({
+        field: "required",
+        message: "Person.properties[0].required must be true or false, got None",
+      }),
+    );
+    expect(() => fromNeo4jOntology({ node_types: [{ label: ["Person", "Employee"] }] })).toThrow(
+      "node_types[0].label must be one label, got ['Person', 'Employee']; a node type has one label, " +
+        "and multi-label nodes are not supported",
+    );
+  });
+
   it("rejects non-list constraint property_names", () => {
     for (const [bad, name] of [
       [1, "number"],

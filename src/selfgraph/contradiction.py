@@ -132,7 +132,7 @@ async def judge_contradictions(
 
     async def apply(at: datetime) -> list[InsertWarning]:
         retired = await _ops.retire_relations(
-            runner, ns, [(edge, by, when or at) for edge, by, when in retirements], at
+            runner, ns, [(edge, by, when or at) for edge, by, when in retirements], at, judged=True
         )
         return kept + [
             InsertWarning(

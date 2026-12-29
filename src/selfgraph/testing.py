@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from functools import partial
 
+from .errors import StoreError
 from .protocols import GraphStore
 
 __all__ = ["StoreFactory", "store_contract"]
@@ -181,6 +182,20 @@ async def transactions_commit_on_exit(store, ns: str) -> None:
     assert _own(await store.get_node(ns, "Item", "a")) == _node("a")
 
 
+async def a_closed_store_refuses_calls(store, ns: str) -> None:
+    """After close(), a read and a write raise StoreError with code store_closed; a store without close() passes."""
+    if not hasattr(store, "close"):
+        return
+    await store.close()
+    for call in (lambda: store.get_node(ns, "Item", "a"), lambda: store.upsert_node(ns, "Item", "a", _node("a"))):
+        try:
+            await call()
+        except StoreError as exc:
+            assert exc.code == "store_closed", exc.code
+        else:
+            raise AssertionError("a closed store must raise StoreError with code store_closed")
+
+
 _CASES = (
     nodes_round_trip,
     namespaces_are_isolated,
@@ -193,6 +208,7 @@ _CASES = (
     children_and_touching_edges,
     deleting_a_node_drops_its_edges,
     transactions_commit_on_exit,
+    a_closed_store_refuses_calls,
 )
 
 

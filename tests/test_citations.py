@@ -55,8 +55,8 @@ def test_check_citations_reports_unknown_uncited_and_unsupported():
         "unknown": [9, 99],
         "uncited": ["Yes."],
         "unsupported": [
-            {"sentence": "It is in Berlin [1, 9]!", "cited": [1, 9], "missing": ["Berlin"]},
-            {"sentence": "Bob runs it [1].", "cited": [1], "missing": ["Bob", "runs"]},
+            {"sentence": "It is in Berlin [1, 9]!", "cited": [1, 9], "missing": ["Berlin"], "closest": None},
+            {"sentence": "Bob runs it [1].", "cited": [1], "missing": ["Bob", "runs"], "closest": None},
         ],
     }
     good = f"Ann is CEO of Acme since 2019 [{ceo}].\n\nAcme has 40 engineers [1]."
@@ -83,7 +83,9 @@ def test_cli_retrieve_numbered_and_check_citations(capsys, tmp_path):
     answer = tmp_path / "answer.txt"
     answer.write_text("Acme hired 40 engineers [1]. Globex did too [1].")
     report = cli(None, ["check-citations", str(answer), "--evidence", str(evidence)], capsys)
-    assert report["unsupported"] == [{"sentence": "Globex did too [1].", "cited": [1], "missing": ["Globex"]}]
+    assert report["unsupported"] == [
+        {"sentence": "Globex did too [1].", "cited": [1], "missing": ["Globex"], "closest": None}
+    ]
 
 
 def test_mcp_numbering_continues_across_retrieves_and_resets_on_namespace_switch():
@@ -96,7 +98,7 @@ def test_mcp_numbering_continues_across_retrieves_and_resets_on_namespace_switch
         last = next(r["n"] for r in second if "CEO_OF" in r["text"])
         report = run(srv.check_citations(f"Ann is CEO of Acme [{last}]. Ann leads Acme [{last}]."))
         assert report["unsupported"] == [
-            {"sentence": f"Ann leads Acme [{last}].", "cited": [last], "missing": ["leads"]}
+            {"sentence": f"Ann leads Acme [{last}].", "cited": [last], "missing": ["leads"], "closest": last}
         ]
         run(srv.use_namespace(unique_ns("cite-other")))
         with pytest.raises(ValidationError, match="no numbered retrieve in this session") as caught:
@@ -147,6 +149,31 @@ def test_mcp_retrieves_overtaken_by_a_namespace_switch_leave_no_evidence(monkeyp
         assert fresh[0]["n"] == 1
         cited = next(r["n"] for r in fresh if "CEO_OF" in r["text"])
         assert run(srv.check_citations(f"Ann is CEO of Acme [{cited}]."))["ok"] is True
+
+
+def test_check_citations_passes_a_refusal_and_reads_ranges_footnotes_and_lenticular_brackets():
+    evidence = [
+        {"n": 1, "kind": "relation", "id": "r1", "text": "Ann -[WORKS_AT]-> Acme"},
+        {"n": 2, "kind": "relation", "id": "r2", "text": "Bob -[WORKS_AT]-> Acme"},
+        {"n": 3, "kind": "passage", "id": "p3", "text": "Bob lives in Berlin."},
+    ]
+    for answer, uncited, unsupported in (
+        ("I don't know.", [], []),
+        ("The graph does not say.", [], []),
+        ("I cannot answer. Nothing is known. None of the sources say.", [], []),
+        ("Ann never answered.", ["Ann never answered."], []),
+        ("Ann does not work at Acme.", ["Ann does not work at Acme."], []),
+        ("Ann and Bob work at Acme [1-2]. Ann works at Acme [^1]. Bob works at Acme 【2】。", [], []),
+        ("It ran in [2021-2022].", ["It ran in [2021-2022]."], []),
+        ("Bob lives in Paris [1, 3].", [], [([1, 3], ["Paris"], 3)]),
+        ("Ann lives in Rome [1–3].", [], [([1, 2, 3], ["Rome"], 1)]),
+        ("Carol is in Rome [1].", [], [([1], ["Carol", "Rome"], None)]),
+    ):
+        report = check_citations(answer, evidence)
+        got = [(u.cited, u.missing, u.closest) for u in report.unsupported]
+        assert (report.ok, report.uncited, got) == (not uncited and not unsupported, uncited, unsupported), answer
+    assert check_citations("Ann works at Acme [1-900].", evidence).unknown == [900]
+    assert check_citations(f"Ann works at Acme [{2**70}].", evidence).unknown == [2**70]
 
 
 def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_order():

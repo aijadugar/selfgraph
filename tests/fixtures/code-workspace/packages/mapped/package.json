@@ -1,0 +1,9 @@
+{
+  "name": "@s/mapped",
+  "exports": {
+    ".": {"types": "./dist/main.d.ts", "import": "./lib/main.ts"},
+    "./deep": "./lib/inner/deep.ts",
+    "./either": {"browser": "./lib/main.ts", "default": "./lib/inner/deep.ts"},
+    "./any/*": "./lib/inner/*.ts"
+  }
+}

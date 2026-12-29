@@ -21,12 +21,14 @@ import type {
 import * as ops from "../ops.js";
 import type { Redactor } from "../redact.js";
 import { aliasRefs, type ContradictionMode, canonicalRelationType, relationTypeForms } from "../schema.js";
-import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
+import { checkOptions, keysOf, parseTime, requireBool, requireList, requireOptionalText } from "../validate.js";
 import {
   CORRECT_KEYS,
   type CorrectOptions,
+  countOf,
   GET_KEYS,
   type GetOptions,
+  MAX_PAGE_LIMIT,
   PAGE_KEYS,
   type PageOptions,
   paginate,
@@ -128,7 +130,7 @@ export class Relations extends Resource {
   }
 
   /**
-   * Create a relation; fail if its current id exists, except a retired relation is reasserted. Use content.upsert_facts for idempotent upserts.
+   * Create a relation; fail if its current id exists, except a retired relation is reasserted. Use insert.facts for idempotent upserts.
    *
    * A reassertion carries exactly the given properties and emits a "relation_reasserted" warning naming the retired revision. With placeholders, an endpoint the graph does not hold is stored as a placeholder entity and reported as a "placeholder_created" warning, instead of failing.
    *
@@ -208,6 +210,16 @@ export class Relations extends Resource {
    * @return (Page<Relation>): relations ordered by id.
    */
   async list(options: RelationListOptions = {}): Promise<Page<Relation>> {
+    return this.graph.tracked(() => this.readList(options), true);
+  }
+
+  /**
+   * The body of list, which close waits for as a whole.
+   *
+   * @param options (RelationListOptions): as for list.
+   * @return (Page<Relation>): as for list.
+   */
+  private async readList(options: RelationListOptions): Promise<Page<Relation>> {
     checkOptions("relations.list", options, LIST_KEYS);
     requireBool("include_invalidated", options.include_invalidated ?? false);
     const certified = options.certified ?? null;
@@ -263,6 +275,34 @@ export class Relations extends Resource {
       LIST_KEYS.filter((k) => k !== "cursor" && !k.startsWith("valid_")),
     );
     return paginate((cursor) => this.list({ ...options, cursor }));
+  }
+
+  /**
+   * Count the current relations list would return, optionally of one type, with one query where the store groups counts.
+   *
+   * @param options ({ type?: string | null }): the relation type filter as list takes it; with a schema, a type or alias matches the type and every alias of it.
+   * @return (number): how many relations match.
+   */
+  async count(options: { type?: string | null } = {}): Promise<number> {
+    checkOptions("relations.count", options, ["type"]);
+    const type = options.type ?? null;
+    requireOptionalText("type filter", type);
+    return this.graph.tracked(async () => {
+      const held = this.graph.heldSchedule();
+      const scheduled = await this.graph.read(
+        async (store, ns) => (await ops.readAtHeld(store, ns, null, held)) !== null,
+      );
+      const catalog = scheduled ? null : await this.catalog();
+      if (catalog === null) return countOf(this.iterate({ type, limit: MAX_PAGE_LIMIT }));
+      const schema = this.graph.schema;
+      const types =
+        type === null
+          ? null
+          : new Set([normalizeRelType(canonicalRelationType(type, schema)), ...relationTypeForms(type, schema)]);
+      let n = 0;
+      for (const [t, c] of catalog[1]) if (types === null || types.has(t)) n += c;
+      return n;
+    }, true);
   }
 
   /**
@@ -362,11 +402,13 @@ export class Relations extends Resource {
   /**
    * End a relation at a time with nothing replacing it, retiring its current version and keeping its history.
    *
-   * Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot. An insert that states it again with a later event time makes it current again.
+   * Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot.
+   * If a future supersession already ends it earlier, the earlier retirement still applies. An insert that
+   * states it again with a later event time makes it current again.
    *
    * @param id (string): the relation id.
    * @param options (EndOptions): at, when the relation stopped being true, or null for now, and evidence for the end, recorded as update records it.
-   * @return (Relation): the ended version, with invalidated_at set to the end and no invalidated_by.
+   * @return (Relation): the ended version, bounded by an earlier supersession if present.
    */
   async end(id: string, options: EndOptions = {}): Promise<Relation> {
     checkOptions("relations.end", options, END_KEYS);

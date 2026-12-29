@@ -1,0 +1,19 @@
+{
+  "A.cs": ["A.Open", "I.Call", "P.Main"],
+  "A.java": ["A.toString", "B.main"],
+  "K.kt": ["K.c"],
+  "K.php": ["K.b"],
+  "K.scala": ["K.b"],
+  "K.sol": ["K.a"],
+  "common.js": ["Kept.open", "one", "run", "three", "two"],
+  "k.ex": ["K.a"],
+  "listed.py": ["Shown.__init__", "Shown.open", "shown"],
+  "m.lua": ["M.b"],
+  "main.go": ["main", "store.Read", "Écrire"],
+  "main.rs": ["T.t", "a", "main"],
+  "module.ts": ["Api.open", "Main.run", "Port.send", "Shown.open", "arrow", "listed", "main", "named"],
+  "part.c": ["b"],
+  "part.cpp": ["K.s"],
+  "plain.py": ["shown"],
+  "relisted.py": ["more", "new"]
+}

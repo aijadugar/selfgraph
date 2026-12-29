@@ -298,9 +298,14 @@ it("gives a notice for a nested go.mod or Cargo.toml the walk cannot use", async
     ["rust/Cargo.toml", "nested_project_file"],
   ]);
   expect(out.notices[0]!.message).toBe(
-    "go.mod is read only at the top of a root, so imports through it are not resolved; index go as a root of its own",
+    "go.mod cannot be read, is over 262144 bytes, or names no package, so imports through it are not resolved",
   );
   expect((await scan(root, {}, null, { languages: ["rust"] })).notices.map((n) => n.path)).toEqual(["rust/Cargo.toml"]);
+  const used = { "go/go.mod": "module example.com/go\n", "rust/Cargo.toml": '[package]\nname = "rust"\n' };
+  expect((await scan(root, { ...used, "all/Cargo.toml": "[workspace]\n" })).notices).toEqual([]);
+  writeFileSync(join(root, "web/package.json"), " ".repeat(262_145));
+  expect((await scan(root, {})).notices.map((n) => n.path)).toEqual(["web/package.json"]);
+  writeFileSync(join(root, "web/package.json"), "");
   expect((await scan(root, {}, null, { languages: ["python"] })).notices).toEqual([]);
 });
 

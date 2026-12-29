@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import stat
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -13,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from typing_extensions import Unpack
 
 from .. import _ops
+from .._execution import _store_call
 from .._redact import redacted_warning
 from .._serde import L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION, decode_entity, now
 from .._telemetry import counted
@@ -26,6 +26,7 @@ from ..models import (
     CodeLimits,
     CodeSkip,
     CodeTotals,
+    EndpointsResult,
     Extraction,
     HeldFact,
     ImpactResult,
@@ -33,6 +34,7 @@ from ..models import (
     SourceDiff,
     SyncedSource,
     SyncResult,
+    UnusedResult,
     _NoOptions,
     as_input,
     check_options,
@@ -60,7 +62,9 @@ from ._languages import CONSTRUCTION, LANGUAGES, in_tests, language_for
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
 from ._remote import prepared_roots
-from ._resolve import CONFIG_FILES, resolve
+from ._resolve import resolve
+from ._unused import endpoints as _endpoints
+from ._unused import unused as _unused
 
 if TYPE_CHECKING:
     from ..client import SelfGraph
@@ -69,7 +73,7 @@ __all__ = ["Code", "PARSE_WORKERS"]
 
 PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
 IMPACT_TYPES = ("CALLS", "CONSTRUCTS", "REFERENCES")
-_CONFIG_BYTES = 262_144
+_LAPSING = {"CALL_SITE": "unresolved", "EXPOSES": "resolution"}
 _KEPT_SKIPS = frozenset({"not_selected", "no_grammar", "grammar_missing", "unreadable", "source_taken"})
 
 
@@ -82,7 +86,7 @@ def _retired(path: str, warnings: list[InsertWarning], retired: int, reason: str
     @param reason (str): why, after the source id, such as "no longer states them".
     @return (list[InsertWarning]): the other warnings, then the count, if any relation was retired.
     """
-    kept = [w for w in warnings if w.code != "fact_retired_by_source"]
+    kept = [w for w in warnings if w.code != "fact_retired_by_source" or not w.message.startswith("relation ")]
     if retired:
         noun = "1 relation was" if retired == 1 else f"{retired} relations were"
         message = f"{noun} retired: source {path} {reason}; its source_diff.retired lists them"
@@ -126,30 +130,6 @@ def _strings(name: str, value: object) -> list[str] | None:
     return list(value)
 
 
-def _configs(roots: list[str]) -> list[dict[str, str]]:
-    """Read the project files that guide resolution at the top of each root: tsconfig.json, jsconfig.json,
-    package.json, go.mod, and Cargo.toml.
-
-    @param roots (list[str]): the real root paths.
-    @return (list[dict[str, str]]): per root, each such file that is a regular UTF-8 file within the size bound.
-    """
-    out: list[dict[str, str]] = []
-    for root in roots:
-        found: dict[str, str] = {}
-        for name in CONFIG_FILES:
-            path = os.path.join(root, name)
-            try:
-                info = os.lstat(path)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > _CONFIG_BYTES:
-                    continue
-                with open(path, "rb") as handle:
-                    found[name] = handle.read(_CONFIG_BYTES).decode("utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-        out.append(found)
-    return out
-
-
 def _work_tree_commits(roots: list[str]) -> list[tuple[str, frozenset[str], frozenset[str]] | None]:
     """Read each root's git work tree commit, with one git config file for the run.
 
@@ -191,6 +171,17 @@ async def _current_versions(reader: GraphPrimitives, ns: str, source_ids: list[s
         if row.get("replaced_by") is None:
             versions.setdefault(row["source_id"], []).append(row["id"])
     return versions
+
+
+def _limited(limit: int) -> None:
+    """Check the limit of a code read.
+
+    @param limit (int): the most entries to return.
+    @return (None): nothing; raises ValidationError unless it is an integer of at least 1.
+    """
+    _ops._require_int("limit", limit)
+    if limit < 1:
+        raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
 
 
 class _SourceTaken(Exception):
@@ -351,8 +342,7 @@ class Code:
         skipped.extend(_taken_skip(path) for path in taken)
         for model in selected_models:
             model.source.context = model.source.source_id in taken
-        configs = await asyncio.to_thread(_configs, real)
-        project = ProjectModel(roots=real, names=prefixes, files=models, configs=configs)
+        project = ProjectModel(roots=real, names=prefixes, files=models, configs=found.configs)
         assign_ids(project)
         edges: dict[str, list[ResolvedEdge]] = {}
         for edge in await self._stored_edges(models, await asyncio.to_thread(resolve, project)):
@@ -556,6 +546,7 @@ class Code:
             result=result,
         )
 
+    @_store_call
     @counted("code.impact")
     async def impact(
         self,
@@ -607,6 +598,7 @@ class Code:
             keep=in_tests if tests else None,
         )
 
+    @_store_call
     @counted("code.change_impact")
     async def change_impact(
         self,
@@ -659,6 +651,52 @@ class Code:
             keep=in_tests if tests else None,
         )
 
+    @counted("code.unused")
+    async def unused(
+        self,
+        *,
+        limit: int = 500,
+        skip_handlers: bool = False,
+        skip_tests: bool = False,
+        skip_exported: bool = False,
+        **options: Unpack[_NoOptions],
+    ) -> UnusedResult:
+        """List the indexed functions and methods with no incoming CALLS, CONSTRUCTS, or REFERENCES, by id.
+
+        @param limit (int): the most functions to return.
+        @param skip_handlers (bool): leave out route handlers.
+        @param skip_tests (bool): leave out test code, by file path or Rust test module.
+        @param skip_exported (bool): leave out what code outside its file or package can use by its language's rule,
+            and a program's main.
+        @return (UnusedResult): each function with how many unresolved calls use its name, since it may still be in
+            use, and whether limit cut the list.
+        """
+        check_options("code.unused", options, ["limit", "skip_handlers", "skip_tests", "skip_exported"])
+        _limited(limit)
+        skips = {"skip_handlers": skip_handlers, "skip_tests": skip_tests, "skip_exported": skip_exported}
+        for name, value in skips.items():
+            _ops._require_bool(name, value)
+        await self._c._ensure_ready()
+        types = followed("in", list(IMPACT_TYPES), self._c.schema) or frozenset()
+        return await _unused(self._c, types=types, limit=limit, **skips)
+
+    @counted("code.endpoints")
+    async def endpoints(self, entity_id: str, *, limit: int = 500, **options: Unpack[_NoOptions]) -> EndpointsResult:
+        """List the endpoints whose route handler is a code entity or reaches it, nearest first, then by id.
+
+        @param entity_id (str): the declaration or file to start from.
+        @param limit (int): the most endpoints to return.
+        @return (EndpointsResult): the start, each endpoint with its nearest handler and how many hops, as impact
+            counts them, that handler is from the start, and whether limit cut the list; raises NotFoundError when the
+            entity does not exist.
+        """
+        check_options("code.endpoints", options, ["limit"])
+        entity_id = canonical_entity_id(entity_id)
+        _limited(limit)
+        await self._c._ensure_ready()
+        types = followed("in", list(IMPACT_TYPES), self._c.schema) or frozenset()
+        return await _endpoints(self._c, entity_id, types=types, limit=limit)
+
     async def _follow(
         self, direction: str, types: list[str] | None, max_depth: int | None, limit: int, tests: bool
     ) -> frozenset[str]:
@@ -679,9 +717,7 @@ class Code:
             _ops._require_int("max_depth", max_depth)
             if max_depth < 1:
                 raise ValidationError(f"max_depth must be >= 1, got {max_depth}", field="max_depth")
-        _ops._require_int("limit", limit)
-        if limit < 1:
-            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        _limited(limit)
         _ops._require_bool("tests", tests)
         return frozenset(follow or ())
 
@@ -748,6 +784,9 @@ class Code:
                     CodeFile(path=path, status="unchanged", language=source.language, source_version=version, **counts)
                 )
                 continue
+            for rel in fact["relations"]:
+                if rel["type"] in _LAPSING:
+                    rel["properties"].setdefault(_LAPSING[rel["type"]], None)
             try:
                 result = await self._c._apply_facts(
                     as_input(Extraction, fact, "facts"),

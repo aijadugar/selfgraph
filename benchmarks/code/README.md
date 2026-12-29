@@ -138,7 +138,8 @@ Maven and Gradle 9), the Scala 3.3.8 compiler with scip-java 0.10.4, scip-dotnet
 Composer 2.8.12, and scip-ruby 0.5.1, each in the image `corpus.json` pins. The
 Ruby indexes were built with the arm64 macOS build of scip-ruby 0.5.1, since its
 linux/amd64 image does not run under emulation on an arm64 host; the corpus
-entry still names the image.
+entry still names the image. The Go rows were measured again on 2026-12-27,
+with scip-go 0.2.10 built from source instead of its image.
 
 The outside repositories are those in `corpus.json`, chosen for varied styles: a
 web framework built from mixins and decorators (sanic), an async HTTP client and
@@ -165,9 +166,9 @@ developed against, so the outside rows are the fairer guide.
 | [zod](https://github.com/colinhacks/zod) `packages/zod/src` at `9758cb6` | checker | 333 | 7,811 | 100.0% | 98.1% | 94.3% | 92.5% |
 | [hono](https://github.com/honojs/hono) `src` at `717dc17` | checker | 314 | 7,823 | 100.0% | 91.5% | 95.1% | 93.2% |
 | [fp-ts](https://github.com/gcanti/fp-ts) `src` at `c0a6472` | checker | 123 | 2,367 | 100.0% | 80.6% | 99.8% | 99.8% |
-| [chi](https://github.com/go-chi/chi) at `c64ed7d` | scip-go | 90 | 1,252 | 100.0% | 100.0% | 99.0% | 99.4% |
+| [chi](https://github.com/go-chi/chi) at `c64ed7d` | scip-go | 90 | 1,390 | 100.0% | 100.0% | 98.6% | 99.0% |
 | [cobra](https://github.com/spf13/cobra) at `adbc881` | scip-go | 36 | 2,649 | 100.0% | 100.0% | 99.2% | 99.4% |
-| [mux](https://github.com/gorilla/mux) at `db9d1d0` | scip-go | 17 | 1,293 | 100.0% | 100.0% | 79.9% | 91.1% |
+| [mux](https://github.com/gorilla/mux) at `db9d1d0` | scip-go | 17 | 1,296 | 100.0% | 100.0% | 79.8% | 90.8% |
 | [bytes](https://github.com/tokio-rs/bytes) at `67edc2b` | rust-analyzer | 35 | 1,172 | 100.0% | 95.1% | 78.8% | 79.4% |
 | [serde_json](https://github.com/serde-rs/json) at `f51fa15` | rust-analyzer | 72 | 1,307 | 100.0% | 86.7% | 83.6% | 83.0% |
 | [semver](https://github.com/dtolnay/semver) at `280ebcb` | rust-analyzer | 19 | 423 | 100.0% | 100.0% | 50.8% | 67.5% |

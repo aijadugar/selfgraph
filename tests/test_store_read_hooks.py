@@ -110,6 +110,7 @@ def test_readiness_reports_a_store_that_refuses_full_scans_as_reachable():
     base = fresh_graph("hooks")
     ready = run(SelfGraph(_NoScans(base.store), namespace=base.namespace).readiness())
     assert (ready.ready, ready.reachable, ready.counts) == (True, True, None)
+    assert ready.tiers == base.tiers
     assert ready.error.startswith("the postgres store cannot list every entity")
 
 

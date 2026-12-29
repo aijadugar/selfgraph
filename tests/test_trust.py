@@ -149,7 +149,11 @@ def test_answerability_matches_names_on_whole_tokens_and_relations_near_the_name
     assert judge("Where does Smith work?")[0] == "answerable"
     assert judge("Where is Smith based?")[0] == "answerable"
     assert judge("Where is Smith based?", depth=1)[0] == "partial"
-    assert judge("who lives here") == ("partial", [("lives", "relation", ["LIVES_IN"]), ("here", "missing", [])])
+    assert judge("who lives here") == ("answerable", [("lives", "relation", ["LIVES_IN"])])
+    assert judge("who lives upstairs") == (
+        "partial",
+        [("lives", "relation", ["LIVES_IN"]), ("upstairs", "missing", [])],
+    )
 
 
 def test_check_answerable_matches_explicit_stopword_and_single_char_entity_names_and_aliases():
@@ -249,7 +253,7 @@ def test_check_answerable_finds_a_term_in_a_stored_property_value():
     apart = run(g.check_answerable("x", terms=["zeta", "south wing"]))
     assert apart.verdict == "uncertain"
     assert [m.model_dump() for m in apart.missing_information] == [
-        {"reason": "not_connected", "terms": ["zeta", "south wing"]}
+        {"reason": "not_connected", "terms": ["zeta", "south wing"], "suggestion": None}
     ]
     run(g.entities.update("person:ann-lee", properties={"badge": "Omega"}))
     assert run(g.check_answerable("x", terms=["zeta"])).verdict == "not_answerable"
@@ -289,6 +293,78 @@ def test_check_answerable_does_not_report_dates_in_a_question_as_missing():
         ("did Ann work on Apollo 11 in 1969", ["apollo", "11"]),
     ):
         assert run(g.check_answerable(question)).missing == missing, question
+
+
+def _berlin_graph() -> SelfGraph:
+    g = fresh_graph("trust")
+    people = [
+        {"name": "Ann", "type": "Person"},
+        {"name": "Bob", "type": "Person", "aliases": ["Robert"]},
+        {"name": "Acme", "type": "Company"},
+        {"name": "Berlin", "type": "City"},
+        {"name": "Still", "type": "Band"},
+    ]
+    relations = [
+        {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"},
+        {"from_entity": "person:bob", "type": "WORKS_AT", "to_entity": "company:acme"},
+        {"from_entity": "person:bob", "type": "LIVES_IN", "to_entity": "city:berlin"},
+    ]
+    run(g.insert.facts({"entities": people, "relations": relations}, schema_mode="off"))
+    return g
+
+
+def test_check_answerable_drops_function_words_that_spell_no_stored_name():
+    g = _berlin_graph()
+    for question, missing in (
+        ("Which people work at Acme?", []),
+        ("Did Ann ever work at Acme?", []),
+        ("Does each person work at Acme?", []),
+        ("Does Ann not work at Acme, or else Bob, and is she still there now, only then or before?", []),
+        ("Wer ist bei Acme?", []),
+        ("Où travaille Ann ?", ["travaille"]),
+        ("Did May join Acme?", ["may", "join"]),
+        ("Could May work at Acme, or may Ann?", ["may"]),
+    ):
+        assert run(g.check_answerable(question)).missing == missing, question
+    assert [(t.term, t.status) for t in run(g.check_answerable("who is still")).terms] == [("still", "entity")]
+
+
+def test_check_answerable_reports_hops_what_matched_and_a_close_name():
+    g = _berlin_graph()
+    direct = run(g.check_answerable("Does Ann work at Acme?"))
+    chain = run(g.check_answerable("Does Ann live in Berlin?"))
+    assert (direct.verdict, direct.hops, chain.verdict, chain.hops) == ("answerable", 1, "answerable", 3)
+    assert run(g.check_answerable("Where does Ann work?")).hops is None
+    report = run(g.check_answerable("Where does Robert work with Ann?"))
+    assert [(t.term, t.matched) for t in report.terms] == [("robert", "alias"), ("work", None), ("ann", "name")]
+    [info] = run(g.check_answerable("Where does Annn work?")).missing_information
+    assert (info.reason, info.terms, info.suggestion) == ("not_stored", ["annn"], "Ann")
+    [info] = run(g.check_answerable("Where does Ann sleep?")).missing_information
+    assert (info.reason, info.terms, info.suggestion) == ("not_stored", ["sleep"], None)
+
+
+def test_check_answerable_suggests_a_close_name_in_another_alphabet():
+    g = fresh_graph("trust")
+    for name in ("\u039c\u03b1\u03c1\u03b9\u03b1", "\u0418\u0432\u0430\u043d", "Bob"):
+        run(g.entities.create(name, "Person"))
+    asked = {
+        "\u03bc\u03b1\u03c1\u03b1": "\u039c\u03b1\u03c1\u03b9\u03b1",
+        "\u0438\u0432\u043e\u043d": "\u0418\u0432\u0430\u043d",
+        "Bobb": "Bob",
+        "BOBB": "Bob",
+    }
+    report = run(g.check_answerable("x", terms=list(asked)))
+    assert [(m.terms, m.suggestion) for m in report.missing_information] == [([t], name) for t, name in asked.items()]
+
+
+def test_check_answerable_matches_people_as_written_and_as_person():
+    asked = {"Employee": ["people"], "People": [], "Person": []}
+    verdicts = {}
+    for etype, synonyms in asked.items():
+        g = fresh_graph("trust", schema={"entities": [{"name": etype, "synonyms": synonyms}]})
+        run(g.entities.create("Ann", etype))
+        verdicts[etype] = run(g.check_answerable("Which people?")).verdict
+    assert verdicts == dict.fromkeys(asked, "answerable")
 
 
 def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
@@ -638,12 +714,21 @@ def test_readiness_lints_stored_facts_that_break_a_schema_added_later():
     assert [i.code for i in run(g.readiness()).lint] == ["unresolved_placeholder"]
 
 
+def test_readiness_reports_the_tiers_of_the_graph():
+    plain = fresh_graph("ready-tiers")
+    judged = fresh_graph("ready-tiers-llm", llm=Judge())
+    assert run(plain.readiness()).tiers == plain.tiers
+    assert plain.tiers["extraction"] in ("regex", "spacy")
+    assert run(judged.readiness()).tiers["extraction"] == "llm"
+
+
 def test_readiness_reports_an_unreachable_store():
     g = SelfGraph(Neo4jStore("bolt://127.0.0.1:1", auth=("neo4j", "x")))
     report = run(g.readiness())
     assert (report.ready, report.reachable, report.store) == (False, False, "Neo4jStore")
     assert (report.error_code, report.counts) == ("store_unreachable", None)
     assert "127.0.0.1:1" in report.error
+    assert report.tiers == g.tiers
     run(g.close())
 
 
@@ -912,6 +997,7 @@ def test_cli_surfaces(tmp_path, capsys):
     report = cli(g, ["check-answerable", "where", "does", "Ann", "work"], capsys)
     assert report["verdict"] == "answerable"
     assert cli(g, ["check-answerable", "x", "--term", "Ann", "--term", "churn"], capsys)["missing"] == ["churn"]
+    assert cli(g, ["check-answerable", "--term", "Ann"], capsys)["verdict"] == "answerable"
     marked = cli(g, ["relation", "certify", rel.id, "--by", "hr", "--note", "Seen."], capsys)
     assert (marked["certified_by"], marked["certifications"][0]["note"]) == ("hr", "Seen.")
     for flag, count in ((["--certified"], 1), (["--no-certified"], 0), ([], 1)):

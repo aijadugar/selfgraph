@@ -14,4 +14,4 @@ def test_unknown_test_store_name_fails_instead_of_falling_back_to_neo4j():
 def test_known_test_store_names_are_selected():
     assert [selected_store({"SELFGRAPH_TEST_STORE": f" {name.upper()} "}) for name in TEST_STORES] == list(TEST_STORES)
     assert selected_store({"SELFGRAPH_TEST_STORES": "sqlite,kuzu"}) == "sqlite"
-    assert selected_store({}) == "neo4j"
+    assert selected_store({}) == "sqlite"

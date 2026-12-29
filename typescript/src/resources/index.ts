@@ -1,4 +1,4 @@
-export type { CorrectOptions, GetOptions } from "./common.js";
+export type { CorrectOptions, GetOptions, PageOptions } from "./common.js";
 export {
   type DecisionCreateOptions,
   type DecisionListOptions,
@@ -17,7 +17,9 @@ export {
   type DedupeRelationsOptions,
   type DuplicateEntitiesOptions,
   Maintenance,
+  type MigrateAttributesOptions,
   type PruneOptions,
+  type RenameTypeOptions,
 } from "./maintenance.js";
 export {
   type PreferenceCreateOptions,

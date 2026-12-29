@@ -8,10 +8,11 @@ import {
   type RetrieveOptions,
   relationId,
   type Schema,
+  type SelfGraph,
   ValidationError,
 } from "../src/index.js";
 import { quoteCheck } from "../src/provenance.js";
-import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec } from "./helpers.js";
+import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, storeCalls } from "./helpers.js";
 
 const PEOPLE = [
   { type: "Person", name: "Ann" },
@@ -20,6 +21,27 @@ const PEOPLE = [
 ];
 const WORKS = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
 const ADVISES = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:globex" };
+
+const OWNS = { from_entity: "person:ann", type: "WORKS_ON", to_entity: "service:billing" };
+const owns = relationId(OWNS.from_entity, OWNS.type, OWNS.to_entity);
+const billing = (owner?: string | null, role?: string | null) => ({
+  entities: [
+    { type: "Service", name: "Billing", properties: owner ? { owner } : {} },
+    { type: "Person", name: "Ann" },
+  ],
+  relations: [{ ...OWNS, properties: role ? { role } : {} }],
+});
+const heldValues = async (g: SelfGraph, when: { as_of?: Date } = {}) => [
+  (await g.entities.get("service:billing", when))!.properties.owner,
+  (await g.relations.list(when)).items[0]!.properties.role,
+];
+const withdraw = async (g: SelfGraph, how: string) => {
+  if (how === "retire") return g.sources.retire("note");
+  if (how === "sync") return g.insert.sync({ note: "" });
+  return g.insert.text("Ann works on it.", { source_id: "note", replace_source: true, facts: billing() });
+};
+
+const WITHDRAWALS = ["replace", "retire", "sync"].flatMap((how) => ["nothing", "source", "hand"].map((b) => [how, b]));
 
 const JUDGE: LLMClient = {
   generate: async (args) => args.output.parse({ retired: [1] }),
@@ -374,6 +396,125 @@ function suite(spec: StoreSpec): void {
     expect((await g.search(secret)).hits).toEqual([]);
     expect((await g.retrieve(`Ann ${secret}`)).context).not.toContain(secret);
     expect(JSON.stringify(await g.diff("2000-01-01"))).not.toContain(secret);
+  });
+
+  it.each(WITHDRAWALS)("takes back the values only a source withdrawn by %s stated, over %s", async (how, before) => {
+    const g = open();
+    const was = before === "nothing" ? [undefined, undefined] : ["Bob", "dev"];
+    const wiki = before === "source" ? billing("Bob", "dev") : billing();
+    await g.insert.text("Ann works on Billing.", { source_id: "wiki", facts: wiki });
+    if (before === "hand") {
+      await g.entities.update("service:billing", { properties: { owner: "Bob" } });
+      await g.relations.update(owns, { set_properties: { role: "dev" } });
+    }
+    const note = { source_id: "note", facts: billing("Ann", "lead") };
+    await g.insert.text("Ann leads Billing and owns it.", note);
+    const stated = new Date();
+    await new Promise((done) => setTimeout(done, 5));
+    const result = await withdraw(g, how!);
+    expect(await heldValues(g)).toEqual(was);
+    expect(await heldValues(g, { as_of: stated })).toEqual(["Ann", "lead"]);
+    const versions = await g.relations.versions(owns);
+    expect(versions.filter((v) => v.is_current)).toHaveLength(1);
+    if ("entities" in result) {
+      expect(await heldValues(g, { as_of: result.created_at })).toEqual(was);
+      expect([result.entities[0]!.properties.owner, result.relations[0]!.properties.role]).toEqual(was);
+    }
+  });
+
+  it("leaves values others state or wrote since a withdrawn source", async () => {
+    const g = open();
+    await g.entities.create("Billing", "Service", { properties: { owner: "Ann" } });
+    await g.insert.text("Ann leads Billing.", { source_id: "note", facts: billing("Ann", "lead") });
+    await g.insert.text("Ann is the lead.", { source_id: "wiki", facts: billing(null, "lead") });
+    await withdraw(g, "retire");
+    expect(await heldValues(g)).toEqual(["Ann", "lead"]);
+    const next = { source_id: "note", replace_source: true, facts: billing("Cy", "boss") };
+    await g.insert.text("Cy owns Billing.", next);
+    await g.entities.update("service:billing", { properties: { owner: "Dee" } });
+    await g.relations.update(owns, { set_properties: { role: "chief" } });
+    await withdraw(g, "sync");
+    expect(await heldValues(g)).toEqual(["Dee", "chief"]);
+    await g.insert.text("Eve runs Billing.", { source_id: "note", facts: billing("Eve", "head") });
+    await withdraw(g, "retire");
+    expect(await heldValues(g)).toEqual(["Dee", "chief"]);
+  });
+
+  it("does not bring back what an earlier withdrawn source stated", async () => {
+    const g = open();
+    await g.insert.text("Ann works on Billing.", { source_id: "wiki", facts: billing() });
+    await g.insert.text("Bob owns Billing.", { source_id: "old", facts: billing("Bob", "dev") });
+    await g.insert.text("Cy owns Billing.", { source_id: "note", facts: billing("Cy", "ops") });
+    const next = { source_id: "note", replace_source: true, facts: billing("Ann", "lead") };
+    await g.insert.text("Ann owns it.", next);
+    await g.sources.retire("old");
+    expect(await heldValues(g)).toEqual(["Ann", "lead"]);
+    await withdraw(g, "retire");
+    expect(await heldValues(g)).toEqual([undefined, undefined]);
+  });
+
+  it.each(["wiki", "note", "hand"])(
+    "leaves the past and the scheduled start of a relation, first %s",
+    async (first) => {
+      const g = open();
+      for (const [i, source_id] of (first === "hand" ? ["wiki", "note"] : ["wiki", first, "note"]).entries()) {
+        const year = i === 2 ? 2099 : 2021;
+        const { entities, relations } = billing(null, source_id === "note" ? "lead" : null);
+        const facts = { entities, relations: [{ ...relations[0]!, event_time: `${year}-01-01` }] };
+        await g.insert.text(`${source_id} on Billing in ${year}.`, { source_id, facts });
+      }
+      if (first === "hand") await g.relations.update(owns, { remove_properties: ["role"], event_time: "2099-01-01" });
+      await g.sources.retire("note", { at: "2025-01-01" });
+      const reads = ["2024-01-01", "2025-02-01", null, "2099-02-01"].map((as_of) => g.relations.get(owns, { as_of }));
+      const found = await Promise.all(reads);
+      const held = first === "wiki" ? undefined : "lead";
+      expect(found.map((r) => r!.properties.role)).toEqual([held, undefined, undefined, undefined]);
+      const now = held ? 2025 : 2021;
+      expect(found.slice(1).map((r) => r!.event_time!.getUTCFullYear())).toEqual([now, now, 2099]);
+    },
+  );
+
+  it("takes a value that filled a placeholder back with its source", async () => {
+    const g = open();
+    const facts = { entities: [{ type: "Person", name: "Ann" }], relations: [OWNS] };
+    await g.insert.facts(facts, { placeholders: true });
+    await g.insert.text("Ann owns Billing.", { source_id: "note", facts: billing("Ann") });
+    await withdraw(g, "retire");
+    expect((await g.entities.get("service:billing"))!.properties).toEqual({});
+  });
+
+  it("keeps the values a withdrawn source gave a certified relation", async () => {
+    const g = open();
+    await g.insert.text("Ann works on Billing.", { source_id: "wiki", facts: billing() });
+    await g.insert.text("Ann leads Billing.", { source_id: "note", facts: billing(null, "lead") });
+    await g.relations.certify(owns, { by: "ops" });
+    const message = `relation ${owns} is certified, so it keeps property values source note no longer states`;
+    const { warnings } = await withdraw(g, "retire");
+    expect(warnings.map((w) => [w.code, w.message])).toEqual([["certified_kept", message]]);
+    const kept = (await g.relations.get(owns))!;
+    expect([kept.properties, kept.certified_by]).toEqual([{ role: "lead" }, "ops"]);
+  });
+
+  it("keeps the values of the entities a dropped item names in an incomplete version", async () => {
+    const name = "University of Texas MD Anderson Cancer Center";
+    const service = { type: "Service", name: "Billing" };
+    let reply: Record<string, unknown[]> = {
+      entities: [service, { type: "Organization", name }],
+      relations: [{ from_entity: "Billing", type: "USES", to_entity: name }],
+    };
+    const llm: LLMClient = {
+      generate: async ({ output }) => {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        return { [field!]: reply[field!] ?? [] } as never;
+      },
+    };
+    const g = open({ llm });
+    await g.insert.text("Ann leads Billing and owns it.", { source_id: "note", facts: billing("Ann", "lead") });
+    await g.insert.sync({ note: `Billing uses ${name}.` });
+    expect(await heldValues(g)).toEqual(["Ann", "lead"]);
+    reply = { entities: [service] };
+    await g.insert.sync({ note: "Billing." });
+    expect((await g.entities.get("service:billing"))!.properties).toEqual({});
   });
 
   it("keeps an entity entities.create made and drops the merges that moved the source", async () => {
@@ -777,6 +918,29 @@ function suite(spec: StoreSpec): void {
       const result = await g.insert.facts({ decisions: [{ ...stated, status }] }, { source_id });
       expect([result.warnings, result.decisions[0]!.status]).toEqual([[], status]);
     }
+  });
+
+  it("reads a page of sources together as it reads each source alone", async () => {
+    const counts: number[] = [];
+    for (const size of [4, 16]) {
+      const g = open();
+      for (let i = 0; i < size; i++) {
+        const to_entity = i % 2 ? "company:acme" : "company:globex";
+        const relations = [{ from_entity: "person:ann", type: "WORKS_AT", to_entity }];
+        await g.insert.facts({ entities: PEOPLE, relations }, { source_id: `s${i}` });
+      }
+      const facts = { entities: PEOPLE };
+      await g.insert.text("Ann works at Acme.", { source_id: "s0", facts, replace_source: true });
+      await g.sources.retire("s1");
+      let items: Awaited<ReturnType<typeof g.sources.list>>["items"] = [];
+      const read = async () => {
+        ({ items } = await g.sources.list());
+      };
+      counts.push((await storeCalls(g, read)).length);
+      expect(items).toHaveLength(size);
+      for (const source of items) expect(source).toEqual(await g.sources.get(source.source_id));
+    }
+    expect(counts[0]).toBe(counts[1]);
   });
 
   it.runIf(!spec.transactional)(

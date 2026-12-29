@@ -77,6 +77,28 @@ async function cli(argv: string[]): Promise<[number, string]> {
   }
 }
 
+it("masks a secret after long text in linear time", () => {
+  for (const part of [
+    "key-a",
+    "sk.eyJ",
+    "dp.st.",
+    "MTAx.",
+    "&sig=%",
+    "secret_",
+    '"auth":"aaaa',
+    '"auth"\n:\n"a',
+    "?sig=a",
+    "Authorization: Token a",
+  ]) {
+    for (const text of [part.repeat(40_000 / part.length), `${part}${"a".repeat(40_000)}!`]) {
+      const started = performance.now();
+      const [masked] = redactor(true)!.mask(`${text} GOCSPX-FAKEfakeFAKEfake0000`);
+      expect(performance.now() - started, part).toBeLessThan(5000);
+      expect(masked.endsWith(" [redacted]"), part).toBe(true);
+    }
+  }
+});
+
 it("masks the shared cases the Python SDK masks, with the same pattern list", () => {
   expect(PATTERNS.map((p) => [...p])).toEqual(SHARED.patterns);
   for (const c of SHARED.cases) {

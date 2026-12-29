@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -207,12 +208,87 @@ def test_relation_endpoints_are_immutable():
 def test_missing_relation_endpoints_are_named():
     g = fresh_graph("q4")
     run(g.insert.facts({"entities": [{"type": "T", "name": "A"}]}))
-    with pytest.raises(ValidationError, match=r"^relation endpoint not found \(to='t:zz'\);"):
+    with pytest.raises(ValidationError, match=r"^unknown references \(relations\[0\]\.to_entity='t:zz'\);"):
         run(g.insert.facts({"relations": [{"from_entity": "t:a", "type": "R", "to_entity": "t:zz"}]}))
-    with pytest.raises(ValidationError, match=r"^relation endpoints not found \(from='t:y', to='t:zz'\);"):
-        run(g.insert.facts({"relations": [{"from_entity": "t:y", "type": "R", "to_entity": "t:zz"}]}))
     with pytest.raises(ValidationError, match=r"^relation endpoint not found \(from='t:y'\);"):
         run(g.relations.create("t:y", "R", "t:a"))
+
+
+def test_unknown_references_name_every_row_and_placeholders():
+    g = fresh_graph("refs")
+    run(g.insert.facts({"entities": [{"type": "T", "name": "A"}]}))
+    facts = {
+        "relations": [
+            {"from_entity": "t:a", "type": "R", "to_entity": "t:a"},
+            {"from_entity": "t:y", "type": "R", "to_entity": "t:zz"},
+        ],
+        "preferences": [{"subject_entity": "t:p", "key": "k", "value_entity": "t:a"}],
+        "decisions": [
+            {"title": "D", "actor_entity": "t:a", "steps": ["relation:ghost"], "alternative_entities": ["t:q"]}
+        ],
+    }
+    with pytest.raises(ValidationError) as raised:
+        run(g.insert.facts(facts))
+    assert raised.value.code == "unknown_reference"
+    assert str(raised.value) == (
+        "unknown references (relations[1].from_entity='t:y', relations[1].to_entity='t:zz', "
+        "preferences[0].subject_entity='t:p', decisions[0].steps[0]='relation:ghost', "
+        "decisions[0].alternative_entities[0]='t:q'); entity references must be entity ids ('type:name') or "
+        "{type, name} objects naming an entity in these facts or already in the graph, and placeholders stores a "
+        "placeholder for each missing entity instead"
+    )
+    many = [{"from_entity": "t:a", "type": "R", "to_entity": f"t:m{i}"} for i in range(25)]
+    with pytest.raises(ValidationError, match=r"relations\[19\]\.to_entity='t:m19', and 5 more\); "):
+        run(g.insert.facts({"relations": many}))
+
+
+def test_replace_source_retires_what_only_earlier_facts_of_the_source_stated():
+    g = fresh_graph("facts-replace")
+    people = [{"type": "Person", "name": n} for n in ("Ann", "Bob", "Cy")]
+    old = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:bob"}
+    new = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:cy"}
+    first = run(g.insert.facts({"entities": people, "relations": [old]}, source_id="crm")).relations[0].id
+    seen = []
+    res = run(
+        g.insert.facts(
+            {"entities": people, "relations": [new]},
+            source_id="crm",
+            replace_source=True,
+            progress=lambda done, total: seen.append((done, total)),
+        )
+    )
+    assert res.source_diff is not None and res.source_diff.retired == [first]
+    assert res.source_diff.added == [res.relations[0].id] and res.source_diff.kept == []
+    assert [r.id for r in run(g.relations.list()).items] == [res.relations[0].id]
+    assert seen == [(3, 4), (4, 4), (4, 4), (4, 4)]
+    again = run(g.insert.facts({"entities": people, "relations": [new]}, source_id="crm", replace_source=True))
+    assert again.source_diff is not None and again.source_diff.kept == [res.relations[0].id]
+    back = run(g.insert.facts({"entities": people, "relations": [old]}, source_id="crm", replace_source=True))
+    assert (back.source_diff.added, back.source_diff.retired) == ([first], [res.relations[0].id])
+    for source in ("crm", "wiki"):
+        run(g.insert.facts({"entities": people, "relations": [old]}, source_id=source, replace_source=True))
+    for source, count in (("crm", 1), ("wiki", 0)):
+        run(g.insert.facts({"entities": people}, source_id=source, replace_source=True))
+        assert [r.source_count for r in run(g.relations.list()).items] == [1] * count
+    for facts in ([old], [new], [old]):
+        run(g.insert.facts({"entities": people, "relations": facts}, source_id="crm"))
+    assert [r.source_count for r in run(g.relations.list()).items] == [1, 1]
+    run(g.sources.retire("crm"))
+    assert run(g.relations.list()).items == []
+    rich = {**old, "properties": {"n": 1.0, "é": [1.5, {"b": True}]}, "event_time": "2024-01-02T03:04:05.5+02:00"}
+    rich["evidence"] = [{"quote": "Ann “knows” Bob", "confidence": 1.0, "start_offset": 0, "end_offset": 15}]
+    pref = {"subject_entity": "person:ann", "key": "editor", "value_entity": "person:cy", "strength": 1.0}
+    more = {"preferences": [pref], "decisions": [{"title": "Pick", "actor_entity": "person:ann", "status": "active"}]}
+    for flip in (1, -1):
+        facts = {"entities": people[::flip], "relations": [rich, new][::flip], **more}
+        assert (
+            run(g.insert.facts(facts, source_id="crm", replace_source=True)).source_version
+            == "sv:c6158504218bd0bdd9e7161e"
+        )
+    with pytest.raises(ValidationError, match="replace_source needs a source_id"):
+        run(g.insert.facts({"entities": people}, replace_source=True))
+    with pytest.raises(ValidationError, match="progress must be a function, got number"):
+        run(g.insert.facts({"entities": people}, progress=3))
 
 
 def test_1317_endpoints_given_by_type_and_name_resolve_like_entities_in_the_facts():
@@ -240,7 +316,7 @@ def test_1317_endpoints_given_by_type_and_name_resolve_like_entities_in_the_fact
     assert run(g.insert.facts({"relations": [stored]})).relations[0].from_entity == "person:ann"
     missing = {**stored, "from_entity": {"type": "Person", "name": "Zed"}}
     with pytest.raises(
-        ValidationError, match=r"^relation endpoint not found \(from='person:zed'\); .* or \{type, name\}"
+        ValidationError, match=r"^unknown references \(relations\[0\]\.from_entity='person:zed'\); .* or \{type, name\}"
     ):
         run(g.insert.facts({"relations": [missing]}))
     run(g.close())
@@ -613,3 +689,34 @@ def test_entity_content_error_locates_the_batch_entry():
     assert str(caught.value) == (
         "entity name cannot contain control or surrogate characters (type='Person', name='B\\x07" + "x" * 38 + "...')"
     )
+
+
+def test_a_large_insert_lets_other_tasks_run_between_entities(monkeypatch):
+    from selfgraph import _ops
+
+    monkeypatch.setattr(_ops, "_TURN", 0, raising=False)
+    g = fresh_graph("turns")
+    facts = {"entities": [{"type": "Person", "name": f"P {i}"} for i in range(50)]}
+    turns, seen = [0], []
+    check = _ops._validate_entity_identity
+
+    def counted(*args):
+        """Note how often the other task ran, then check. @return (None): nothing."""
+        seen.append(turns[0])
+        return check(*args)
+
+    monkeypatch.setattr(_ops, "_validate_entity_identity", counted)
+
+    async def body():
+        async def other():
+            while True:
+                await asyncio.sleep(0)
+                turns[0] += 1
+
+        task = asyncio.create_task(other())
+        await asyncio.sleep(0)
+        await g.insert.facts(facts)
+        task.cancel()
+
+    run(body())
+    assert len(set(seen)) > len(facts["entities"])

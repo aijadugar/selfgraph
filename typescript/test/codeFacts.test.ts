@@ -78,8 +78,8 @@ it("deduplicates call sites and keeps line or lines on relations", async () => {
     ["file:m.py", "CONTAINS", "class:m.py:k", { line: 3 }],
     ["class:m.py:k", "CONTAINS", "method:m.py:k.m", { line: 4 }],
     ["file:m.py", "USES_MODULE", "module:python:os", { lines: [1, 2] }],
-    ["method:m.py:k.m", "CALL_SITE", "callsite:m.py:go", { lines: [5, 6] }],
-    ["file:m.py", "CALL_SITE", "callsite:m.py:go", { lines: [7] }],
+    ["method:m.py:k.m", "CALL_SITE", "callsite:m.py:go", { lines: [5, 6], unresolved: 3 }],
+    ["file:m.py", "CALL_SITE", "callsite:m.py:go", { lines: [7], unresolved: 1 }],
   ]);
   expect(facts.relations[3]!.evidence).toHaveLength(3);
   expect(facts.entities[2]!.aliases).toEqual(["m"]);

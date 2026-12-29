@@ -27,16 +27,23 @@ const WS_CHAR = new RegExp(`^[${PY_WS_CLASS}]$`, "u");
 const AS_SPACE = /[\u0085\ufeff]/g;
 const REPLACED = /^(?:\ufffd|[\ud800-\udfff])$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/s;
-const CLOSING = /(?:^|[ \t]+)#+$/;
 const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const LIST = /^( {0,3})(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/;
+const CODE_SPAN = /\0|(`+)(.+?)\1/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: a heading holds no NUL of its own once its code is hidden
+const CODE_MARK = /\0([0-9]+)\0/g;
+const LINK = /!?\[([^\]]*)\]\([^)]*\)/g;
+const STARS = /(\*{1,3})(?=\S)(.+?)(?<=\S)\1/g;
+const UNDERSCORES = /(?<![A-Za-z0-9])(_{1,3})(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9])/g;
+const RUN = /([A-Za-z]+)|([0-9]+)|([\x80-\u{10ffff}]+)|(\n)|[!-/:-@[-`{-~]+/gu;
 
 let encoder: Encoder | null | undefined;
 let loading: Promise<void> | null = null;
 
 export interface Tokenizer {
   countTokens: typeof countTokens;
+  contextTokens: typeof contextTokens;
   chunkText: typeof chunkText;
   /** False when counts and chunks use the character estimate in place of a tokenizer. */
   exact: boolean;
@@ -179,7 +186,7 @@ export async function loadTokenizer(): Promise<Tokenizer> {
     );
     await loading;
   }
-  return { countTokens, chunkText, exact: Boolean(encoder) };
+  return { countTokens, contextTokens, chunkText, exact: Boolean(encoder) };
 }
 
 /**
@@ -212,6 +219,39 @@ function encode(enc: Encoder, text: string): number[] {
 export function countTokens(text: string): number {
   if (!encoder) return Math.max(1, Math.floor(cpLen(text) / CHARS_PER_TOKEN));
   return encode(encoder, text).length;
+}
+
+/**
+ * Count tokens with the tokenizer when loaded, else by estimateTokens, as retrieve's budget counts them.
+ *
+ * @param text (string): the text to measure.
+ * @return (number): the token count, 0 for empty text.
+ */
+export function contextTokens(text: string): number {
+  return encoder ? encode(encoder, text).length : estimateTokens(text);
+}
+
+/**
+ * Estimate tokens per run of text so the count stays above the tokenizer's on most text: a run of ASCII letters counts one token per 4 letters, digits one per 3, punctuation one per 2, a newline one, and other characters one per 2 UTF-8 bytes, an emoji 3.
+ *
+ * @param text (string): the text to measure.
+ * @return (number): the estimate, 0 for empty text.
+ */
+export function estimateTokens(text: string): number {
+  let total = 0;
+  for (const [run, letters, digits, wide, newline] of text.matchAll(RUN)) {
+    if (letters) total += Math.ceil(letters.length / 4);
+    else if (digits) total += Math.ceil(digits.length / 3);
+    else if (wide) {
+      let units = 0;
+      for (const c of wide) {
+        const cp = c.codePointAt(0)!;
+        units += cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 6;
+      }
+      total += Math.ceil(units / 2);
+    } else total += newline ? 1 : Math.ceil(run.length / 2);
+  }
+  return total;
 }
 
 /**
@@ -300,6 +340,41 @@ export function chunkBy(text: string, chunking: Chunking, given: [number, number
 }
 
 /**
+ * Drop the closing `#` marks of a heading, which count only alone or after a space or tab.
+ *
+ * @param title (string): the heading text.
+ * @return (string): the text without them.
+ */
+function withoutClosing(title: string): string {
+  let end = title.length;
+  while (title[end - 1] === "#") end--;
+  return end === 0 || " \t".includes(title[end - 1]!) ? title.slice(0, end) : title;
+}
+
+const MAX_PLAIN_TITLE = 1000;
+
+/**
+ * Drop the inline markup of a heading: emphasis keeps its words, a link or image its text, a code span its code.
+ *
+ * @param title (string): the heading text.
+ * @return (string): the text without markup, or the text unchanged when it is over 1000 characters.
+ */
+function plainTitle(title: string): string {
+  if (cpLen(title) > MAX_PLAIN_TITLE) return title;
+  const code: string[] = [];
+  const hidden = title.replace(CODE_SPAN, (span: string, _marks, inner?: string) => {
+    code.push(inner ?? span);
+    return `\0${code.length - 1}\0`;
+  });
+  let text = hidden.replace(LINK, "$1");
+  for (let plain = ""; ; text = plain) {
+    plain = text.replace(STARS, "$2").replace(UNDERSCORES, "$2");
+    if (plain === text) break;
+  }
+  return text.replace(CODE_MARK, (_mark, at: string) => code[Number(at)]!);
+}
+
+/**
  * Split markdown on ATX headings outside front matter and fenced code into bounded section windows, with code-point offsets.
  *
  * @param text (string): the markdown to split.
@@ -330,7 +405,7 @@ export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
     } else if (heading) {
       const level = (heading[1] as string).length;
       path = path.filter(([depth]) => depth < level);
-      path.push([level, (heading[2] ?? "").replace(CLOSING, "").replace(/^[ \t]+|[ \t]+$/g, "")]);
+      path.push([level, plainTitle(pyStrip(withoutClosing(heading[2] ?? ""), " \t"))]);
       const names = path.map(([, title]) => title).filter((title) => title);
       sections.push([offset, offset + length, names.join(" > ")]);
     } else if (number && row.includes("|") && row.includes("-")) {
@@ -658,7 +733,7 @@ function markdownWindows(text: string, size: number, overlap: number, table = fa
 }
 
 /** Find the first boundary at or beyond an offset. @param values (number[]): boundaries. @param target (number): offset. @return (number): index. */
-function lowerBound(values: number[], target: number): number {
+export function lowerBound(values: number[], target: number): number {
   let low = 0;
   let high = values.length;
   while (low < high) {

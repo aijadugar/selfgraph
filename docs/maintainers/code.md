@@ -16,7 +16,9 @@ A run has the same steps in both SDKs:
    `parse.ts`) into a `ProjectModel` (`_model.py`, `model.ts`): per file its
    declarations with their parent and owner type, its module references, its
    call sites with the callee as written and the caller, and the scopes and
-   bindings its resolution queries capture. Python parses in a thread pool of up
+   bindings its resolution queries capture. The walk also collects each root's
+   project files, which `_projects.py` and `projects.ts` turn into the paths a
+   package name or alias stands for. Python parses in a thread pool of up
    to four workers.
 2. Give every file, declaration, module, and call site its id (`assign_ids` in
    `_facts.py`, `facts.ts`).
@@ -54,6 +56,7 @@ The rest of the entry is data:
 | `implicit`, `implicit_fields` | Whether a call without a receiver reaches the class's members, and a bare name its fields |
 | `private_class_scope` | Whether methods see class-level names |
 | `package`, `package_vars` | The package scope, and whether it shares top-level variables |
+| `structural` | That types satisfy interfaces by their methods, compared in `_go.py` and `go.ts`, with the predeclared types and the system and machine names Go reads in file names |
 | `traits` | Whether generic bounds and impls type receivers |
 | `shadows` | Whether a `let` shadows an earlier one |
 | `overloads` | Whether argument counts pick overloads |
@@ -70,8 +73,10 @@ These sit outside `resolve`:
 | Key | Says |
 |-----|------|
 | `arguments` | The argument list and trailing lambda nodes a call counts |
+| `within`, on a declaration entry | The parent node types a node must have, nearest first, to declare something |
 | `prefix`, on a call entry | The unary node a callee unwraps |
 | `stubs` | The decorators that mark a signature-only declaration |
+| `exports` | What [counts as exported](../code.md#what-counts-as-exported), as patterns: `entry` for names the language runs itself, `names` for exported names, `upper` for names that start with an uppercase letter, `needs` and `hides` for modifiers that export or hide, and `local` for ones that hide a function outside a type. `list` names a Python-style export list, and `statements` reads JavaScript export statements. Without it everything is exported |
 | `branches` | Keep only the first branch of each `#if` block |
 
 The top-level `tests` entry holds the path pattern, and the declaration name

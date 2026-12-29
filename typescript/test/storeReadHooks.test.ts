@@ -221,6 +221,7 @@ function suite(spec: StoreSpec): void {
     });
     const ready = await new SelfGraph(noScans, { namespace: base.namespace }).readiness();
     expect([ready.ready, ready.reachable, ready.counts]).toEqual([true, true, null]);
+    expect(ready.tiers).toEqual(base.tiers);
     expect(ready.error?.startsWith("the postgres store cannot list every entity")).toBe(true);
   });
 }

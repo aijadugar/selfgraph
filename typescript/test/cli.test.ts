@@ -11,6 +11,8 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -19,13 +21,14 @@ import { devNull } from "node:os";
 import { join } from "node:path";
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { buildParser, main } from "../src/cli.js";
+import { buildParser, jsonlBatches, main } from "../src/cli.js";
 import { buildGraph, SelfGraph } from "../src/client.js";
 import { surfaceHint, ValidationError, WARNING_HINTS } from "../src/errors.js";
 import { setLogger } from "../src/internal/log.js";
 import { pyRepr } from "../src/internal/py.js";
 import { checkLlmConfig } from "../src/llm/index.js";
 import type { Page } from "../src/models.js";
+import { summary } from "../src/output.js";
 import {
   bindParams,
   buildLlm,
@@ -152,6 +155,32 @@ describe("built CLI against Kuzu", () => {
     expect([out.merges[0]!.reason, out.entities[0]!.id]).toEqual(["manual", "company:acme"]);
   });
 
+  it("previews entity merge and entity retype with --dry-run and keeps a merge note and actor", () => {
+    const ns = ["--namespace", "cli_merge_dry"];
+    const facts = JSON.stringify({
+      entities: [
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Acme Widgets" },
+      ],
+    });
+    expect(cli([...kuzu, ...ns, "insert", "facts", "-", "--resolver", "exact"], { input: facts }).code).toBe(0);
+    const merge = [...kuzu, ...ns, "entity", "merge", "company:acme", "company:acme-widgets"];
+    const plan = cli([...merge, "--dry-run"]).out as { merges: Array<{ id: string }> };
+    const retype = cli([...kuzu, ...ns, "entity", "retype", "company:acme-widgets", "Firm", "--dry-run"]).out as {
+      entity: { id: string };
+      new_ids: Record<string, string>;
+    };
+    expect([retype.entity.id, retype.new_ids]).toEqual(["firm:acme-widgets", {}]);
+    const done = cli([...merge, "--note", "dup", "--actor", "ops"]).out as {
+      merges: Array<{ id: string; note: string; actor: string }>;
+    };
+    expect([done.merges[0]!.id, done.merges[0]!.note, done.merges[0]!.actor]).toEqual([
+      plan.merges[0]!.id,
+      "dup",
+      "ops",
+    ]);
+  });
+
   it("lists the namespaces that hold data, with counts and the active one", () => {
     seed(["--namespace", "cli_ns_a"], "Ann", "Bob");
     seed(["--namespace", "cli_ns_b"], "Cy");
@@ -159,9 +188,10 @@ describe("built CLI against Kuzu", () => {
     expect(listed.code).toBe(0);
     const out = listed.out as { active: string; namespaces: { namespace: string }[] };
     expect(out.active).toBe("cli_ns_new");
+    const none = { relation_history: 0, preferences: 0, preference_history: 0, decisions: 0, sources: 0, passages: 0 };
     expect(out.namespaces.filter((n) => n.namespace.startsWith("cli_ns_"))).toEqual([
-      { namespace: "cli_ns_a", entities: 2, relations: 0 },
-      { namespace: "cli_ns_b", entities: 1, relations: 0 },
+      { namespace: "cli_ns_a", entities: 2, relations: 0, ...none },
+      { namespace: "cli_ns_b", entities: 1, relations: 0, ...none },
     ]);
   });
 
@@ -184,6 +214,60 @@ describe("built CLI against Kuzu", () => {
       { id: "person:jane-doe", placeholder: true },
     ]);
     expect((cli([...kuzu, ...ns, "entity", "list"]).out as { items: unknown[] }).items).toHaveLength(2);
+  });
+
+  it("reads JSONL facts in batches", () => {
+    const ns = [...kuzu, "--namespace", "cli_jsonl"];
+    const path = join(dir, "facts.jsonl");
+    const rel = { from_entity: "person:ann", type: "KNOWS", to_entity: "person:bob" };
+    const rows = [
+      { entities: [{ type: "Person", name: "Ann" }] },
+      { entities: [{ type: "Person", name: "Bob" }] },
+      { relations: [rel] },
+    ];
+    writeFileSync(path, `${JSON.stringify(rows[0])}\n${JSON.stringify(rows[1])}\n\n${JSON.stringify(rows[2])}\n`);
+    const out = cli([...ns, "insert", "facts", path, "--jsonl", "--batch-size", "2", "--source-id", "crm"]);
+    expect([out.code, (out.out as { status: string }).status]).toEqual([0, "created"]);
+    const result = out.out as {
+      entities: { id: string }[];
+      relations: unknown[];
+      outcomes: Record<string, Record<string, number>>;
+    };
+    expect(result.entities.map((e) => e.id)).toEqual(["person:ann", "person:bob"]);
+    expect([result.relations.length, result.outcomes.entities!.created]).toEqual([1, 2]);
+    expect(summary(result)).toContain("entities: 2 created\nrelations: 1 created");
+    writeFileSync(path, JSON.stringify({ relations: [{ ...rel, to_entity: "person:zed" }] }));
+    const failed = cli([...ns, "insert", "facts", path, "--jsonl"]);
+    expect(failed.code).toBe(2);
+    expect(failed.err).toContain(`no line of ${pyRepr(path)} was written`);
+    expect(failed.err).toContain("unknown references");
+    const names = ["Cy\u2028D", "Dee", "Eve"].map((name) => JSON.stringify({ entities: [{ type: "Person", name }] }));
+    for (const bad of ["{nope", '{"entities": 1}', '{"entities": [{"type": 1}]}', '"\xff"']) {
+      writeFileSync(path, Buffer.concat([Buffer.from([...names, ""].join("\n")), Buffer.from(bad, "latin1")]));
+      const stopped = cli([...ns, "insert", "facts", path, "--jsonl", "--batch-size", "2"]);
+      expect(stopped.code).toBe(2);
+      expect(stopped.err).toContain(`lines 1-2 of ${pyRepr(path)} were written, but none after them`);
+    }
+    const both = cli([...ns, "insert", "facts", path, "--jsonl", "--replace-source", "--source-id", "s"]);
+    expect(both.err).toContain("--replace-source cannot be used with --jsonl");
+  });
+
+  it.skipIf(process.platform !== "linux")("closes a JSONL file that a failed batch stops reading", async () => {
+    const path = join(dir, "large.jsonl");
+    writeFileSync(path, `${JSON.stringify({ entities: [{ type: "Person", name: "Ann" }] })}\n`.repeat(20_000));
+    const held = () =>
+      readdirSync("/proc/self/fd").filter((fd) => {
+        try {
+          return readlinkSync(`/proc/self/fd/${fd}`) === realpathSync(path);
+        } catch {
+          return false;
+        }
+      }).length;
+    const batches = jsonlBatches(path, 1);
+    await batches.next();
+    expect(held()).toBe(1);
+    await batches.return(undefined);
+    await expect.poll(held).toBe(0);
   });
 
   it("reports a non-UTF-8 input file with a coded error", () => {
@@ -272,15 +356,13 @@ describe("built CLI against Kuzu", () => {
     expect(summary.out).toContain("+ entity t:ann");
     expect(summary.out).not.toContain("not visible");
     expect(summary.err).toContain(
-      "note: Entity edits are not visible.\nnote: Event time corrections are not visible.\n",
+      "note: Entity edits other than property changes are not visible.\nnote: Event time corrections are not visible.\n",
     );
     expect(summary.out).toContain(`* certified relation ${rel.id} revision 1`);
     expect(summary.out).toContain(`+ preference ${pref.id} revision 1: t:ann tool -> t:anvil`);
     expect(summary.out).toContain(`+ decision ${decision.id}: Pick a tool`);
     expect(summary.out).toContain(
-      "2 entities created, 1 relations added, 0 revised, 0 retired, 1 certified, 0 uncertified, " +
-        "1 preferences added, 0 revised, 0 retired, 1 decisions created, 0 updated, 0 merges, 0 unmerges, " +
-        "0 source versions added",
+      "2 entities created, 1 relations added, 1 relations certified, 1 preferences added, 1 decisions created",
     );
     const json = cli([...args, "--json"]);
     expect(json.code).toBe(0);
@@ -289,7 +371,10 @@ describe("built CLI against Kuzu", () => {
       relations_certified: [{ id: rel.id }],
       preferences_added: [{ id: pref.id }],
       decisions_created: [{ id: decision.id }],
-      limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
+      limitations: [
+        "Entity edits other than property changes are not visible.",
+        "Event time corrections are not visible.",
+      ],
     });
     const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
@@ -373,6 +458,21 @@ describe("built CLI against Kuzu", () => {
     }
   });
 
+  it("prints property changes, entity edits, and only nonzero counts in the diff summary", () => {
+    const ns = ["--namespace", "cli_diff_changes"];
+    seed(ns, "Ann", "Anvil");
+    const since = new Date().toISOString();
+    const rel = cli([...kuzu, ...ns, "relation", "create", "t:ann", "USES", "t:anvil", "--prop", "role=dev"]).out as {
+      id: string;
+    };
+    cli([...kuzu, ...ns, "relation", "update", rel.id, "--set", "role=lead"]);
+    cli([...kuzu, ...ns, "entity", "update", "t:anvil", "--prop", "size=10"]);
+    const lines = (cli([...kuzu, ...ns, "diff", "--since", since]).out as string).trimEnd().split("\n");
+    expect(lines).toContain("~ entity t:anvil: size null -> 10");
+    expect(lines).toContain(`~ relation ${rel.id} revision 2: t:ann -[USES]-> t:anvil: role "dev" -> "lead"`);
+    expect(lines.at(-1)).toBe("1 entities updated, 1 relations added, 1 relations revised");
+  });
+
   it("prints a preference retired by its opposite stance in the diff summary", () => {
     const ns = ["--namespace", "cli_diff_pref_retired"];
     seed(ns, "Jane", "Postgres");
@@ -382,7 +482,7 @@ describe("built CLI against Kuzu", () => {
     const summary = cli([...kuzu, ...ns, "diff", "--since", "1900-01-01", "--until", "2100-01-01"]);
     expect(summary.code).toBe(0);
     expect(summary.out).toContain(`- preference ${old.id}: t:jane database -> t:postgres invalidated_by=${now.id}`);
-    expect(summary.out).toContain("2 preferences added, 0 revised, 1 retired, ");
+    expect(summary.out).toContain("2 preferences added, 1 preferences retired");
   });
 
   it("reports an export filesystem error with a code, a field, and no traceback", () => {
@@ -726,6 +826,30 @@ describe("built CLI against Kuzu", () => {
     expect(buildLlm(settings)?.concurrency).toBe(count);
   });
 
+  it("reads the llm_max_retries and llm_requests_per_minute settings", () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      llm_model: "openai/m",
+      llm_max_retries: "0",
+      llm_requests_per_minute: " 30 ",
+    };
+    expect(() => checkSettings(settings)).not.toThrow();
+    expect([buildLlm(settings)?.max_retries, buildLlm(settings)?.requests_per_minute]).toEqual([0, 30]);
+    expect(buildLlm({ ...DEFAULT_SETTINGS, llm_model: "openai/m" })?.max_retries).toBe(3);
+    for (const [name, value, kind] of [
+      ["llm_max_retries", "-1", "non-negative"],
+      ["llm_requests_per_minute", "0", "positive"],
+    ] as const) {
+      expect(() => checkSettings({ ...DEFAULT_SETTINGS, [name]: value })).toThrow(
+        expect.objectContaining({
+          message: `${name} must be a ${kind} integer, got ${pyRepr(value)}`,
+          code: "invalid_setting",
+          field: name,
+        }),
+      );
+    }
+  });
+
   it.each([
     ...[
       "1_0",
@@ -869,7 +993,8 @@ describe("built CLI against Kuzu", () => {
   });
 
   it("reports unknown flags, missing arguments, and unknown commands with the Python CLI's coded error", () => {
-    const actions = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update";
+    const actions =
+      "create, delete, delete-many, evidence, find, get, list, merge, merges, retype, unmerge, update, update-many";
     for (const [args, message, command, field] of [
       [
         ["relation", "list", "--from-entity", "person:ann"],
@@ -882,7 +1007,7 @@ describe("built CLI against Kuzu", () => {
       [["entity", "create"], "the following arguments are required: --name, --type", "entity create"],
       [["entity", "get", "--bogus"], "the following arguments are required: id", "entity get"],
       [["relation", "certify"], "the following arguments are required: id, --by", "relation certify"],
-      [["check-answerable"], "the following arguments are required: question", "check-answerable"],
+      [["check-answerable"], "question must be a non-empty string", "check-answerable"],
       [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
@@ -1058,6 +1183,28 @@ describe("built CLI against Kuzu", () => {
     const bad = cli([...kuzu, ...ns, "entity", "find", "ann", "--limit", "0"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toContain("limit must be >= 1, got 0");
+  });
+
+  it("updates and deletes several entities and relations with update-many and delete-many", () => {
+    const ns = [...kuzu, "--namespace", "cli_bulk"];
+    cli([...ns, "entity", "create", "--name", "A", "--type", "T"]);
+    cli([...ns, "entity", "create", "--name", "B", "--type", "T"]);
+    cli([...ns, "relation", "create", "t:a", "KNOWS", "t:b", "--id", "relation:ab"]);
+    const updates = JSON.stringify([
+      { id: "t:a", aliases: ["Ay"] },
+      { id: "t:b", aliases: ["Bee"] },
+    ]);
+    const updated = cli([...ns, "entity", "update-many", "-"], { input: updates }).out as Array<{ aliases: string[] }>;
+    expect(updated.map((e) => e.aliases)).toEqual([["Ay"], ["Bee"]]);
+    const rel = JSON.stringify([{ id: "relation:ab", set_properties: { since: 2020 } }]);
+    const relations = cli([...ns, "relation", "update-many", "-"], { input: rel }).out as Array<{
+      properties: Record<string, unknown>;
+    }>;
+    expect(relations[0]!.properties.since).toBe(2020);
+    const gone = cli([...ns, "relation", "delete-many", "relation:ab", "relation:zz"]).out as Record<string, number>;
+    expect(gone.deleted_relation_versions).toBe(2);
+    const left = cli([...ns, "entity", "delete-many", "t:a", "t:b", "t:zz"]).out as Record<string, number>;
+    expect(left.deleted_entities).toBe(2);
   });
 
   it("plans maintenance unless --apply, and decays relevance", () => {

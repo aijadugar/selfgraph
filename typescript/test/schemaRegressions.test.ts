@@ -5,6 +5,7 @@ import { entityId, normalizeRelType } from "../src/ids.js";
 import { fromTables, KuzuStore, SelfGraph, ValidationError } from "../src/index.js";
 import { parseOrThrow } from "../src/models.js";
 import { Schema } from "../src/schema.js";
+import { IRREGULAR, stem } from "../src/terms.js";
 import { tempKuzu } from "./helpers.js";
 
 it("306 rejects schema relation types that normalize to empty", async () => {
@@ -62,6 +63,26 @@ it("1531 ignores type words inside quoted values", () => {
   const columns = types.map(([type], i) => ({ name: `c${i}`, type }));
   const schema = fromTables([{ name: "orders", columns }]);
   expect(schema.entities[0]!.properties.map((prop) => prop.type)).toEqual(types.map(([, mapped]) => mapped));
+});
+
+it("leaves out a table synonym of only stopwords", () => {
+  const schema = fromTables(["it", "the_orders"].map((name) => ({ name, columns: [{ name: "id" }] })));
+  expect(schema.entities.map((e) => [e.name, e.synonyms, e.mappings[0]!.table])).toEqual([
+    ["It", [], "it"],
+    ["TheOrder", ["the orders", "the order"], "the_orders"],
+  ]);
+});
+
+it("2004 names irregular plurals in the singular", () => {
+  const tables = ["People", "children", "app.indices", "matrices", "orders"].map((name) => ({ name }));
+  expect(fromTables(tables).entities.map((e) => e.name)).toEqual(["Person", "Child", "Index", "Matrix", "Order"]);
+});
+
+it("gives every form of an irregular plural one stem", () => {
+  for (const [plural, singular] of IRREGULAR) {
+    const words = [plural, `${plural}s`, singular, `${singular}s`];
+    expect(words.map((word) => [word, stem(word)])).toEqual(words.map((word) => [word, singular]));
+  }
 });
 
 it("1606 reads type names as whole words", () => {

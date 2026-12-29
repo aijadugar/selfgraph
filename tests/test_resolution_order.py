@@ -129,6 +129,17 @@ def test_931_dotted_corporate_suffixes_fold_like_undotted_ones():
     assert entity_id("Person", "Repsol S.A.") == "person:repsol-s-a"
 
 
+def test_more_legal_forms_and_inner_apostrophes_fold_into_one_id():
+    for name in ("Acme SAS", "Acme Pty Ltd", "Acme KK", "Acme B.V.", "Acme AB", "Acme Oy", "Acme S.R.L.", "Acme SpA"):
+        assert entity_id("Company", name) == "company:acme", name
+    assert entity_id("Company", "Acme Pvt. Ltd.") == "company:acme"
+    assert {entity_id("Company", n) for n in ("Acme S.p.A.", "Acme S.P.A.", "Acme SpA.")} == {"company:acme"}
+    assert {entity_id("Company", n) for n in ("Day Spa", "DAY SPA", "day spa")} == {"company:day-spa"}
+    assert entity_id("Company", "ACME SPA") == "company:acme-spa"
+    assert entity_id("Person", "Acme SAS") == "person:acme-sas"
+    assert {entity_id("Person", n) for n in ("O'Reilly", "OReilly", "O\u2019Reilly")} == {"person:oreilly"}
+
+
 def test_931_dotted_suffix_scan_is_linear_in_the_dotted_run():
     started = time.monotonic()
     assert entity_id("Company", "a." * 20000 + "!") == "company:" + "-".join(["a"] * 20000) + "-bang"

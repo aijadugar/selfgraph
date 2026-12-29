@@ -16,16 +16,16 @@ import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from operator import attrgetter
+from operator import attrgetter, itemgetter
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar, cast, get_args
 
 from . import _ops
 from ._context import CONTEXT_FORMATS
 from ._diagram import DIAGRAM_FORMATS, graph_html, neighbors_dot, neighbors_mermaid, subgraph_dot, subgraph_mermaid
-from ._diff import timeline_view
+from ._diff import _field, timeline_view
 from ._human import COLORS, OUTPUTS, color_on, output_mode, paint, summary, write_note
 from ._install import (
     _ARG_SETTINGS,
@@ -35,15 +35,17 @@ from ._install import (
     _secret,
     apply_changes,
     apply_hooks,
+    change_states,
     install_llm,
     installed_settings,
+    missing_code_grammar,
     missing_server_packages,
     missing_store_package,
     plan_hooks,
     plan_install,
     server_command,
 )
-from ._serde import json_iso
+from ._serde import _dumps, json_iso
 from ._telemetry import set_entrypoint
 from .citations import CitationEvidence, check_citations
 from .code._changes import git_diff, stale_files
@@ -66,10 +68,12 @@ from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_code_index, bounded_impact, bounded_sync
 from .models import (
+    TIMELINE_CHANGES,
     CodeIndexResult,
     CodeLimits,
     InsertResult,
     Page,
+    PropertyChange,
     Relation,
     SourceDiff,
     Stance,
@@ -94,6 +98,7 @@ from .runtime import (
     SYNC_GLOBS,
     FolderScan,
     GraphSettings,
+    _build_llm,
     _default_store_path,
     _legacy_file,
     _reject_constant,
@@ -168,6 +173,9 @@ _MAINTENANCE_PRUNE_HELP = (
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
 _INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: a global entry's or core)"
 _INSTALL_READ_ONLY_HELP = "serve only the read tools; a global entry that already is stays read-only"
+_SESSION_HOOK_HELP = (
+    "claude only: add a SessionStart hook to .claude/settings.json that runs selfgraph code index in the background"
+)
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -182,7 +190,7 @@ _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script", "ex
 _HOLD_LOGGED: ContextVar[bool] = ContextVar("selfgraph_hold_logged", default=False)
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j|ossie] FILE: convert a Neo4j graph schema or an Apache Ossie ontology
-schema codegen FILE: generate Python models from schema JSON
+schema codegen FILE [--check FILE]: generate Python models from schema JSON, or check a generated file
 schema from-tables FILE: draft a schema from table metadata without reading rows or opening a connection
 schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology
 schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types"""
@@ -205,6 +213,7 @@ _USAGE_CODES = frozenset(
         "preference_invalidated",
         "merge_reverted",
         "merge_order",
+        "unfinished_move",
         "invalid_cursor",
         "invalid_resolver_decision",
         "read_only_query",
@@ -393,7 +402,9 @@ _NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 _ARGUMENT_ERROR = re.compile(r"argument (--[\w-]+):")
 _ARGUMENT_VALUE = re.compile(r"^(?:argument --[\w-]+: )?(?:invalid \w+ value|invalid choice):? ?")
 _SHORT_FLAGS = {"--quiet": "-q", "--verbose": "-v"}
-_SETTING_FLAGS = frozenset({"--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"})
+_SETTING_FLAGS = frozenset(
+    {"--store", "--schema-mode", "--resolver", "--contradiction", "--extraction", "--level", "--max-tier"}
+)
 
 
 def _time(field: str) -> Callable[[str], str]:
@@ -464,6 +475,18 @@ async def _version(graph, args):
     return {"selfgraph": _installed_version()}
 
 
+async def _doctor(graph, args):
+    """Run every doctor check.
+
+    @param graph (None): not opened, since a check may be that it does not open.
+    @param args (argparse.Namespace): the parsed command, with its settings.
+    @return (dict[str, Any]): the report.
+    """
+    from ._doctor import doctor_report
+
+    return await doctor_report(args.settings)
+
+
 async def _check_citations(graph, args):
     return check_citations(read_text(args.answer), cast(CitationEvidence, read_json(args.evidence)))
 
@@ -516,6 +539,10 @@ async def _retrieve(graph, args):
         diversity=args.diversity,
         context_format=args.context_format,
         explain=args.explain,
+        max_passages=args.max_passages,
+        types=args.type,
+        relation_types=args.relation_type,
+        source_ids=args.source_id,
     )
     if result.reason is not None:
         _note(args, f"retrieve found no context: {result.reason}")
@@ -558,6 +585,17 @@ async def _listed(call: Awaitable[list[Any]]) -> Page[Any]:
     return Page(items=await call)
 
 
+def _changes_text(changes: dict[str, PropertyChange] | None) -> str:
+    """The property changes of a diff entry as text, such as ': role "dev" -> "lead"', or nothing without changes.
+
+    @param changes (dict[str, PropertyChange] | None): the changes by key, or None when they are not known.
+    @return (str): the text to append to the entry's line.
+    """
+    if not changes:
+        return ""
+    return ": " + "; ".join(f"{k} {_dumps(c.old)} -> {_dumps(c.new)}" for k, c in changes.items())
+
+
 async def _diff(graph, args):
     result = await graph.diff(args.since, args.until, entity=args.entity, cursor=args.cursor, limit=args.limit)
     if args.json:
@@ -571,13 +609,19 @@ async def _diff(graph, args):
         lines += [_timeline_line(e) for e in events]
         return _Text("\n".join(lines + more))
     lines += [f"+ entity {e.id}" for e in result.entities_created]
-    for mark, relations in (("+", result.relations_added), ("~", result.relations_revised)):
-        lines += [
-            f"{mark} relation {r.id} revision {r.revision}: {r.from_entity} -[{r.type}]-> {r.to_entity}"
-            for r in relations
-        ]
+    lines += [f"~ entity {u.id}{_changes_text(u.changes)}" for u in result.entities_updated]
     lines += [
-        f"- relation {r.id}: {r.from_entity} -[{r.type}]-> {r.to_entity} invalidated_by={r.invalidated_by}"
+        f"+ relation {r.id} revision {r.revision}: {r.from_entity} -[{r.type}]-> {r.to_entity}"
+        for r in result.relations_added
+    ]
+    lines += [
+        f"~ relation {r.id} revision {r.revision}: {r.from_entity} -[{r.type}]-> {r.to_entity}"
+        f"{_changes_text(r.changes)}"
+        for r in result.relations_revised
+    ]
+    lines += [
+        f"- relation {r.id}: {r.from_entity} -[{r.type}]-> {r.to_entity} invalidated_by={r.invalidated_by} "
+        f"reason={r.invalidated_reason}"
         for r in result.relations_retired
     ]
     for action, relations in (("certified", result.relations_certified), ("uncertified", result.relations_uncertified)):
@@ -585,10 +629,12 @@ async def _diff(graph, args):
     for mark, preferences in (("+", result.preferences_added), ("~", result.preferences_revised)):
         lines += [
             f"{mark} preference {p.id} revision {p.revision}: {p.subject_entity} {p.key} -> {p.value_entity}"
+            f"{_changes_text(getattr(p, 'changes', None))}"
             for p in preferences
         ]
     lines += [
-        f"- preference {p.id}: {p.subject_entity} {p.key} -> {p.value_entity} invalidated_by={p.invalidated_by}"
+        f"- preference {p.id}: {p.subject_entity} {p.key} -> {p.value_entity} invalidated_by={p.invalidated_by} "
+        f"reason={p.invalidated_reason}"
         for p in result.preferences_retired
     ]
     for mark, decisions in (("+", result.decisions_created), ("~", result.decisions_updated)):
@@ -600,17 +646,8 @@ async def _diff(graph, args):
     lines += [
         f"x relation {t.id} ({t.cause}): {t.from_entity} -[{t.type}]-> {t.to_entity}" for t in result.relations_deleted
     ]
-    lines.append(
-        f"{len(result.entities_created)} entities created, {len(result.relations_added)} relations added, "
-        f"{len(result.relations_revised)} revised, {len(result.relations_retired)} retired, "
-        f"{len(result.relations_certified)} certified, {len(result.relations_uncertified)} uncertified, "
-        f"{len(result.preferences_added)} preferences added, {len(result.preferences_revised)} revised, "
-        f"{len(result.preferences_retired)} retired, "
-        f"{len(result.decisions_created)} decisions created, {len(result.decisions_updated)} updated, "
-        f"{len(result.entities_merged)} merges, {len(result.entities_unmerged)} unmerges, "
-        f"{len(result.source_versions_added)} source versions added, "
-        f"{len(result.entities_deleted)} entities deleted, {len(result.relations_deleted)} relations deleted"
-    )
+    counts = [(len(getattr(result, _field(c))), _field(c).replace("_", " ")) for c in TIMELINE_CHANGES]
+    lines.append(", ".join(f"{n} {label}" for n, label in counts if n) or "No changes")
     return _Text("\n".join(lines + more))
 
 
@@ -742,6 +779,63 @@ def _add_versions(sub: argparse._SubParsersAction, resource: str, noun: str) -> 
     p.set_defaults(func=lambda g, a: _listed(getattr(g, resource).versions(a.id, newest_first=not a.oldest_first)))
 
 
+def _jsonl_batches(path: str, size: int) -> Generator[tuple[int, dict[str, list[Any]]], None, None]:
+    """Read a JSONL file of facts objects, or stdin for '-', a line at a time, and join each size lines into one.
+
+    @param path (str): the file path, or '-'.
+    @param size (int): the most lines to join.
+    @return (Generator[tuple[int, dict[str, list[Any]]], None, None]): each batch's last line number and joined facts.
+    """
+    batch: dict[str, list[Any]] = {}
+    last = count = 0
+    try:
+        source = sys.stdin.fileno() if path == "-" else path
+        with open(source, encoding="utf-8-sig", errors="surrogateescape", closefd=path != "-") as lines:
+            for last, line in enumerate(lines, 1):
+                line.encode()
+                if not line.strip():
+                    continue
+                facts = parse_json(line, f" on line {last} of {path!r}", "path")
+                if not isinstance(facts, dict) or not all(isinstance(v, list) for v in facts.values()):
+                    raise ValidationError(f"line {last} of {path!r} is not a facts object of lists", field="path")
+                for key, items in facts.items():
+                    batch.setdefault(key, []).extend(items)
+                count += 1
+                if count == size:
+                    yield last, batch
+                    batch, count = {}, 0
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            f"cannot read {path!r}: not valid UTF-8; save the file as UTF-8 and try again", field="path"
+        ) from exc
+    except OSError as exc:
+        raise ValidationError(f"cannot read {path!r}: {exc.strerror or exc}") from exc
+    if count:
+        yield last, batch
+
+
+def _joined(results: list[InsertResult]) -> InsertResult:
+    """Join the results of several insert.facts calls into one, with each list and count added up.
+
+    @param results (list[InsertResult]): the results, at least one.
+    @return (InsertResult): the last result with the records, warnings, and outcomes of all of them.
+    """
+    lists = ("entities", "relations", "preferences", "decisions", "warnings", "held", "merges")
+    statuses = {r.status for r in results}
+    new = results[0].source_id is not None and results[0].status == "created"
+    outcomes = {
+        kind: {name: sum(r.outcomes[kind][name] for r in results) for name in counts}
+        for kind, counts in results[-1].outcomes.items()
+    }
+    return results[-1].model_copy(
+        update={
+            **{name: [item for r in results for item in getattr(r, name)] for name in lists},
+            "status": statuses.pop() if len(statuses) == 1 else "created" if new else "updated",
+            "outcomes": outcomes,
+        }
+    )
+
+
 def _inserted(result: _Logged) -> _Logged:
     """Log each insert warning as one "code: message" line, except those the library already logged.
 
@@ -755,7 +849,12 @@ def _inserted(result: _Logged) -> _Logged:
 
 
 async def _schema_codegen(graph, args):
-    return _Text(generate_schema_types(cast(dict[str, Any], read_json(args.path, "path"))).removesuffix("\n"))
+    source = generate_schema_types(cast(dict[str, Any], read_json(args.path, "path")))
+    if args.check is None:
+        return _Text(source.removesuffix("\n"))
+    if read_text(args.check) != source:
+        raise ValidationError(f"{args.check!r} is out of date; run schema codegen again", field="check")
+    return _Text("")
 
 
 async def _schema_from_tables(graph, args):
@@ -993,19 +1092,25 @@ async def _export_snapshot(graph, args):
     """Export every stored row of the namespace as snapshot JSONL, printed for no file or '-', else written to the file.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed command, with file or None.
+    @param args (argparse.Namespace): the parsed command, with file or None and force.
     @return (Any): the JSONL without a file, else the file and the node and edge counts.
     """
     rows = await graph.export_snapshot()
     text = "\n".join(json.dumps(row.model_dump(), sort_keys=True, ensure_ascii=False) for row in rows)
     if args.file in (None, "-"):
         return _Text(text)
+    kinds = [row.kind for row in rows]
+    if not args.force and "node" not in kinds and os.path.lexists(args.file):
+        raise ValidationError(
+            f"cannot write the snapshot to {args.file!r}: namespace {graph.namespace!r} holds nothing to export and "
+            "the file exists; pass --namespace with the namespace to export, or --force to replace the file",
+            field="file",
+        )
     try:
         Path(args.file).write_text(f"{text}\n", encoding="utf-8")
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
-    kinds = [row.kind for row in rows]
     return {"file": args.file, "nodes": kinds.count("node"), "edges": kinds.count("edge")}
 
 
@@ -1013,12 +1118,12 @@ async def _import_snapshot(graph, args):
     """Restore snapshot JSONL from the file argument, or stdin for '-', into the empty active namespace.
 
     @param graph (SelfGraph): the open graph.
-    @param args (argparse.Namespace): the parsed command, with file.
+    @param args (argparse.Namespace): the parsed command, with file and replace.
     @return (dict): the file and the node and edge counts.
     """
     lines = read_text(args.file).split("\n")
     rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
-    return {"file": args.file, **(await graph.import_snapshot(rows)).model_dump()}
+    return {"file": args.file, **(await graph.import_snapshot(rows, replace=args.replace)).model_dump()}
 
 
 async def _drop_namespace(graph, args):
@@ -1210,6 +1315,7 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
             chunk_size=args.chunk_size,
             chunk_overlap=args.chunk_overlap,
             force=args.force,
+            dry_run=args.dry_run,
         )
     finally:
         _HOLD_LOGGED.reset(held)
@@ -1220,6 +1326,28 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
         files = len(given - {None})
         logging.getLogger("selfgraph").warning("%s: %s", code, f"{files} files: {message}" if files > 1 else message)
     return result
+
+
+async def _still_current(graph, args, folder: Path, scan: FolderScan) -> None:
+    """Without --remove-missing, warn on stderr about the synced files that are gone or now ignored.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed sync command.
+    @param folder (Path): the synced folder.
+    @param scan (FolderScan): the folder's scan.
+    @return (None): nothing.
+    """
+    if args.remove_missing:
+        return
+    plan = await sync_files(graph, folder, scan, (), remove_missing=True, dry_run=True)
+    gone = [source.source_id for source in plan.sources if source.status == "removed"]
+    if gone:
+        more = f" and {len(gone) - 5} more" if len(gone) > 5 else ""
+        logging.getLogger("selfgraph").warning(
+            "sources of files gone or now ignored stay current: %s%s; --remove-missing retires them",
+            ", ".join(gone[:5]),
+            more,
+        )
 
 
 def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
@@ -1249,11 +1377,14 @@ async def _watch(graph, args) -> AsyncIterator[str]:
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command; watch_interval holds the poll seconds or None.
-    @return (AsyncIterator[str]): one line per source each sync added, updated, removed, or failed.
+    @return (AsyncIterator[str]): a line with the folder, its file count, and the poll seconds, then one line per source
+        each sync added, updated, removed, or failed.
     """
     folder = Path(args.directory)
     globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
     seen: dict[str, tuple[int, int]] | None = None
+    files = len(scan_folder(folder, globs).found)
+    yield f"watching {args.directory}: {files} file{'' if files == 1 else 's'}, every {args.watch_interval or 2.0:g}s"
     while True:
         scan = scan_folder(folder, globs)
         found = scan.found
@@ -1262,6 +1393,8 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         if seen is None or changed or gone:
             try:
                 result = await _sync_files(graph, args, folder, scan, changed)
+                if seen is None:
+                    await _still_current(graph, args, folder, scan)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
                 await asyncio.sleep(args.watch_interval or 2.0)
@@ -1292,6 +1425,7 @@ async def _sync(graph, args):
     if not args.watch:
         scan = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         result = await _sync_files(graph, args, folder, scan, scan.found.keys())
+        await _still_current(graph, args, folder, scan)
         return bounded_sync(to_jsonable(result), args.full_result)
     async for line in _watch(graph, args):
         print(line, flush=True)
@@ -1462,7 +1596,8 @@ def _add_list_paging(p: argparse.ArgumentParser) -> None:
         "--limit",
         type=int,
         default=DEFAULT_PAGE_LIMIT,
-        help=f"page size (default {DEFAULT_PAGE_LIMIT}); pass the printed next_cursor as --cursor for the next page",
+        help=f"page size, 1 to {MAX_PAGE_LIMIT} (default {DEFAULT_PAGE_LIMIT}); pass the printed next_cursor as "
+        "--cursor for the next page",
     )
 
 
@@ -1502,6 +1637,23 @@ def _id_command(
         return result
 
     p.set_defaults(func=run)
+
+
+def _bulk_commands(sub: argparse._SubParsersAction, resource: str) -> None:
+    """Add update-many and delete-many, which call graph.<resource>.update_many and delete_many.
+
+    @param sub (argparse._SubParsersAction): the resource's subparsers.
+    @param resource (str): the graph attribute, entities or relations.
+    @return (None): nothing.
+    """
+    um = sub.add_parser(
+        "update-many", help=f"update many {resource} in one write from a JSON list of {{id, fields}} ('-' for stdin)"
+    )
+    um.add_argument("path", help="the JSON file, or '-' to read it from stdin")
+    um.set_defaults(func=lambda g, a: getattr(g, resource).update_many(read_json(a.path, "path")))
+    dm = sub.add_parser("delete-many", help=f"delete many {resource} in one write; ids not stored are skipped")
+    dm.add_argument("ids", nargs="+", metavar="ID")
+    dm.set_defaults(func=lambda g, a: getattr(g, resource).delete_many(a.ids))
 
 
 def _add_window(p: argparse.ArgumentParser) -> None:
@@ -1679,6 +1831,8 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
         ("--llm-concurrency", {"help": "chunks to extract at once, each running the enabled LLM passes (default 4)"}),
         ("--llm-max-tokens", {"help": "most output tokens per LLM call (default 8192)"}),
+        ("--llm-max-retries", {"help": "times to retry a failed LLM call (default 3)"}),
+        ("--llm-requests-per-minute", {"help": "most LLM requests to start in a minute (default no limit)"}),
         (
             "--schema",
             {
@@ -1697,6 +1851,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
             {"choices": get_args(ResolverMode), "help": "entity resolution on insert (default: by level)"},
         ),
         ("--contradiction", {"choices": get_args(ContradictionMode), "help": _CONTRADICTION_HELP}),
+        ("--extraction", {"choices": LADDERS["extraction"], "help": "text extraction tier (default: by level)"}),
         ("--level", {"choices": LEVELS, "help": "sets every capability's default tier (default balanced)"}),
         ("--max-tier", {"choices": LEVELS, "help": "cost cap no capability climbs past (default max)"}),
         (
@@ -1769,6 +1924,11 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="check the connection and create the store's indexes or constraints where the backend has them"
     ).set_defaults(func=_init)
     sub.add_parser("version", help="print the installed version").set_defaults(func=_version)
+    sub.add_parser(
+        "doctor",
+        help="check the version, settings, extras, store, and agent configs, each with a fix; writes nothing and "
+        "exits 1 when a check fails",
+    ).set_defaults(func=_doctor, passed=itemgetter("ok"))
     mcp_help = "run the MCP server over stdio or streamable HTTP; it honours the global options listed below"
     mcp = sub.add_parser("mcp", help="run the MCP server over stdio or streamable HTTP", description=mcp_help)
     mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="default stdio")
@@ -1813,12 +1973,18 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--global", dest="user", action="store_true", help="write the user-level config")
     ins.add_argument("--dry-run", action="store_true", help="print what would change and write nothing")
     ins.add_argument(
+        "--check",
+        action="store_true",
+        help="print whether each file is what this version writes, write nothing, and exit 1 when one is not",
+    )
+    ins.add_argument(
         "--remove",
         action="store_true",
         help="remove the selfgraph server, the Claude Code skill, and the memory instructions, "
         "and each file and skill folder left empty",
     )
     ins.add_argument("--force", action="store_true", help="overwrite skill files edited since install wrote them")
+    ins.add_argument("--session-hook", action="store_true", help=_SESSION_HOOK_HELP)
     ins.add_argument("--tools", help=_INSTALL_TOOLS_HELP)
     ins.add_argument("--read-only", action="store_true", default=None, help=_INSTALL_READ_ONLY_HELP)
     _add_globals(ins, nested=True, listed=True)
@@ -1853,6 +2019,7 @@ def build_parser() -> argparse.ArgumentParser:
     sca = sc.add_subparsers(dest="schema_action")
     cg = sca.add_parser("codegen", help="generate Python models from schema JSON, or '-' for stdin")
     cg.add_argument("path")
+    cg.add_argument("--check", metavar="FILE", help="fail when FILE is not what codegen writes for this schema")
     cg.set_defaults(func=_schema_codegen)
     st = sca.add_parser("from-tables", help="draft a schema from table metadata JSON, or '-' for stdin")
     st.add_argument("path")
@@ -1928,7 +2095,7 @@ def build_parser() -> argparse.ArgumentParser:
     ca = sub.add_parser(
         "check-answerable", help="judge whether the graph holds what a question asks about; words join into one"
     )
-    ca.add_argument("question", nargs="+")
+    ca.add_argument("question", nargs="*")
     ca.add_argument(
         "--term", action="append", help="a key phrase to check instead of the question's words (repeatable)"
     )
@@ -1937,7 +2104,7 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("--depth", type=int, default=3, help="most hops between matched entities (default 3)")
     ca.set_defaults(
         func=lambda g, a: g.check_answerable(
-            " ".join(a.question), terms=a.term, as_of=a.as_of, known_at=a.known_at, depth=a.depth
+            " ".join(a.question or a.term or []), terms=a.term, as_of=a.as_of, known_at=a.known_at, depth=a.depth
         )
     )
     ex = sub.add_parser("export", help="export the graph").add_subparsers(dest="target", required=True)
@@ -1979,10 +2146,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="write every stored row of the namespace, history included, as JSONL to FILE, or '-' or none for stdout",
     )
     es.add_argument("file", nargs="?")
+    es.add_argument("--force", action="store_true", help="replace FILE even when the namespace holds nothing to export")
     es.set_defaults(func=_export_snapshot)
     im = sub.add_parser("import", help="restore an export").add_subparsers(dest="target", required=True)
     ims = im.add_parser("snapshot", help="restore snapshot JSONL from FILE ('-' for stdin) into an empty namespace")
     ims.add_argument("file")
+    ims.add_argument(
+        "--replace",
+        action="store_true",
+        help="check FILE, then drop what the namespace holds and restore FILE in its place, in one transaction where "
+        "the store has them",
+    )
     ims.set_defaults(func=_import_snapshot)
 
     query_help = "run one raw Cypher statement; it can write and is not scoped to the namespace"
@@ -2018,6 +2192,10 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--k", type=int, default=20, help="seed count (default 20)")
     rt.add_argument("--max-nodes", type=int, default=200, help="entity cap (default 200)")
     rt.add_argument("--budget-tokens", type=int, default=3000, help="context budget (default 3000)")
+    rt.add_argument("--max-passages", type=int, default=6, help="most source passages, 0 for none (default 6)")
+    rt.add_argument("--type", action="append", help="keep only entities of this type and its subtypes (repeatable)")
+    rt.add_argument("--relation-type", action="append", help="walk and keep only this relation type (repeatable)")
+    rt.add_argument("--source-id", action="append", help="keep only what this source supports (repeatable)")
     rt.add_argument("--as-of", type=_time("as_of"), help=f"read the graph as of this time ({_ISO})")
     rt.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     _add_window(rt)
@@ -2038,8 +2216,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     se = sub.add_parser("search", help="rank the entities and passages matching a query; unquoted words join")
     se.add_argument("query", nargs="+")
-    se.add_argument("--type", action="append", help="keep only entities of this type and its subtypes (repeatable)")
+    se.add_argument(
+        "--type",
+        action="append",
+        help="keep only entities of this type and its subtypes, passages stay unless --kind entity (repeatable)",
+    )
     se.add_argument("--kind", choices=KINDS, default=None, help="return only entities or only passages")
+    se.add_argument("--source-id", action="append", help="keep only what this source supports (repeatable)")
     se.add_argument("--k", type=int, default=20, help="most hits (default 20)")
     se.add_argument("--seeds", choices=LADDERS["seeds"], default=None, help="seeding tier (default: the level's)")
     se.add_argument("--rerank", choices=LADDERS["rerank"], default=None, help="reranking tier (default: the level's)")
@@ -2059,6 +2242,7 @@ def build_parser() -> argparse.ArgumentParser:
             known_at=a.known_at,
             **_window(a),
             explain=a.explain,
+            source_ids=a.source_id,
         )
     )
 
@@ -2256,7 +2440,7 @@ def build_parser() -> argparse.ArgumentParser:
     it.set_defaults(func=insert_text)
 
     io = ins.add_parser("facts", help="idempotently upsert ready facts (JSON file or '-' for stdin)")
-    io.add_argument("path", help="the facts JSON file, or '-' to read it from stdin")
+    io.add_argument("path", help="the facts JSON or JSONL file, or '-' to read it from stdin")
     io.add_argument("--source-id")
     io.add_argument(
         "--event-time",
@@ -2268,21 +2452,54 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="store a placeholder for an entity reference not yet in the graph instead of failing",
     )
+    io.add_argument(
+        "--replace-source",
+        action="store_true",
+        help="the facts replace what --source-id stated before: retire relations only earlier inserts stated",
+    )
+    io.add_argument(
+        "--jsonl",
+        action="store_true",
+        help="read one facts object per line and write --batch-size lines per insert; a failed batch stops the run, "
+        "and the batches before it stay written",
+    )
+    io.add_argument("--batch-size", type=int, default=100, help="with --jsonl, lines per insert (default 100)")
     _add_call_overrides(io)
 
     async def insert_facts(g, a):
         if a.path == "-" and sys.stdin.isatty():
             _note(a, "reading facts JSON from stdin; end it with Ctrl-D")
-        return _inserted(
-            await g.insert.facts(
-                read_json(a.path, "path"),
-                source_id=a.source_id,
-                event_time=a.event_time,
-                resolver=a.call_resolver,
-                contradiction=a.call_contradiction,
-                placeholders=a.placeholders,
+        options = {
+            "source_id": a.source_id,
+            "event_time": a.event_time,
+            "resolver": a.call_resolver,
+            "contradiction": a.call_contradiction,
+            "placeholders": a.placeholders,
+            "replace_source": a.replace_source,
+        }
+        if not a.jsonl:
+            return _inserted(await g.insert.facts(read_json(a.path, "path"), **options))
+        if a.replace_source:
+            raise ValidationError(
+                "--replace-source cannot be used with --jsonl: each batch would retire what the batches before it "
+                "wrote",
+                field="replace_source",
             )
-        )
+        if a.batch_size < 1:
+            raise ValidationError("--batch-size must be at least 1", field="batch_size")
+        results, done = [], 0
+        try:
+            with contextlib.closing(_jsonl_batches(a.path, a.batch_size)) as batches:
+                for last, batch in batches:
+                    results.append(_inserted(await g.insert.facts(batch, **options)))
+                    done = last
+        except BaseException:
+            kept = f"lines 1-{done} of {a.path!r} were written, but none after them" if done else ""
+            write_note(kept or f"no line of {a.path!r} was written")
+            raise
+        if not results:
+            raise ValidationError(f"{a.path!r} holds no facts lines", field="path")
+        return _joined(results)
 
     io.set_defaults(func=insert_facts)
 
@@ -2302,9 +2519,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--remove-missing",
         action="store_true",
         help=(
-            "retire the sources of files gone since an earlier sync of DIRECTORY, whatever --glob matches: relations "
-            "only they stated are invalidated"
+            "retire the sources of files gone or now ignored since an earlier sync of DIRECTORY, whatever --glob "
+            "matches: relations only they stated are invalidated"
         ),
+    )
+    sy.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list the sources that would be added, updated, and removed, with no LLM call and no write",
     )
     sy.add_argument(
         "--force",
@@ -2403,6 +2625,22 @@ def build_parser() -> argparse.ArgumentParser:
         "each entity to its id, name, type, path, and line",
     )
     cm.set_defaults(func=_code_impact)
+    un = code.add_parser("unused", help="list the functions and methods nothing calls, constructs, or references")
+    un.add_argument("--skip-handlers", action="store_true", help="leave out route handlers")
+    un.add_argument("--skip-tests", action="store_true", help="leave out test code")
+    un.add_argument(
+        "--skip-exported", action="store_true", help="leave out what code outside its file or package can use"
+    )
+    un.add_argument("--limit", type=int, default=500, help="most functions to return (default 500)")
+    un.set_defaults(
+        func=lambda g, a: g.code.unused(
+            limit=a.limit, skip_handlers=a.skip_handlers, skip_tests=a.skip_tests, skip_exported=a.skip_exported
+        )
+    )
+    en = code.add_parser("endpoints", help="list the endpoints whose handlers reach a code entity, nearest first")
+    en.add_argument("id")
+    en.add_argument("--limit", type=int, default=500, help="most endpoints to return (default 500)")
+    en.set_defaults(func=lambda g, a: g.code.endpoints(a.id, limit=a.limit))
     co = code.add_parser("commits", help="record the commits of a git folder as sources linked to the code they change")
     co.add_argument("directories", nargs="*", metavar="DIRECTORY", help="roots in a git working tree (default: .)")
     co.add_argument("--revisions", default="HEAD", help="revision or range git log takes (default HEAD)")
@@ -2478,12 +2716,18 @@ def build_parser() -> argparse.ArgumentParser:
     em = ent.add_parser("merge", help="merge ABSORBED into SURVIVOR as entity resolution would")
     em.add_argument("survivor")
     em.add_argument("absorbed")
-    em.set_defaults(func=lambda g, a: g.entities.merge(a.survivor, a.absorbed))
+    em.add_argument("--dry-run", action="store_true", help="print what would move and write nothing")
+    em.add_argument("--note", help="why the entities are merged, kept on the merge record")
+    em.add_argument("--actor", help="who merges them, kept on the merge record")
+    em.set_defaults(
+        func=lambda g, a: g.entities.merge(a.survivor, a.absorbed, dry_run=a.dry_run, note=a.note, actor=a.actor)
+    )
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")
     er = ent.add_parser("retype", help="give one entity a new type and id, keeping its relations and history")
     er.add_argument("id")
     er.add_argument("type")
-    er.set_defaults(func=lambda g, a: g.entities.retype(a.id, a.type))
+    er.add_argument("--dry-run", action="store_true", help="print what would move and write nothing")
+    er.set_defaults(func=lambda g, a: g.entities.retype(a.id, a.type, dry_run=a.dry_run))
     eu = ent.add_parser("update", help="change an entity's name, type, aliases, external ids, or properties")
     eu.add_argument("id")
     eu.add_argument("--name")
@@ -2508,6 +2752,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     _id_command(ent, "entities", "delete", help="delete an entity with its relations, preferences, and decisions")
+    _bulk_commands(ent, "entities")
 
     rel = sub.add_parser(
         "relation", help="create/get/list/versions/evidence/update/correct/certify/delete relations"
@@ -2620,6 +2865,7 @@ def build_parser() -> argparse.ArgumentParser:
     _id_command(
         rel, "relations", "delete", help="delete a relation, its versions, and decision traces that use it as a step"
     )
+    _bulk_commands(rel, "relations")
 
     pref = sub.add_parser("preference", help="create/get/list/versions/update/delete preferences").add_subparsers(
         dest="action", required=True
@@ -2902,6 +3148,7 @@ def _planned(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
     @param settings (GraphSettings): the effective settings, including inherited environment variables.
     @return (list[Change]): the planned changes.
     """
+    check = getattr(args, "check", False)
     command, server_args = server_command()
     changes = plan_install(
         args.agents,
@@ -2918,8 +3165,12 @@ def _planned(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         tools=settings.tools if getattr(args, "tools", None) is not None else None,
         read_only=getattr(args, "read_only", None) is True,
         force=args.force,
+        session_hook=getattr(args, "session_hook", False),
+        check=check,
     )
-    missing = None if args.remove else missing_server_packages([c.store for c in changes if c.store])
+    missing = None if args.remove or check else missing_server_packages([c.store for c in changes if c.store])
+    if not missing and not args.remove and not check and getattr(args, "session_hook", False):
+        missing = missing_code_grammar()
     if missing:
         raise ValidationError(missing, code="missing_package")
     return changes
@@ -2933,7 +3184,15 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
     @param settings (GraphSettings): the effective settings, including inherited environment variables.
     @return (int): the process exit code.
     """
+    if args.check and (args.dry_run or args.remove):
+        raise ValidationError("--check cannot be combined with --dry-run or --remove", field="check")
     changes = _planned(args, given, settings)
+    if args.check:
+        states = change_states(changes)
+        lines = [f"{c.agent}: {state} {c.shown}" for c, state, _ in states]
+        lines += dict.fromkeys(f"next: {fix}" for *_, fix in states if fix)
+        print("\n".join(lines), flush=True)
+        return 1 if any(fix for *_, fix in states) else 0
     if not args.remove and not args.dry_run:
         inherited = {k: v for k in _INHERITED_KEYS if (v := os.environ.get(f"SELFGRAPH_{k.upper()}")) is not None}
         for server, cwd in dict.fromkeys(
@@ -3073,6 +3332,7 @@ def _analyze(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
 
 
 _CHECKED_STORES = ("sqlite", "kuzu")
+_UNCHECKED = ("migrate", "doctor")
 
 
 def _env_store(given: Mapping[str, str], settings: GraphSettings) -> dict[str, str]:
@@ -3230,6 +3490,7 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     settings = {**settings, "llm_provider": provider, "llm_model": model}
     if args.api_key_env is not None:
         settings["llm_api_key_env"] = args.api_key_env
+    _build_llm(settings_from_env(**settings))
     command, server_args = server_command()
     changes = plan_install(
         args.agents,
@@ -3244,11 +3505,9 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     )
     if not changes:
         raise ValidationError("no existing selfgraph entry; run selfgraph install AGENT first", field="agents")
-    preview = apply_changes(changes, dry_run=True)
-    print("\n".join(preview if args.dry_run else preview[:-1]), flush=True)
     if not args.dry_run:
         install_llm()
-        print("\n".join(apply_changes(changes, dry_run=False)), flush=True)
+    print("\n".join(apply_changes(changes, dry_run=args.dry_run, diffs=True)), flush=True)
     _warn_missing_store_packages(changes)
     return 0
 
@@ -3302,7 +3561,7 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     @return (int): the process exit code.
     """
     with _diagnostics(args):
-        if args.command in ("version", "check-citations", "migrate") or args.func in (
+        if args.command in (*_UNCHECKED, "version", "check-citations") or args.func in (
             _schema_from_tables,
             _schema_codegen,
         ):
@@ -3377,9 +3636,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         flags_only = [(f"SELFGRAPH_{key.upper()}", f"--{key}") for key in ("host", "port", "transport")]
         flagged = [(name, flag) for name, flag in flags_only if args.command == "mcp" and name in os.environ]
-        for name, meant in [*misspelt, *flagged]:
+        for name, meant in () if args.command == "doctor" else [*misspelt, *flagged]:
             print(f"warning: {misspelt_env_text(name, meant)}", file=sys.stderr)
-        if args.command != "migrate":
+        if args.command not in _UNCHECKED:
             settings = check_settings(settings)
         output = os.environ.get("SELFGRAPH_OUTPUT")
         with naming_variable({"output": args.output or output}):

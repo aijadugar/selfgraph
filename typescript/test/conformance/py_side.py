@@ -43,7 +43,7 @@ from selfgraph import (
 from selfgraph._cypher_guard import lexical_problem
 from selfgraph._diagram import subgraph_dot, subgraph_mermaid
 from selfgraph._human import summary
-from selfgraph._install import _merge_toml, apply_changes, hook_line, merge_hook, plan_install
+from selfgraph._install import _merge_toml, apply_changes, change_states, hook_line, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
 from selfgraph._snapshot import with_source_evidence
@@ -91,7 +91,7 @@ from selfgraph.errors import (
     surface_hint,
     unsupported_read,
 )
-from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens
+from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens, estimate_tokens
 from selfgraph.extraction.extractor import (
     LLMExtractor,
     _DecOut,
@@ -126,6 +126,7 @@ from selfgraph.runtime import (
     _build_llm,
     _falkor_credentials,
     _llm_concurrency,
+    _llm_max_retries,
     _llm_timeout,
     _start_local,
     _switch,
@@ -767,13 +768,14 @@ def llm_task_settings():
 
 
 def llm_setting_errors():
-    """Parse the LLM timeout and concurrency settings from text.
+    """Parse the LLM timeout, concurrency, and max_retries settings from text.
 
     @return (list): each case's parsed number (or default), or the error code, field, and message as the CLI words it.
     """
     out = []
-    for name, value in LLM_SETTING_CASES:
-        parse = _llm_timeout if name == "timeout" else _llm_concurrency
+    retries = ["0", " 3 ", "+2", "-1", "x", "1.5", "9007199254740992", "", "  "]
+    for name, value in [*LLM_SETTING_CASES, *(("max_retries", value) for value in retries)]:
+        parse = {"timeout": _llm_timeout, "concurrency": _llm_concurrency, "max_retries": _llm_max_retries}[name]
         try:
             out.append(parse(value))
         except ValidationError as exc:
@@ -904,6 +906,7 @@ TOKEN_CHUNK_TEXTS = [
     "rocket \U0001f680 \x85\U0001f680 \ufeff\U0001f680 end",
     "\x85",
     "\ufeff",
+    "José Müller 12345 [Person] -[WORKS_AT]-> 東京 \U0001f600!\nok",
 ]
 
 
@@ -928,13 +931,14 @@ def node_port_order(folder):
 
 
 def token_chunks():
-    """Count tokens and split chunks of texts with a NEL or a byte order mark.
+    """Count and estimate tokens and split chunks of texts with a NEL or a byte order mark.
 
-    @return (list): each text's token count and chunk offsets.
+    @return (list): each text's token count, token estimate, and chunk offsets.
     """
     return [
         {
             "tokens": count_tokens(text),
+            "estimate": estimate_tokens(text),
             "chunks": [[c.start_offset, c.end_offset] for c in chunk_text(text, max_tokens=3, overlap_tokens=0)],
         }
         for text in TOKEN_CHUNK_TEXTS
@@ -1453,6 +1457,10 @@ def schema_warnings():
             Extraction.model_validate({"entities": [{"id": "Person:Jane Doe", "name": "Jane Doe"}]})
         ),
         "qualified_tables": to_jsonable(Schema.from_tables([{"name": "sales.users"}, {"name": "support.users"}])),
+        "irregular_tables": [
+            e.name
+            for e in Schema.from_tables([{"name": n} for n in ("people", "children", "indices", "matrices")]).entities
+        ],
         "term_forms": to_jsonable(schema_forms(Schema.model_validate(TERMS_SPEC))),
         "shared_term_forms": to_jsonable(schema_forms(Schema.model_validate(SHARED_DEFINITION_SPEC))),
         "shared_synonym_term_forms": to_jsonable(schema_forms(Schema.model_validate(SHARED_SYNONYM_SPEC))),
@@ -1621,9 +1629,10 @@ def install_url_credentials():
 
 
 def install_edited_skill():
-    """Install the Claude Code skill, edit its memory reference, then run install again and preview it with force.
+    """Install the Claude Code skill, edit its memory reference, then run install again, preview it with force, and
+    check it.
 
-    @return (list[list[str]]): the rerun's output and the forced dry run's output.
+    @return (list[list[str]]): the rerun's output, the forced dry run's output, and the check's states.
     """
     import tempfile
 
@@ -1635,7 +1644,8 @@ def install_edited_skill():
         memory.write_text(memory.read_text(encoding="utf-8") + "my note\n", encoding="utf-8")
         rerun = apply_changes(plan_install(["claude"], **plan), dry_run=False)
         forced = apply_changes(plan_install(["claude"], **plan, force=True), dry_run=True)
-        return [[line for line in out if "/selfgraph/examples/" not in line] for out in (rerun, forced)]
+        states = [f"{c.shown}: {state}" for c, state, _ in change_states(plan_install(["claude"], **plan, check=True))]
+        return [[line for line in out if "/selfgraph/examples/" not in line] for out in (rerun, forced, states)]
 
 
 INSTALL_SMUGGLED = {
@@ -2220,6 +2230,18 @@ def code_parse():
     """
     from dataclasses import asdict
 
+    def plain(value):
+        """Turn the sets of a parsed Go file into sorted lists.
+
+        @param value (object): a value from asdict.
+        @return (object): the value with JSON types only.
+        """
+        if isinstance(value, dict):
+            return {k: plain(v) for k, v in value.items()}
+        if isinstance(value, (set, frozenset)):
+            return sorted(value)
+        return [plain(v) for v in value] if isinstance(value, (list, tuple)) else value
+
     sources = [("m.py", text) for text in CODE_PARSE_SOURCES] + CODE_PARSE_FILES
     files = [parse_file(SourceFile(0, path, path, language_for(path)["id"], text)) for path, text in sources]
     return {
@@ -2238,6 +2260,7 @@ def code_parse():
                 "references": [asdict(r) for r in f.references],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
+                **({"go": plain(asdict(f.go))} if f.go is not None else {}),
             }
             for f in files
         ],
@@ -2292,9 +2315,11 @@ CALLBACKS_FIXTURE = CODE_FIXTURE + "-callbacks"
 CPP_FIXTURE = CODE_FIXTURE + "-cpp"
 SCRIPTS_FIXTURE = CODE_FIXTURE + "-ruby-php"
 GO_FIXTURE = CODE_FIXTURE + "-go"
+GO_METHODS_FIXTURE = CODE_FIXTURE + "-go-methods"
 RUST_FIXTURE = CODE_FIXTURE + "-rust"
 JVM_FIXTURE = CODE_FIXTURE + "-jvm"
 SCALA_CSHARP_FIXTURE = CODE_FIXTURE + "-scala-csharp"
+WORKSPACE_FIXTURE = CODE_FIXTURE + "-workspace"
 SELF_FIXTURE = [os.path.join(CODE_FIXTURE + "-self", name) for name in ("pkg", "web")]
 
 
@@ -2375,6 +2400,14 @@ PINNED_UNICODE_TEXTS = [
     "A.G. Edwards",
     "S.A. Brain & Co",
     "Banco S.A. de C.V.",
+    "Acme B.V.",
+    "Acme SAS",
+    "Acme SpA",
+    "Acme S.p.A.",
+    "Day Spa",
+    "DAY SPA",
+    "O'Reilly",
+    "O\u2019Reilly",
 ]
 
 
@@ -2785,6 +2818,19 @@ EXPORT_FACTS = {
             "event_time": "2021-06-01T00:00:00Z",
         }
     ],
+}
+EXPORT_CHANGED = {
+    "entities": [{"id": "person:ann", "name": "Ann", "aliases": ["Anna"], "properties": {"age": 41}}],
+    "relations": [
+        {
+            "from_entity": "person:ann",
+            "type": "WORKS_AT",
+            "to_entity": "company:globex",
+            "properties": {"role": "lead"},
+            "event_time": "2023-01-01",
+        }
+    ],
+    "decisions": [{"title": "Hire", "actor_entity": "person:ann", "status": "reversed"}],
 }
 EXPORT_LATER = {
     "entities": [{"type": "Person", "name": "Cy"}, {"type": "Person", "name": "Dee"}],
@@ -3377,9 +3423,24 @@ async def sources_retire(graph):
             for r in await judged.relations.versions(first.relations[0].id)
         ],
     }
+    beth = {"type": "Person", "name": "Beth"}
+    held = []
+    for source, team, note in (("wiki", "blue", "x"), ("crm", "red", "y")):
+        facts = {
+            "entities": [{**beth, "properties": {"team": team, source: 1}}, people[1]],
+            "relations": [{**works, "from_entity": "person:beth", "properties": {"note": note, source: 1}}],
+        }
+        await g.insert.facts(facts, source_id=source)
+    await g.sources.retire("crm")
+    for row in await g.store.match_nodes(g.namespace, "Entity", equals={"id": "person:beth"}):
+        history = [h["properties"] for h in json.loads(row["history_json"])]
+        held.append([json.loads(row["properties_json"]), history])
+    for version in await g.relations.versions(ids.relation_id("person:beth", "WORKS_AT", "company:acme")):
+        held.append([version.revision, version.properties, version.is_current, version.event_time is None])
     return {
         "scheduled": timed,
         "listed": listed,
+        "values": held,
         "retired": result.source_diff.retired,
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
         "after": info(await g.sources.get("crm")),
@@ -4040,7 +4101,7 @@ async def pg_store():
         ],
         "answerable": to_jsonable(answerable),
         "relation": to_jsonable(await graph.relations.get("relation:works_at:10")),
-        "readiness": readiness.model_dump(include={"ready", "reachable", "error", "lint"}),
+        "readiness": readiness.model_dump(include={"ready", "reachable", "error", "tiers", "lint"}),
         "draft": to_jsonable(await store.draft_schema()),
         "duplicate_get": (await duplicate.get_node("default", "Entity", "persons:1"))["name"],
         "duplicate_draft": await error_of(duplicate.draft_schema()),
@@ -4679,6 +4740,12 @@ async def write(graph):
             source_id="openers",
         )
     )
+    out["line_text"] = to_jsonable(
+        await openers.insert.text(
+            "Met with Ana.\nThe Stripe team met the University of Paris.\n- Stripe\n- Bob\nCarol, Dana\nlikes Erin\na,Gus\nb,Hal\nEach of Ivy",
+            source_id="lines",
+        )
+    )
     works_at = ids.relation_id("person:jane-doe", "WORKS_AT", "company:acme")
     out["rel_update"] = to_jsonable(
         await graph.relations.update(
@@ -5190,8 +5257,8 @@ async def write(graph):
         [h.id for h in (await mixed_schema.search("acme", types=["Organization"])).hits],
     ]
     out["mixed_case_merges"] = [
-        [(m.absorbed_id, m.survivor_id, m.reason) for m in mixed_fuzzy.merges],
-        [(m.absorbed_id, m.survivor_id, m.reason) for m in mixed_org.merges],
+        [(m.absorbed_id, m.survivor_id, m.reason, m.matched) for m in mixed_fuzzy.merges],
+        [(m.absorbed_id, m.survivor_id, m.reason, m.matched) for m in mixed_org.merges],
     ]
     batch_names = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_batch_names", resolver="default")
     merged_names = await batch_names.insert.facts(
@@ -5385,6 +5452,7 @@ async def write(graph):
     out["query_plans"] = await query_plans(graph)
     out["code_impact"] = await code_impact(graph)
     out["code_change_impact"] = await code_change_impact(graph)
+    out["code_unused"] = await code_unused(graph)
     out["code_at_commit"] = await code_at_commit(graph)
     out["code_commits"] = await code_commits(graph)
     out["diagrams"] = await diagrams(graph)
@@ -5419,6 +5487,7 @@ async def write(graph):
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_phrase_ranking"] = await phrase_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
+    out["retrieval_superseded"] = await superseded_context(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     out["retrieval_weak_seeds"] = await weak_seeds(graph)
     out["search"] = await search_hits(graph)
@@ -5805,6 +5874,7 @@ async def markdown_chunking(graph):
                     "# Table\n" + ("| A | B |\n| --- | --- |\n" + "| row | value |\n" * 10 + "\n") * 4,
                     "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n" * 24,
                     "# Setup\n```npm install``` installs it.\n- ```a`\n# Pricing\nbody",
+                    "# **Setup** [guide](https://x.y/a) `cli`\n## _Run_ `__init__` on ***snake_case***\nbody",
                 ]
             ],
             "arabic_list": [
@@ -6096,6 +6166,88 @@ async def supersede(graph):
     result = await clearing.relations.uncertify(older.id)
     assert not result.is_current and result.invalidated_by == newer.id
     assert [r.id for r in (await clearing.relations.list()).items] == [newer.id]
+    scheduled = await clearing.relations.end(newer.id, at="2099-01-01")
+    await clearing.entities.create("Bob", "Person")
+    replacement = await clearing.relations.create("person:bob", "WORKS_AT", "company:two", event_time="2030-01-01")
+    scheduled_end = [
+        [r.from_entity for r in (await clearing.relations.list(as_of="2031-01-01", known_at=cutoff)).items]
+        for cutoff in (None, scheduled.invalidated_known_at)
+    ]
+    await clearing.relations.delete(replacement.id)
+    scheduled_end_restored = [
+        [r.from_entity for r in (await clearing.relations.list(as_of=when)).items]
+        for when in ("2031-01-01", "2099-01-01")
+    ]
+    ranked_graph = SelfGraph(
+        graph.store, namespace=graph.namespace + "-scheduled-rank", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await ranked_graph.initialize()
+    await ranked_graph.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Person", "name": "Bob"},
+                {"type": "Company", "name": "Two"},
+            ]
+        }
+    )
+    ranked_old = await ranked_graph.relations.create("person:ann", "WORKS_AT", "company:two", event_time="2020-01-01")
+    await ranked_graph.relations.end(ranked_old.id, at="2099-01-01")
+    await ranked_graph.insert.facts(
+        {
+            "relations": [
+                {
+                    "from_entity": "person:ann",
+                    "type": "WORKS_AT",
+                    "to_entity": "company:two",
+                    "event_time": "2041-01-01",
+                }
+            ]
+        }
+    )
+    backdated = await ranked_graph.relations.create("person:bob", "WORKS_AT", "company:two", event_time="2030-01-01")
+    scheduled_rank = [
+        [r.from_entity for r in (await ranked_graph.relations.list(as_of=when)).items]
+        for when in ("2031-01-01", "2042-01-01")
+    ]
+    await ranked_graph.relations.delete(backdated.id)
+    result = await ranked_graph.insert.facts(
+        {
+            "relations": [
+                {
+                    "from_entity": "person:bob",
+                    "type": "WORKS_AT",
+                    "to_entity": "company:two",
+                    "event_time": "2050-01-01",
+                }
+            ]
+        }
+    )
+    scheduled_warnings = [w.code for w in result.warnings]
+    await ranked_graph.relations.delete(result.relations[0].id)
+    late = SelfGraph(
+        graph.store, namespace=graph.namespace + "-late-end", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await late.initialize()
+    await late.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Company", "name": "One"},
+                {"type": "Company", "name": "Two"},
+            ]
+        }
+    )
+    first = await late.relations.create("person:ann", "WORKS_AT", "company:one", event_time="2020-01-01")
+    second = await late.relations.create("person:ann", "WORKS_AT", "company:two", event_time="2030-01-01")
+    cutoff = await late.relations.end(first.id, at="2099-01-01")
+    late_end = [
+        [r.to_entity for r in (await late.relations.list(as_of="2031-01-01")).items],
+        json_iso(cutoff.invalidated_at),
+    ]
+    await late.relations.delete(second.id)
+    for when in ("2031-01-01", "2099-01-01"):
+        late_end.append([r.to_entity for r in (await late.relations.list(as_of=when)).items])
     for side in ("from", "to"):
         strict = SelfGraph(
             graph.store,
@@ -6194,7 +6346,14 @@ async def supersede(graph):
         [link("ann", "initech", 2026)],
         [link("ann", "globex", 2024), link("bob", "acme", 2022)],
     ]
-    out = {"warnings": []}
+    out = {
+        "warnings": [],
+        "scheduled_end": scheduled_end,
+        "scheduled_end_restored": scheduled_end_restored,
+        "scheduled_rank": scheduled_rank,
+        "scheduled_warnings": scheduled_warnings,
+        "late_end": late_end,
+    }
     for batch in batches:
         result = await graph.insert.facts({"relations": batch})
         out["warnings"].append([w.code for w in result.warnings])
@@ -6863,6 +7022,42 @@ async def phrase_ranking(graph):
     return {"hits": hits, "context": (await g.retrieve("where is the linear api key")).context}
 
 
+async def superseded_context(graph):
+    """Retrieve over superseded facts and reversed decisions, now and at an earlier time, in full and under a budget.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): the context and the records' ids and labels of each read.
+    """
+    lives_in = {"type": "LIVES_IN", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["City"]}}
+    g = SelfGraph(
+        store=graph.store,
+        namespace=f"{graph.namespace}_superseded",
+        schema={"relations": [lives_in]},
+        contradiction="supersede",
+    )
+    for year, city in enumerate(["Hamburg", "Berlin", "Paris", "Oslo", "Rome", "Madrid", "Lisbon", "Munich"], 2010):
+        relation = {"from_entity": "person:ann", "type": "LIVES_IN", "to_entity": f"city:{city.lower()}"}
+        facts = {
+            "entities": [{"type": "Person", "name": "Ann"}, {"type": "City", "name": city}],
+            "relations": [{**relation, "event_time": f"{year}-03-01"}],
+        }
+        await g.insert.text(f"Ann lives in {city}.", source_id=city, event_time=f"{year}-03-01", facts=facts)
+    for i, status in enumerate(["reversed", "reversed", "active"]):
+        fields = {"id": f"decision:{i}", "outcome_entity": "person:ann", "status": status}
+        await g.decisions.create(f"Where Ann lives, take {i}", **fields)
+    out = []
+    for options in (
+        {},
+        {"budget_tokens": 60},
+        {"rerank": "lexical", "diversity": 0.5},
+        {"as_of": "2012-06-01"},
+        {"context_format": "compact", "numbered": True},
+    ):
+        found = await g.retrieve("Where does Ann live?", **options)
+        out.append([found.context, [[r.id, r.labels] for r in found.context_records]])
+    return out
+
+
 async def rerank_tiers(graph):
     """Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
 
@@ -7017,6 +7212,8 @@ async def weak_seeds(graph):
         result = await g.retrieve("Quartz outage", strategy=strategy, max_nodes=9, budget_tokens=80)
         out[strategy] = {"entities": [e.id for e in result.subgraph.entities], "context": result.context}
         out[f"{strategy}_all"] = (await g.retrieve("Quartz outage", strategy=strategy)).context
+    await g.entities.create("listItems", "Thing", aliases=["item lister"])
+    out["type_words"] = (await g.retrieve("things about an outage", max_nodes=6)).context
     return out
 
 
@@ -7313,6 +7510,7 @@ async def code_at_commit(graph):
             await error_of(g.code.impact("function:s.py:total", at_commit="aaaa")),
             await error_of(g.neighbors("function:s.py:total", at_commit="deadbeef")),
             await error_of(g.neighbors("function:s.py:total", as_of="bogus", at_commit="deadbeef")),
+            await error_of(g.neighbors("function:s.py:total", known_at="2999-01-01")),
         ],
     }
 
@@ -7462,6 +7660,42 @@ async def code_impact(graph):
                 await error_of(g.code.impact("function:a", limit=0)),
                 await error_of(g.code.impact("function:a", types=[])),
                 await error_of(g.code.impact("nocolon")),
+            ],
+        }
+    )
+
+
+async def code_unused(graph):
+    """List unused functions with each flag, the endpoints that reach a symbol, and what each language exports.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): the results, each declaration's exported mark, and the errors.
+    """
+    fixtures = Path(__file__).parents[3] / "tests" / "fixtures"
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unused")
+    await g.code.index(str(fixtures / "code-unused"))
+    marked = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_exports")
+    await marked.code.index(str(fixtures / "code-exports"))
+    listed = (await marked.entities.list(limit=500)).items
+    return to_jsonable(
+        {
+            "unused": [
+                await g.code.unused(),
+                await g.code.unused(limit=2),
+                await g.code.unused(skip_handlers=True, skip_tests=True),
+                await g.code.unused(skip_exported=True),
+            ],
+            "endpoints": [
+                await g.code.endpoints("function:store.py:_row"),
+                await g.code.endpoints("function:store.py:_row", limit=1),
+            ],
+            "exported": [[e.id, e.properties["exported"]] for e in listed if "exported" in e.properties],
+            "errors": [
+                await error_of(g.code.unused(limit=0)),
+                await error_of(g.code.unused(skip_exported=1)),
+                await error_of(g.code.unused(skip_test=True)),
+                await error_of(g.code.endpoints("function:zed")),
+                await error_of(g.code.endpoints("function:store.py:_row", limit=0)),
             ],
         }
     )
@@ -7659,6 +7893,7 @@ async def citations(graph):
         "Zoë rides Via to Århus in 2021 [1].",
         "Bob asked “Why?” Zoë lives in Århus [2].",
         "U.S. schools expanded (for now.) Zoë lives in Århus [2].",
+        "I don't know. Zoë lives in Århus [1-2]. She moved in 2021 [^1]. Oslo hosts 9 schools 【1, 3–4】。",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
@@ -7734,6 +7969,8 @@ async def text_summaries(graph):
         await g.preferences.create("person:zoë", "home", "city:århus"),
         await g.sources.get("s"),
         await g.drop_namespace(dry_run=True),
+        await g.maintenance.decay(now="2026-01-01T00:00:00Z"),
+        await g.maintenance.prune(older_than=datetime.now(timezone.utc)),
     ]
     return [[summary(to_jsonable(r), verbose=1), summary(to_jsonable(r), quiet=True)] for r in results]
 
@@ -7972,7 +8209,16 @@ async def export_round_trip(graph):
     await g.insert.facts(EXPORT_LATER)
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
-    return to_jsonable({"first": first, "second": await back.export_facts()})
+    second = await back.export_facts()
+    await g.insert.facts(EXPORT_CHANGED)
+    stale = await g.insert.facts(first, placeholders=True)
+    return to_jsonable(
+        {
+            "first": first,
+            "second": second,
+            "stale": [[f"{w.code}: {w.message}" for w in stale.warnings], stale.outcomes, await g.export_facts()],
+        }
+    )
 
 
 def source_evidence_case():
@@ -8198,6 +8444,16 @@ async def diff_windows(graph):
                 "sources": [[v.source_id, v.id] for v in d.source_versions_added],
                 "limitations": d.limitations,
                 "limitation_codes": d.limitation_codes,
+                "changes": [
+                    [
+                        r.id,
+                        r.revision,
+                        None if r.changes is None else [[k, c.old, c.new] for k, c in r.changes.items()],
+                    ]
+                    for r in [*d.relations_revised, *d.preferences_revised]
+                ],
+                "updated": [[u.id, [[k, c.old, c.new] for k, c in u.changes.items()]] for u in d.entities_updated],
+                "reasons": [[r.id, r.invalidated_reason] for r in [*d.relations_retired, *d.preferences_retired]],
             }
         )
     return out
@@ -8373,7 +8629,13 @@ async def dump(graph, ns):
             ],
         }
     )
-    for question in ("Where does Ann work?", "Where does Smith live?", "Where does Smith work?", "who lives here"):
+    for question in (
+        "Where does Ann work?",
+        "Where does Smith live?",
+        "Where does Smith work?",
+        "who lives here",
+        "Wo ist Smiht, and does Tim ever live in Berlin?",
+    ):
         answerable.append(await nearby.check_answerable(question))
     seeded = {
         tier: await termed.retrieve("which employers hired staff members named Hopper", seeds=tier, depth=0)
@@ -8520,7 +8782,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
-            "export_facts": to_jsonable(await graph.export_facts()),
+            "export_facts": {**to_jsonable(await graph.export_facts()), "exported_at": None},
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),
@@ -9378,6 +9640,8 @@ async def main():
             result = await code_graph(graph, ENDPOINTS_FIXTURE)
         elif cmd == "code_self":
             result = await code_graph(graph, SELF_FIXTURE)
+        elif cmd == "code_workspace":
+            result = await code_graph(graph, WORKSPACE_FIXTURE)
         elif cmd == "code_types":
             result = await code_graph(graph, TYPES_FIXTURE)
         elif cmd == "code_narrow":
@@ -9390,6 +9654,8 @@ async def main():
             result = await code_graph(graph, SCRIPTS_FIXTURE)
         elif cmd == "code_go":
             result = await code_graph(graph, GO_FIXTURE)
+        elif cmd == "code_go_methods":
+            result = await code_graph(graph, GO_METHODS_FIXTURE)
         elif cmd == "code_rust":
             result = await code_graph(graph, RUST_FIXTURE)
         elif cmd == "code_jvm":

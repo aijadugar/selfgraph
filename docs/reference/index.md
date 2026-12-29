@@ -26,6 +26,7 @@ both SDKs. See [TypeScript](../typescript.md) for differences in names and setup
 | [Studio](../studio.md) | The local web app to browse a graph and its code, and repair it. |
 | [Errors](../errors.md) | Exceptions, messages, and logging. |
 | [TypeScript](../typescript.md) | The npm package and how it differs from Python. |
+| [Exported names](exports.md) | Each exported type and helper that other pages only use, and where it is explained. |
 
 ## Result field descriptions
 

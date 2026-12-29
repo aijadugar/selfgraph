@@ -6,6 +6,7 @@ from helpers import (
     ANN_ACME_GLOBEX,
     as_read,
     cli,
+    employment_graph,
     extracting_llm,
     fresh_graph,
     json_file,
@@ -291,7 +292,7 @@ def test_decision_steps_may_name_a_retired_relation():
     assert [(s.relation_id, s.to_entity) for s in dec.steps] == [(ACME, "company:acme")]
     created = run(g.decisions.create("Left Acme", steps=[ACME, GLOBEX], actor_entity="person:ann"))
     assert [s.relation_id for s in created.steps] == [ACME, GLOBEX]
-    with pytest.raises(ValidationError, match="decision step references unknown relation 'relation:ghost'"):
+    with pytest.raises(ValidationError, match=r"^unknown references \(decisions\[0\]\.steps\[0\]='relation:ghost'\)"):
         run(g.insert.facts({"decisions": [{**decision, "steps": ["relation:ghost"]}]}))
     with pytest.raises(ValidationError, match="decision step references unknown relation 'relation:ghost'"):
         run(g.decisions.create("Joined Acme", steps=["relation:ghost"], actor_entity="person:ann"))
@@ -1302,3 +1303,25 @@ def test_removed_sources_restore_the_displaced_relation_after_every_removed_one_
     for when, company in employers.items():
         found = run(g.neighbors("person:ann", types=["WORKS_AT"], direction="out", as_of=when))
         assert [n.entity.id for n in found.neighbors] == [f"company:{company}"]
+
+
+def test_versions_say_why_a_version_ended():
+    g = employment_graph("ended_reason", contradiction="supersede")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2000-01-01"))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2001-01-01"))
+    knows = run(g.relations.create("person:ann", "KNOWS", "company:acme"))
+    run(g.relations.end(knows.id))
+    run(
+        g.insert.facts(
+            {"relations": [{"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:globex"}]},
+            source_id="crm",
+        )
+    )
+    run(g.sources.retire("crm"))
+    advises = ids.relation_id("person:ann", "ADVISES", "company:globex")
+    reasons = {
+        rid: run(g.relations.versions(rid))[0].invalidated_reason for rid in (acme.id, globex.id, knows.id, advises)
+    }
+    assert reasons == {acme.id: "superseded", globex.id: None, knows.id: "ended", advises: "source"}
+    listed = run(g.relations.list(as_of="2100-01-01", include_invalidated=True)).items
+    assert {r.id: r.invalidated_reason for r in listed} == reasons

@@ -5,6 +5,7 @@ import logging
 import random
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from functools import cache, partial
@@ -41,6 +42,7 @@ from .code._git import commit_known_at
 from .contradiction import judge_contradictions
 from .errors import (
     CLOSED_MESSAGE,
+    CLOSED_READ_MESSAGE,
     CLOSED_WRITE_MESSAGE,
     EMBEDDER_HINT,
     RERANK_EMBEDDER_HINT,
@@ -50,7 +52,7 @@ from .errors import (
     needs_llm,
 )
 from .extraction.chunking import Chunking
-from .extraction.extractor import LLMExtractor
+from .extraction.extractor import _FALLBACK_TYPE, LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import (
     _require_namespace,
@@ -59,7 +61,6 @@ from .ids import (
     decision_id,
     entity_id,
     source_node_id,
-    text_version_id,
     type_name,
 )
 from .insert import Insert
@@ -99,7 +100,7 @@ from .models import (
     check_options,
 )
 from .protocols import STORE_METHODS, Extractor, GraphPrimitives, GraphStore, Provider, Reranker
-from .provenance import link_version, record_source
+from .provenance import insert_version, link_version, record_source, version_fields
 from .resolution import (
     EntityResolver,
     Resolution,
@@ -134,6 +135,7 @@ from .schema import (
     enforce_schema,
     log_schema_warnings,
     outdated_schema,
+    relation_type_forms,
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
@@ -207,6 +209,19 @@ def _warn_unisolated(store: GraphStore) -> None:
         "through one store object (docs/backends.md#concurrency)",
         type(store).__name__,
     )
+
+
+def _require_filters(**filters: object) -> None:
+    """Validate each filter list given to search or retrieve: a list of strings that names at least one.
+
+    @param filters (object): each filter by its option name, None when not given.
+    @return (None): nothing; raises ValidationError for the first bad one.
+    """
+    for name, given in filters.items():
+        if given is not None:
+            _ops._require_list(name, given)
+            if not given:
+                raise ValidationError(f"{name} must name at least one {name[:-1].replace('_', ' ')}", field=name)
 
 
 def _restated(
@@ -311,8 +326,12 @@ async def _over_stored(
     default_event_time: datetime | None,
     created_at: datetime,
     original: DecisionTraceInput | None,
+    exported_at: datetime | None,
+    adds_only: bool,
+    before: dict[str, tuple[DecisionTrace | None, bool]],
 ) -> tuple[DecisionTraceInput, list[InsertWarning]]:
-    """Merge an inserted decision over the stored one, keeping one written by hand as it is when a source states it.
+    """Merge an inserted decision over the stored one, keeping the stored values the insert may not replace: those of
+    one written by hand that a source states, and those keep_decision keeps.
 
     @param tx (GraphPrimitives): the transaction.
     @param ns (str): the namespace.
@@ -323,6 +342,10 @@ async def _over_stored(
     @param created_at (datetime): the insert's timestamp, which a decision this insert created carries.
     @param original (DecisionTraceInput | None): the decision before the merges of this insert, or None when none
         rewrote it.
+    @param exported_at (datetime | None): when the facts were exported, or None.
+    @param adds_only (bool): the graph's inserts may not change a stored decision.
+    @param before (dict[str, tuple[DecisionTrace | None, bool]]): each decision of this insert as stored before it, and
+        whether only its sources reversed it; added to, so a repeated id is judged by what was stored.
     @return (tuple[DecisionTraceInput, list[InsertWarning]]): the decision to write, and its warnings.
     """
     stored = await _ops.get_trace(tx, ns, tid)
@@ -331,7 +354,12 @@ async def _over_stored(
         if kept is not None:
             return kept
     revived = stored is not None and await _ops.reversed_by_source(tx, ns, stored)
-    return _drop_chosen(_restated(dec, stored, default_event_time, revived), tid, stored, original)
+    held, was_revived = before.setdefault(tid, (stored, revived))
+    dec = _restated(dec, stored, default_event_time, revived)
+    kept, notes = _ops.keep_decision(dec, held, was_revived, exported_at, adds_only)
+    same = (kept.outcome_entity, kept.alternative_entities) == (dec.outcome_entity, dec.alternative_entities)
+    kept, dropped = _drop_chosen(kept, tid, stored, original if same else None)
+    return kept, [*notes, *dropped]
 
 
 class _ConnectionOptions(TypedDict, total=False):
@@ -352,12 +380,15 @@ class _ConnectionOptions(TypedDict, total=False):
     llm_timeout: float | str | None
     llm_concurrency: int | str | None
     llm_max_tokens: int | str | None
+    llm_max_retries: int | str | None
+    llm_requests_per_minute: int | str | None
     schema: str | Schema | Mapping[str, Any] | None
     instructions: str | ExtractionInstructions | Mapping[str, Any] | None
     prompts: str | ExtractionPrompts | Mapping[str, Any] | None
     schema_mode: SchemaMode | None
     resolver: ResolverMode | None
     contradiction: ContradictionMode | None
+    extraction: tiers.ExtractionTier | None
     level: tiers.Level | None
     max_tier: tiers.Level | None
     read_only: bool | str | None
@@ -416,6 +447,22 @@ class _RetrieveOptions(TypedDict, total=False):
     diversity: float
     context_format: ContextFormat | ContextRenderer
     explain: bool
+    max_passages: int
+    types: list[str] | None
+    relation_types: list[str] | None
+    source_ids: list[str] | None
+
+
+def _report(progress: Callable[[int, int], object] | None, kinds: tuple[Sequence[object], ...], kind: int) -> None:
+    """Tell an insert's progress callback how many facts are written after one kind of them is.
+
+    @param progress (Callable[[int, int], object] | None): the callback, or None for none.
+    @param kinds (tuple[Sequence[object], ...]): the entities, relations, preferences, and decisions being written.
+    @param kind (int): the index of the kind just written.
+    @return (None): nothing.
+    """
+    if progress is not None:
+        progress(sum(map(len, kinds[: kind + 1])), sum(map(len, kinds)))
 
 
 class SelfGraph:
@@ -562,8 +609,9 @@ class SelfGraph:
         self._extraction = None if extraction is None else tiers.clamp("extraction", extraction, max_tier)
         self._extraction_logged: set[str] = set()
         self._llm = default_llm
+        self._llm_arg = llm
         extracts = self._extraction == "llm" and extractor is None
-        self._passes = resolved_passes(tasks, default_llm, llm) if extracts else {}
+        self._passes: LLMTasks = resolved_passes(tasks, default_llm, llm) if extracts else {}
         if self._extraction == "llm" and extractor is not None and default_llm is None and not tasks:
             raise needs_llm("extraction 'llm'")
 
@@ -617,10 +665,10 @@ class SelfGraph:
         self._schema = as_schema(schema)
         self._schema_unsaved = self._schema is not None
         self._schema_mode: SchemaMode = schema_mode
-        self._finishes_incomplete = True
+        self._adds_only = False
         self._ready = False
         self._closed = False
-        self._writes: set[asyncio.Future[None]] = set()
+        self._writes: set[Future[None]] = set()
         self._abandoned = False
 
         self.entities = Entities(self)
@@ -722,6 +770,18 @@ class SelfGraph:
             return tier, as_resolver(tier, self._resolver_llm)
         return "custom", as_resolver(resolver, self._resolver_llm)
 
+    def _extraction_passes(self, extraction: object) -> tuple[str, LLMTasks]:
+        """Validate a per-call extraction tier, lower it to the cost cap, and resolve the LLM passes it runs.
+
+        @param extraction (object): "off", "regex", "spacy", or "llm".
+        @return (tuple[str, LLMTasks]): the tier and its passes; raises ValidationError for llm without an LLM.
+        """
+        tiers.require_tier("extraction", extraction)
+        tier = tiers.clamp("extraction", str(extraction), self._max_tier)
+        if tier != "llm" or self._passes or self._extractor is not None:
+            return tier, self._passes
+        return tier, resolved_passes(self._llm_tasks, self._llm, self._llm_arg)
+
     def _contradiction_tier(self, mode: object) -> ContradictionMode:
         """Validate a contradiction mode and lower it to the cost cap.
 
@@ -784,41 +844,60 @@ class SelfGraph:
         require_schema_for_mode(self._schema_mode, self._schema or incoming)
 
     @asynccontextmanager
-    async def _writing(self) -> AsyncIterator[None]:
-        """Count the body as a running write that close waits for; a write nested in another counts once."""
+    async def _writing(self, read: bool = False, checks: bool = False) -> AsyncIterator[None]:
+        """Count the body as a running call that close waits for; a call nested in another counts once.
+
+        @param read (bool): True for a read, which fails with the read message when close stops waiting for it.
+        @param checks (bool): True for a body that checks its arguments first, as every read does; on a closed graph
+            it runs uncounted, so a bad argument is reported as such and its first use of the store as graph_closed.
+        @return (AsyncIterator[None]): the scope.
+        """
         outer = _WRITING.get()
-        if id(self) in outer:
+        nested = id(self) in outer
+        if nested and read:
             yield
             return
-        if self._closed:
-            raise StoreError(CLOSED_MESSAGE, code="graph_closed")
-        done = asyncio.get_running_loop().create_future()
-        self._writes.add(done)
+        if not nested and self._closed:
+            if not (read or checks):
+                raise StoreError(CLOSED_MESSAGE, code="graph_closed")
+            yield
+            return
+        done: Future[None] | None = None if nested else Future()
+        if done is not None:
+            self._writes.add(done)
         token = _WRITING.set(outer | {id(self)})
         try:
             yield
         except Exception as exc:
-            if self._abandoned:
-                raise StoreError(CLOSED_WRITE_MESSAGE, code="graph_closed") from exc
+            if self._abandoned and not (isinstance(exc, StoreError) and exc.code == "graph_closed"):
+                raise StoreError(CLOSED_READ_MESSAGE if read else CLOSED_WRITE_MESSAGE, code="graph_closed") from exc
             raise
         finally:
             _WRITING.reset(token)
-            self._writes.discard(done)
-            done.set_result(None)
+            if done is not None:
+                self._writes.discard(done)
+                done.set_result(None)
 
     async def _load_schema(self) -> None:
         """Adopt the namespace's stored schema when none was passed, warning when the passed one differs.
 
+        A stored schema that no longer validates fails only when none was passed; the next write replaces it.
+
         @return (None): nothing.
         """
         document = await _ops.stored_schema(self.store, self.namespace)
-        stored = as_schema(document)
+        try:
+            stored = as_schema(document)
+        except ValidationError:
+            if self._schema is None:
+                raise
+            stored = None
         outdated = None if self._schema is None else outdated_schema(self.namespace, self._schema, document)
         if self._schema is None:
             self._schema = stored
         elif outdated is not None:
             _log.warning("%s; this graph's writes fail with schema_outdated", outdated)
-        elif stored is not None and stored != self._schema:
+        elif document is not None and stored != self._schema:
             _log.warning(
                 "namespace %r stores a different schema; "
                 "this graph uses the one passed and stores it on its next write",
@@ -866,18 +945,18 @@ class SelfGraph:
         reader = await self._reader()
         if at_commit is not None:
             known = await commit_known_at(reader, self.namespace, at_commit, known_at)
-            at = _ops.parse_as_of(as_of, known, valid_from, valid_to, valid_mode)
+            at = _ops.parse_as_of(as_of, known, valid_from, valid_to, valid_mode, stored=True)
         held = self._schedule if getattr(self.store, "seed_candidates", None) is None else None
         return await _ops.read_at(reader, self.namespace, at, held)
 
     async def close(self) -> None:
-        """Wait for running writes, close the store if no other open SelfGraph holds it; later calls fail."""
+        """Wait for running reads and writes, close the store if no other open SelfGraph holds it; later calls fail."""
         if self._closed:
             return
         self._closed = True
         try:
             if self._writes:
-                await asyncio.wait(set(self._writes), timeout=_CLOSE_WAIT)
+                await asyncio.wait({asyncio.wrap_future(done) for done in self._writes.copy()}, timeout=_CLOSE_WAIT)
         finally:
             self._abandoned = bool(self._writes)
             try:
@@ -1022,6 +1101,10 @@ class SelfGraph:
         diversity: float = 0.0,
         context_format: ContextFormat | ContextRenderer = "prompt",
         explain: bool = False,
+        max_passages: int = 6,
+        types: list[str] | None = None,
+        relation_types: list[str] | None = None,
+        source_ids: list[str] | None = None,
         **options: Unpack[_NoOptions],
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -1060,9 +1143,16 @@ class SelfGraph:
             context_format: a named or caller-supplied renderer.
             explain: give each seed the parts of its score in parts: words (BM25), substring, phrase, and
                 embedding.
+            max_passages: the most source passages to quote, 0 for graph records only.
+            types: keep only entities of these types and the relations among them; the walk still passes through
+                others, and entity_ids are always kept. A schema alias matches its type, and a type its subtypes.
+            relation_types: walk and keep only relations of these types; with a schema, an alias matches its type.
+            source_ids: keep only the passages of these sources, and the facts and entities with evidence from them
+                or that a kept fact names.
 
         Returns:
-            the seeds, the collected subgraph, the assembled context, and the hubs reached.
+            the seeds, the collected subgraph, the assembled context, and the hubs reached, with
+            context_tokens, omitted_records (the records the budget left out), and max_nodes_reached.
         """
         check_options(
             "retrieve",
@@ -1087,6 +1177,10 @@ class SelfGraph:
                 "diversity",
                 "context_format",
                 "explain",
+                "max_passages",
+                "types",
+                "relation_types",
+                "source_ids",
             ],
         )
         if query is None and entity_ids is None:
@@ -1107,12 +1201,19 @@ class SelfGraph:
         rerank_tier = self._rerank if rerank is None else self._rerank_tier(rerank)
         if not isinstance(walk_strategy, str):
             raise ValidationError(f"strategy must be a string, got {type_name(walk_strategy)}")
-        for name, value in (("depth", depth), ("k", k), ("max_nodes", max_nodes), ("budget_tokens", budget_tokens)):
+        for name, value in (
+            ("depth", depth),
+            ("k", k),
+            ("max_nodes", max_nodes),
+            ("budget_tokens", budget_tokens),
+            ("max_passages", max_passages),
+        ):
             _ops._require_int(name, value)
         depth = int(depth)
         k = int(k)
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
+        _require_filters(types=types, relation_types=relation_types, source_ids=source_ids)
         _ops._require_bool("skip_hubs", skip_hubs)
         _ops._require_bool("explain", explain)
         _require_unit("diversity", diversity, finite=True, field="diversity")
@@ -1136,6 +1237,12 @@ class SelfGraph:
             diversity=diversity,
             context_format=context_format,
             explain=explain,
+            max_passages=int(max_passages),
+            types=types,
+            relation_types=None
+            if relation_types is None
+            else frozenset(form for t in relation_types for form in relation_type_forms(t, self.schema)),
+            source_ids=source_ids,
         )
 
     @counted("check_citations")
@@ -1145,7 +1252,7 @@ class SelfGraph:
         """Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
 
         Args:
-            answer: the answer, citing context records as [n] or [n, m].
+            answer: the answer, citing context records as [n], [n, m], [n-m], [^n], or 【n】.
             evidence: the RetrievalResult of retrieve(numbered=True), its JSON, or its evidence list.
 
         Returns:
@@ -1171,6 +1278,7 @@ class SelfGraph:
         valid_to: date | str | None = None,
         valid_mode: Literal["overlaps", "starts"] = "overlaps",
         explain: bool = False,
+        source_ids: list[str] | None = None,
         **options: Unpack[_NoOptions],
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
@@ -1191,6 +1299,7 @@ class SelfGraph:
             valid_mode: "overlaps" or "starts", as retrieve takes it.
             explain: give each hit the parts of its score in parts: words (BM25), substring, phrase, embedding,
                 and rerank.
+            source_ids: keep only the passages of these sources and the entities with evidence from them.
 
         Returns:
             the hits as {kind, id, score, matched, entity or passage}, best first, ties by id, and
@@ -1211,17 +1320,14 @@ class SelfGraph:
                 "valid_to",
                 "valid_mode",
                 "explain",
+                "source_ids",
             ],
         )
         if not isinstance(query, str):
             raise ValidationError(f"query must be a string, got {type_name(query)}")
         if not query.strip():
             raise ValidationError("query cannot be empty")
-        for name, given in (("types", types), ("kinds", kinds)):
-            if given is not None:
-                _ops._require_list(name, given)
-                if not given:
-                    raise ValidationError(f"{name} must name at least one {name[:-1]}", field=name)
+        _require_filters(types=types, kinds=kinds, source_ids=source_ids)
         wrong = next((kind for kind in kinds or () if kind not in KINDS), None)
         if wrong is not None:
             raise ValidationError(f"kinds must be entity or passage, got {wrong!r}", field="kinds")
@@ -1242,6 +1348,7 @@ class SelfGraph:
             rerank=rerank_tier,
             as_of=at,
             explain=explain,
+            source_ids=source_ids,
         )
 
     @_store_call
@@ -1279,8 +1386,9 @@ class SelfGraph:
              depth: the most hops between matched entities.
 
          Returns:
-             the verdict, each term's coverage, the missing terms, the hub-only pairs, the matched stored values,
-             what is missing and why, and the terms several entities match.
+             the verdict, each term's coverage, the missing terms, the hops between joined terms, the hub-only pairs,
+             the matched stored values, what is missing and why with a close stored name, and the terms several
+             entities match.
         """
         check_options("check_answerable", options, ["terms", "as_of", "known_at", "depth"])
         if not isinstance(question, str) or not question.strip():
@@ -1471,7 +1579,7 @@ class SelfGraph:
         that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the
         index lint.
 
-        @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
+        @return (Readiness): ready, reachable, any connection error, the graph's tiers, the counts, and the lint issues.
         """
         fields = {
             "store": type(self.store).__name__,
@@ -1487,9 +1595,18 @@ class SelfGraph:
             similar = [] if counts["entities"] else await namespace_lint(reader, self.namespace)
         except StoreError as exc:
             scans = exc.code == "unsupported_read"
-            return Readiness(ready=scans, reachable=scans, error=str(exc), error_code=exc.code, lint=indexes, **fields)
+            return Readiness(
+                ready=scans,
+                reachable=scans,
+                error=str(exc),
+                error_code=exc.code,
+                tiers=self.tiers,
+                lint=indexes,
+                **fields,
+            )
         lint = [*issues, *indexes, *similar]
-        return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=lint, **fields)
+        ready = counts["entities"] > 0
+        return Readiness(ready=ready, reachable=True, tiers=self.tiers, counts=counts, lint=lint, **fields)
 
     @overload
     async def suggest_schema(
@@ -1538,8 +1655,9 @@ class SelfGraph:
     async def namespaces(self) -> list[NamespaceInfo]:
         """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
 
-        Each one carries its entity and current relation counts, read with a few count queries rather than a read of
-        every item. A namespace with nothing stored is not listed.
+        Each one carries its counts of entities, current relations and preferences, their retired versions, decisions,
+        sources, and passages, read with a few count queries rather than a read of every item. A namespace with nothing
+        stored is not listed.
 
         @return (list[NamespaceInfo]): the namespaces in name order.
         """
@@ -1573,10 +1691,11 @@ class SelfGraph:
         Entities come with aliases, external ids, and properties; current relations with properties, evidence, and
         certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions
         and source history are left out, so inserting the export into an empty namespace and exporting again gives
-        the same JSON.
+        the same JSON but for exported_at, the time that keeps a later insert from undoing newer writes.
 
         @return (ExportFacts): the facts, whose model_dump keeps only the fields each record sets.
         """
+        exported_at = now()
         reader = await self._reader()
         ns = self.namespace
         evidence: dict[str, list] = {}
@@ -1588,6 +1707,7 @@ class SelfGraph:
             evidence,
             await _ops._paged(partial(_ops.list_preferences, reader, ns, subject_entity=None, key=None, stance=None)),
             await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None)),
+            exported_at,
         )
 
     @_store_call
@@ -1606,9 +1726,9 @@ class SelfGraph:
     @_store_call
     @counted("import_snapshot")
     async def import_snapshot(
-        self, rows: Sequence[SnapshotRow | dict[str, Any]], **options: Unpack[_NoOptions]
+        self, rows: Sequence[SnapshotRow | dict[str, Any]], *, replace: bool = False, **options: Unpack[_NoOptions]
     ) -> SnapshotImport:
-        """Restore an export_snapshot into this graph's namespace, which must hold no data.
+        """Restore an export_snapshot into this graph's namespace, which must hold no data unless replace is passed.
 
         Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
         validated against the schema. The namespace may differ from the one the snapshot was exported from. The
@@ -1617,19 +1737,35 @@ class SelfGraph:
         anything is written.
 
         @param rows (Sequence[SnapshotRow | dict[str, Any]]): the rows export_snapshot returned, or their JSON objects.
+        @param replace (bool): drop what the namespace holds and restore the snapshot in its place, in one
+            transaction on transactional stores; on an auto-commit store a failed restore leaves the namespace dropped.
         @return (SnapshotImport): the nodes and edges written.
         """
-        check_options("import_snapshot", options, [])
+        check_options("import_snapshot", options, ["replace"])
+        _ops._require_bool("replace", replace)
         checked = check_snapshot(rows)
         async with self._writing():
             if not self._ready:
                 await self._prepare(snapshot_schema(checked))
             _warm_write_patterns()
-            written = await self._run_tx(lambda tx: restore_rows(tx, self.namespace, checked), True)
+            written = await self._run_tx(lambda tx: self._restore(tx, checked, replace), True)
             if self._schema is None:
                 await self._load_schema()
             self._ready = True
         return written
+
+    async def _restore(self, tx: GraphPrimitives, rows: list[dict[str, Any]], replace: bool) -> SnapshotImport:
+        """Write checked snapshot rows into the namespace, first dropping what it holds when replace is set.
+
+        @param tx (GraphPrimitives): the write's transaction.
+        @param rows (list[dict[str, Any]]): node and edge rows from check_snapshot.
+        @param replace (bool): drop the namespace first, storing this graph's schema again when it has one.
+        @return (SnapshotImport): the nodes and edges written.
+        """
+        if replace:
+            await drop_rows(tx, self.namespace)
+            await self._save_schema(tx)
+        return await restore_rows(tx, self.namespace, rows)
 
     @_store_call
     @counted("drop_namespace")
@@ -1689,7 +1825,7 @@ class SelfGraph:
         """
         async with self._writing():
             await self._ensure_ready()
-            _warm_write_patterns()
+            await asyncio.to_thread(_warm_write_patterns)
             return await self._run_tx(fn, bump)
 
     async def _run_tx(self, fn: Callable[[GraphPrimitives], Awaitable[_T]], bump: bool) -> _T:
@@ -1736,23 +1872,30 @@ class SelfGraph:
         @return (_T): the op's result.
         """
 
-        async def write(tx: GraphPrimitives) -> _T:
-            """Collect one write attempt's warnings. @param tx (GraphPrimitives): transaction. @return (_T): result."""
-            found: list[InsertWarning] = []
-            token = _WRITE_WARNINGS.set(found)
-            try:
-                since = now()
-                result = await op(tx, self.namespace, *args, **kwargs)
-                records: list[Any] = result if isinstance(result, list) else [result]
-                _ops.stamp_outcomes(records, since)
-                for record in records:
-                    if hasattr(record, "warnings"):
-                        record.warnings.extend(w for w in found if w not in record.warnings)
-                return result
-            finally:
-                _WRITE_WARNINGS.reset(token)
+        return await self._in_tx(lambda tx: self._noted(tx, op, *args, **kwargs))
 
-        return await self._in_tx(write)
+    async def _noted(self, runner: GraphPrimitives, op: Callable[..., Awaitable[_T]], *args: Any, **kwargs: Any) -> _T:
+        """Run a write, or the plan of one, and add the warnings it raised to the records it returns.
+
+        @param runner (GraphPrimitives): the transaction, or a reader for a plan.
+        @param op (Callable[..., Awaitable[_T]]): the operation, given the runner, the namespace, and the arguments.
+        @param args (Any): its positional arguments.
+        @param kwargs (Any): its keyword arguments.
+        @return (_T): its result.
+        """
+        found: list[InsertWarning] = []
+        token = _WRITE_WARNINGS.set(found)
+        try:
+            since = now()
+            result = await op(runner, self.namespace, *args, **kwargs)
+            records: list[Any] = result if isinstance(result, list) else [result]
+            _ops.stamp_outcomes(records, since)
+            for record in records:
+                if hasattr(record, "warnings"):
+                    record.warnings.extend(w for w in found if w not in record.warnings)
+            return result
+        finally:
+            _WRITE_WARNINGS.reset(token)
 
     async def _schema_check(self, runner: GraphPrimitives, facts: Extraction, before: Extraction | None = None) -> None:
         """Check a single entity or relation write against the graph schema, logging warnings in warn mode.
@@ -1825,7 +1968,7 @@ class SelfGraph:
         log_schema_warnings(found)
         return rel
 
-    def _build_extractor(
+    async def _build_extractor(
         self,
         call_instructions: ExtractionInstructions | None,
         call_prompts: ExtractionPrompts | None,
@@ -1833,6 +1976,7 @@ class SelfGraph:
         source_id: str | None = None,
         chunking: Chunking = "tokens",
         sizes: tuple[int, int] | None = None,
+        extraction: object = None,
     ) -> Extractor:
         """Choose the extractor for one insert: custom, then the one of the extraction tier, then the fallback.
 
@@ -1842,19 +1986,23 @@ class SelfGraph:
         @param source_id (str | None): the source id the warnings belong to.
         @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+        @param extraction (object): the per-call extraction tier, or None for the graph's.
         @return (Extractor): the extractor.
         """
         if self._extractor is not None:
             return self._extractor
-        if self._extraction != "llm":
-            from .extraction.basic import NERExtractor, NoExtractor
+        tier, passes = (self._extraction, self._passes) if extraction is None else self._extraction_passes(extraction)
+        if tier != "llm":
+            from .extraction.basic import NERExtractor, NoExtractor, load_spacy
 
-            if self._extraction == "off":
+            if tier == "off":
                 return NoExtractor()
-            return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
+            if tier != "regex":
+                await load_spacy()
+            return NERExtractor(engine=tier or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
-            llm_tasks=self._passes,
+            llm_tasks=passes,
             prompts=self._prompts,
             instructions=self._instructions,
             call_prompts=call_prompts,
@@ -1921,6 +2069,7 @@ class SelfGraph:
         held_facts: Sequence[HeldFact] = (),
         sizes: tuple[int, int] | None = None,
         guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
+        progress: Callable[[int, int], object] | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1952,6 +2101,8 @@ class SelfGraph:
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): run in the transaction before
             replace_source replaces anything; what it raises cancels the write.
+        @param progress (Callable[[int, int], object] | None): called with the facts written so far and the total after
+            each kind of fact is written.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1985,10 +2136,11 @@ class SelfGraph:
                 rewrite=partial(canonicalize_stored_types, tx, ns, schema=active_schema),
                 placeholders=missing,
             )
+            canonical, outdated, start = await _ops.keep_newer(tx, ns, canonical, default_event_time, caps)
             resolution = None
             if active_resolver is not None:
                 dated = [
-                    r if r.event_time is not None else r.model_copy(update={"event_time": default_event_time})
+                    r if r.event_time is not None else r.model_copy(update={"event_time": start})
                     for r in canonical.relations
                 ]
                 stamped = canonical.model_copy(update={"relations": dated})
@@ -2001,9 +2153,9 @@ class SelfGraph:
                     resolution = trim_resolution(resolution, resolved)
             max_count = mode == "strict" and conflicts != "off"
             checked = await enforce_schema(tx, ns, resolved, active_schema, mode, max_count=max_count, upsert=True)
-            found = [] if extracted else _ops.folded_warnings(canonical)
+            found = [*outdated, *([] if extracted else _ops.folded_warnings(canonical))]
             if mode == "strict" and conflicts == "warn":
-                await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
+                await _ops.require_max_count(tx, ns, caps, resolved.relations, start, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
             replaced = source_id if replace_source else None
@@ -2015,7 +2167,7 @@ class SelfGraph:
                     tx,
                     ns,
                     [(rel, []) for rel in resolved.relations],
-                    default_event_time=default_event_time,
+                    default_event_time=start,
                     created_at=created_at,
                     contradiction=conflicts,
                     caps=caps,
@@ -2031,12 +2183,15 @@ class SelfGraph:
                     created_at,
                     {ent.id or entity_id(ent.type, ent.name): ent.name for ent in resolved.entities},
                 )
+            report = partial(
+                _report, progress, (resolved.entities, resolved.relations, resolved.preferences, resolved.decisions)
+            )
             source_version: str | None = None
             base_evidence = []
             had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
-            before = None
+            before = version = None
             if source_id is not None:
-                version = text_version_id(source_id, parsed_text or "", sizes)
+                version = await insert_version(tx, ns, source_id, parsed_text, sizes, facts, replace_source)
                 before = await tx.get_node(ns, L_SOURCE_VERSION, version)
             restates = restated and before is not None
 
@@ -2055,6 +2210,7 @@ class SelfGraph:
                     chunking=chunking,
                     incomplete=incomplete,
                     sizes=sizes,
+                    version=version,
                 )
 
             await _ops.preserve_entity_writes(
@@ -2083,6 +2239,7 @@ class SelfGraph:
                 if resolution is None
                 else {eid: [list(s)] * len(base_evidence) for eid, s in resolution.entity_via.items()},
             )
+            report(0)
             if missing:
                 found.extend(map(_ops.placeholder_warning, await _ops.upsert_placeholders(tx, ns, missing, created_at)))
             items = [
@@ -2098,7 +2255,7 @@ class SelfGraph:
                 tx,
                 ns,
                 items,
-                default_event_time=default_event_time,
+                default_event_time=start,
                 created_at=created_at,
                 contradiction=conflicts,
                 caps=caps,
@@ -2108,26 +2265,39 @@ class SelfGraph:
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
+            report(1)
 
             preferences = await _ops.upsert_preferences(
                 tx,
                 ns,
                 list(resolved.preferences),
-                default_event_time=default_event_time,
+                default_event_time=start,
                 created_at=created_at,
                 warnings=found,
                 returned=returned,
                 source_id=source_id,
             )
             preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
+            report(2)
 
             decisions = []
             originals = _before_merges(resolution)
+            earlier: dict[str, tuple[DecisionTrace | None, bool]] = {}
             for dec in resolved.decisions:
                 tid = dec.id or decision_id(dec.actor_entity, dec.title)
                 await tx.lock_node(ns, L_TRACE, tid)
                 dec, notes = await _over_stored(
-                    tx, ns, tid, dec, source_id, default_event_time, created_at, originals.get(_decision_key(tid, dec))
+                    tx,
+                    ns,
+                    tid,
+                    dec,
+                    source_id,
+                    default_event_time,
+                    created_at,
+                    originals.get(_decision_key(tid, dec)),
+                    facts.exported_at,
+                    self._adds_only,
+                    earlier,
                 )
                 found.extend(notes)
                 decisions.append(
@@ -2148,6 +2318,7 @@ class SelfGraph:
                     )
                 )
 
+            report(3)
             stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
             if base_evidence:
                 await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
@@ -2172,16 +2343,15 @@ class SelfGraph:
                 produced = {r.id for r in relations}
                 at = aware(default_event_time or created_at)
                 stale = prior - produced - stated
-                if stale and not replace_source and not self._finishes_incomplete:
+                if stale and not replace_source and self._adds_only:
                     withheld = bool(stale - (await _ops._nodes_by_id(tx, ns, L_ENTITY, sorted(stale))).keys())
                 kept = (
-                    await _ops.held_targets(tx, ns, stale, [held], titles=held_titles)
+                    await _ops.held_targets(tx, ns, prior, [held], titles=held_titles)
                     if incomplete and held is not None
                     else set()
                 )
-                kept |= await _ops.restated_by_held(tx, ns, stale, held_facts)
-                if kept:
-                    await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
+                kept |= await _ops.restated_by_held(tx, ns, prior, held_facts)
+                kept = await _ops.keep_held(tx, ns, source_id, source_version, kept, stale, base_evidence, created_at)
                 retired, notes, marks = (
                     ([], [], [])
                     if withheld or (incomplete and held is None)
@@ -2200,8 +2370,15 @@ class SelfGraph:
                 found[:] = [*await _ops.recheck_value_changes(tx, ns, preferences, found), *notes]
                 if conflicts == "supersede" and retired:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
+                retried = completes and not withheld and not (incomplete and held is None)
+                loose = stale - kept - {e.id for e in entities} if retried else set()
+                await _ops.drop_stand_ins(tx, ns, source_id, loose, _FALLBACK_TYPE)
                 if replace_source:
                     if marks:
+                        changed, notes = await _ops.withdraw_values(tx, ns, source_id, marks, created_at)
+                        entities = [changed.get(e.id, e) for e in entities]
+                        relations = [changed.get(r.id, r) for r in relations]
+                        found.extend(notes)
                         await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                     diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
@@ -2212,7 +2389,8 @@ class SelfGraph:
                 else await merge_bridges(tx, ns, resolution.bridges, active_schema, source_id, left, caps)
             )
             if source_id is not None and source_version is not None:
-                await link_version(tx, ns, source_id, source_version, fingerprint, incomplete or withheld)
+                fields = version_fields(metadata, default_event_time)
+                await link_version(tx, ns, source_id, source_version, fingerprint, incomplete or withheld, fields)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),

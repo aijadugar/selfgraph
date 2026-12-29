@@ -18,6 +18,8 @@ from .retrieval import (
     _DIGIT,
     _DIGIT_GROUP,
     _FILLER,
+    _FOREIGN_WORDS,
+    _FUNCTION,
     _IRREGULAR,
     _STOPWORDS,
     _UNSPACED,
@@ -34,8 +36,10 @@ from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
 
-_MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
+_CITE = r"\^?(?:[0-9]{1,3}\s*[-\u2013]\s*[0-9]{1,3}|[0-9]+)"
+_MARKER = rf"(?:\[\s*{_CITE}(?:\s*,\s*{_CITE})*\s*\]|\u3010\s*{_CITE}(?:\s*,\s*{_CITE})*\s*\u3011)"
 _MARKERS = re.compile(_MARKER)
+_RANGE = re.compile(r"([0-9]+)(?:\s*[-\u2013]\s*([0-9]+))?")
 _SENTENCE_END = re.compile(
     rf"""(?<![.!?])([.!?]+)["”'’)»]?((?:\s*{_MARKER})*)(?=\s+(\S)|$)|[。！？]+[”’」』）]*(?:\s*{_MARKER})*"""
 )
@@ -47,193 +51,18 @@ _ABBREV = LazyPattern(
 _ENDING = LazyPattern(f"(?i){_CLITIC._source}")
 _SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
 _ELISION = LazyPattern(rf"(?i)(?<![{WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?=[{LETTER_CLASS}])")
-_COMMON = (
-    _STOPWORDS
-    | _FILLER
-    | frozenset({"also", "am", "been", "being", "both", "but", "each", "he", "her", "here", "him", "his", "if", "may"})
-    | frozenset({"might", "must", "no", "nor", "not", "only", "she", "so", "than", "then", "these", "this", "those"})
-    | frozenset({"too", "us", "very", "yes", "yet"})
-)
-_FOREIGN = frozenset(
-    _fold(word)
-    for word in (
-        "le",
-        "la",
-        "les",
-        "un",
-        "une",
-        "des",
-        "du",
-        "de",
-        "au",
-        "aux",
-        "et",
-        "ou",
-        "en",
-        "dans",
-        "sur",
-        "est",
-        "sont",
-        "été",
-        "être",
-        "ce",
-        "cet",
-        "cette",
-        "ces",
-        "qui",
-        "que",
-        "ne",
-        "pas",
-        "se",
-        "sa",
-        "ses",
-        "leur",
-        "leurs",
-        "il",
-        "elle",
-        "ils",
-        "elles",
-        "nous",
-        "vous",
-        "je",
-        "y",
-        "avec",
-        "sans",
-        "sous",
-        "entre",
-        "aussi",
-        "mais",
-        "donc",
-        "dont",
-        "où",
-        "lui",
-        "ont",
-        "el",
-        "los",
-        "las",
-        "una",
-        "unos",
-        "unas",
-        "del",
-        "al",
-        "es",
-        "fue",
-        "ser",
-        "su",
-        "sus",
-        "lo",
-        "por",
-        "para",
-        "como",
-        "más",
-        "pero",
-        "este",
-        "esta",
-        "estos",
-        "estas",
-        "gli",
-        "di",
-        "della",
-        "dei",
-        "degli",
-        "delle",
-        "dello",
-        "alla",
-        "agli",
-        "alle",
-        "nel",
-        "nella",
-        "nei",
-        "negli",
-        "ed",
-        "è",
-        "sono",
-        "che",
-        "da",
-        "dal",
-        "dalla",
-        "sul",
-        "sulla",
-        "tra",
-        "fra",
-        "non",
-        "anche",
-        "più",
-        "os",
-        "um",
-        "uma",
-        "umas",
-        "do",
-        "dos",
-        "das",
-        "na",
-        "nas",
-        "em",
-        "ao",
-        "aos",
-        "é",
-        "são",
-        "foi",
-        "seu",
-        "sua",
-        "com",
-        "não",
-        "pelo",
-        "pela",
-        "der",
-        "dem",
-        "ein",
-        "eine",
-        "einer",
-        "eines",
-        "und",
-        "oder",
-        "ist",
-        "sind",
-        "wird",
-        "werden",
-        "wurde",
-        "zu",
-        "zum",
-        "zur",
-        "im",
-        "vom",
-        "bei",
-        "aus",
-        "von",
-        "sich",
-        "nicht",
-        "auch",
-        "auf",
-        "nach",
-        "wie",
-        "dass",
-        "sie",
-        "à",
-        "par",
-        "pour",
-        "notre",
-        "nos",
-        "votre",
-        "vos",
-        "per",
-        "für",
-        "mit",
-        "einen",
-        "einem",
-        "durch",
-        "über",
-        "unter",
-        "aber",
-        "er",
-        "wir",
-        "ihr",
-        "ihre",
-        "vor",
-        "bis",
-    )
-)
+_COMMON = _STOPWORDS | _FILLER | _FUNCTION
+_FOREIGN = frozenset(map(_fold, _FOREIGN_WORDS))
 _NAMES = frozenset({"al", "dal", "ed", "nas", "y"})
+_NEGATION = LazyPattern(
+    rf"(?i)(?<![{WORD_CLASS}])(?:no|not|never|none|nothing|neither|nor|cannot)(?![{WORD_CLASS}])|n['’ʼ]t(?![{WORD_CLASS}])"
+)
+_REFUSAL = (
+    frozenset({"answer", "available", "certain", "contain", "context", "data", "detail", "enough", "evidence"})
+    | frozenset({"find", "found", "given", "graph", "information", "know", "known", "mention", "mentioned"})
+    | frozenset({"provide", "provided", "record", "say", "said", "show", "shown", "source", "specified", "state"})
+    | frozenset({"stated", "sure", "unclear", "unknown", "cannot", "never", "none", "nothing", "neither"})
+)
 _LINKING = (
     frozenset({"accordingly", "additionally", "because", "consequently", "furthermore", "hence", "however"})
     | frozenset({"indeed", "meanwhile", "moreover", "nevertheless", "nonetheless", "therefore", "thus"})
@@ -498,18 +327,36 @@ def _missing(
     ]
 
 
+def _cited(sentence: str, texts: Mapping[int, object]) -> list[int]:
+    """Read the numbers a sentence cites, from each [n], [^n], or 【n】, and from a range [n-m] its ends and the numbers
+    between them that the evidence holds.
+
+    @param sentence (str): the sentence.
+    @param texts (Mapping[int, object]): the evidence records by number.
+    @return (list[int]): the cited numbers, in order.
+    """
+    cited: set[int] = set()
+    for marker in _MARKERS.findall(sentence):
+        for low, high in _RANGE.findall(marker):
+            ends = {int(low), int(high or low)}
+            cited |= ends | {n for n in range(min(ends), max(ends) + 1) if n in texts}
+    return sorted(cited)
+
+
 def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
     """Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
 
     Args:
-        answer: the answer, citing context records as [n] or [n, m].
+        answer: the answer, citing context records as [n], [n, m], [n-m], [^n], or 【n】.
         evidence: the numbered RetrievalResult, its JSON, or its evidence list.
 
     Returns:
         ok (False for an answer with no words), the cited numbers not in the evidence, the sentences with no
-        citation, and the sentences citing a known record with words that none of their cited records hold. When
-        every cited record is an entity record, only the one holding the most of its words (the first on a
-        tie) supports it.
+        citation, and the sentences citing a known record with words that none of their cited records hold, with
+        the cited record holding the most of its words (the first on a tie), or None when none holds any. When
+        every cited record is an entity record, only that one supports it. An uncited sentence with a negation and
+        no word beyond common words and words such as graph, context, and say, as in "I don't know.", is a refusal
+        and passes.
     """
     if not isinstance(answer, str):
         raise ValidationError(f"answer must be a string, got {type_name(answer)}", field="answer")
@@ -519,11 +366,13 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
     unsupported: list[UnsupportedSentence] = []
     answered = False
     for sentence in _sentences(answer):
-        cited = sorted({int(n) for marker in _MARKERS.findall(sentence) for n in re.findall("[0-9]+", marker)})
+        cited = _cited(sentence, texts)
         unknown.update(n for n in cited if n not in texts)
         if not _word_runs(_MARKERS.sub(" ", sentence)):
             continue
         answered = True
+        if not cited and _NEGATION.search(sentence) and all(key in _REFUSAL for _, key in _terms(sentence)):
+            continue
         if not cited:
             uncited.append(sentence)
             continue
@@ -540,16 +389,17 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
             if n in texts
         ]
         terms = _terms(sentence)
-        pool = (
-            [min(records, key=lambda r: len(_missing(terms, [r])))] if all(record[0] for record in records) else records
-        )
+        held = [len(terms) - len(_missing(terms, [record])) for record in records]
+        best = held.index(max(held))
+        pool = [records[best]] if all(record[0] for record in records) else records
         lacking = _missing(terms, pool)
         words_missing = [key for _, key in lacking if isinstance(key, str)]
         missing = list(
             dict.fromkeys(term for term, key in lacking if isinstance(key, str) or key[2] not in words_missing)
         )
         if missing:
-            unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing))
+            closest = [n for n in cited if n in texts][best] if held[best] else None
+            unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing, closest=closest))
     return CitationReport(
         ok=answered and not (unknown or uncited or unsupported),
         unknown=sorted(unknown),

@@ -740,7 +740,7 @@ def test_catalog_skips_malformed_and_non_string_types(tmp_path):
     raw.execute("UPDATE nodes SET doc = '{' WHERE id = 'person:bo'")
     raw.commit()
     raw.close()
-    assert run(g.store.catalog("sq")) == (["Drink"], [])
+    assert run(g.store.catalog("sq")) == ({"Drink": 1}, {})
     run(g.close())
 
 

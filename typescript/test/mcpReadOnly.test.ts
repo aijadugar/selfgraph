@@ -103,7 +103,7 @@ describe("read-only MCP server", () => {
 
   it("lists only the reads, refuses writes as not served, and says it is read-only", async () => {
     const full = await connect(null, "all", { uri: listed });
-    expect((await full.listTools()).tools).toHaveLength(63);
+    expect((await full.listTools()).tools).toHaveLength(69);
     expect(full.getInstructions()).toBe(INSTRUCTIONS);
     expect((await full.callTool({ name: "check_readiness", arguments: {} })).isError).toBeFalsy();
     await full.close();
@@ -111,7 +111,7 @@ describe("read-only MCP server", () => {
     try {
       const tools = (await client.listTools()).tools;
       const names = new Set(tools.map((t) => t.name));
-      expect(names.size).toBe(30);
+      expect(names.size).toBe(32);
       for (const name of ["list_namespaces", "retrieve", "check_citations"]) expect(names.has(name)).toBe(true);
       for (const name of [
         "insert_facts",
@@ -126,7 +126,10 @@ describe("read-only MCP server", () => {
       }
       expect(tools.every((t) => t.annotations?.readOnlyHint === true || t.name === "use_namespace")).toBe(true);
       expect(client.getInstructions()).toBe(READ_ONLY_INSTRUCTIONS);
-      expect(READ_ONLY_INSTRUCTIONS.startsWith(INSTRUCTIONS)).toBe(true);
+      expect(READ_ONLY_INSTRUCTIONS).toContain("check_answerable");
+      expect(READ_ONLY_INSTRUCTIONS).toContain("read-only");
+      expect(INSTRUCTIONS).toContain("insert_text");
+      expect(READ_ONLY_INSTRUCTIONS).not.toContain("insert_text");
       for (const name of ["insert_facts", "delete_entity", "maintenance_prune"]) {
         const res = await client.callTool({ name, arguments: {} });
         expect(res.isError).toBe(true);
@@ -184,7 +187,7 @@ describe("read-only MCP server", () => {
       new StdioClientTransport({ command: process.execPath, args, env: { ...process.env } as Record<string, string> }),
     );
     try {
-      expect((await client.listTools()).tools).toHaveLength(30);
+      expect((await client.listTools()).tools).toHaveLength(32);
       expect(client.getInstructions()).toBe(READ_ONLY_INSTRUCTIONS);
     } finally {
       await client.close();
@@ -311,8 +314,8 @@ describe("MCP namespace pin", () => {
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
     for (const [flags, count] of [
-      [["--read-only", "--no-pin-namespace"], 32],
-      [["--pin-namespace"], 61],
+      [["--read-only", "--no-pin-namespace"], 34],
+      [["--pin-namespace"], 67],
     ] as const) {
       const client = new Client({ name: "test", version: "0" });
       const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-pin-cli-"), "mcp", ...flags];

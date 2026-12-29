@@ -101,6 +101,13 @@ export async function diffWindows(graph: SelfGraph): Promise<unknown> {
       sources: d.source_versions_added.map((v) => [v.source_id, v.id]),
       limitations: d.limitations,
       limitation_codes: d.limitation_codes,
+      changes: [...d.relations_revised, ...d.preferences_revised].map((r) => [
+        r.id,
+        r.revision,
+        r.changes && Object.entries(r.changes).map(([k, c]) => [k, c.old, c.new]),
+      ]),
+      updated: d.entities_updated.map((u) => [u.id, Object.entries(u.changes).map(([k, c]) => [k, c.old, c.new])]),
+      reasons: [...d.relations_retired, ...d.preferences_retired].map((r) => [r.id, r.invalidated_reason]),
     });
   }
   return out;

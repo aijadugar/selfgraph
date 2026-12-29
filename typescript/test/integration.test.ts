@@ -2,11 +2,20 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { getEncoding } from "js-tiktoken";
 import neo4j from "neo4j-driver";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as chunking from "../src/chunking.js";
 import { maskUri, redactUri, requireEncodedUserinfo, splitScheme, surfaceHint } from "../src/errors.js";
-import type { Extractor, GraphPrimitives, GraphStore, JsonObject, Relation, Strategy } from "../src/index.js";
+import type {
+  Extractor,
+  GraphPrimitives,
+  GraphStore,
+  JsonObject,
+  Relation,
+  RetrieveOptions,
+  Strategy,
+} from "../src/index.js";
 import {
   ConflictError,
   CypherStore,
@@ -1128,6 +1137,7 @@ function suite(spec: StoreSpec) {
           ? () => g.insert.facts({ preferences: [{ ...facts, strength: 1 }] })
           : () => g.preferences.update(pref.id, { strength: 1 });
       await interruptWrite(g, write, {
+        method: by === "insert" ? "createEdges" : "createEdge",
         whileStuck: async () => {
           await expect(g.preferences.update(pref.id, { strength: 0.9 })).rejects.toSatisfy(concurrentWrite);
           await expect(g.insert.facts({ preferences: [{ ...facts, strength: 0.9 }] })).rejects.toSatisfy(
@@ -1422,6 +1432,11 @@ function suite(spec: StoreSpec) {
       ["Today, Grace Chen works at Hooli.", ["thing:grace-chen", "thing:hooli"]],
       ["Monday: Kim Novak met Leo Silva.", ["thing:kim-novak", "thing:leo-silva"]],
       ["Then June Carter joined NOW. In 2008 Obama won.", ["thing:june-carter", "thing:now", "thing:obama"]],
+      ["Met with Bob Stone. Attendees: Carol", ["thing:bob-stone", "thing:carol"]],
+      [
+        "Each of Ana's notes. Summary of Acme. One of Dana's runs the March of Dimes.",
+        ["thing:ana", "thing:acme", "thing:dana", "thing:march-of-dimes"],
+      ],
     ];
     for (const [text, ids] of cases) {
       const res = await fresh().insert.text(text);
@@ -1432,6 +1447,39 @@ function suite(spec: StoreSpec) {
     }
     const res = await fresh().insert.text("Then Grace Chen used Postgres.");
     expect(res.relations.map((r) => r.from_entity)).toEqual(["thing:grace-chen"]);
+  });
+
+  it("joins names by of without an LLM and drops an article the text also drops", async () => {
+    const cases: [string, string[]][] = [
+      ["Ana studied at the University of Paris.", ["Ana", "University of Paris"]],
+      ["The Stripe team met Ana. Ana likes Stripe.", ["Stripe", "Ana"]],
+      ["La Marta vive en Madrid. Marta trabaja en Acme.", ["Marta", "Madrid", "Acme"]],
+      ["We flew from The Hague to Los Angeles.", ["The Hague", "Los Angeles"]],
+    ];
+    for (const [text, names] of cases) {
+      const res = await fresh().insert.text(text);
+      expect(
+        res.entities.map((e) => e.name),
+        text,
+      ).toEqual(names);
+    }
+  });
+
+  it("links no names across list items, rows, or fields without an LLM", async () => {
+    const cases: [string, string[]][] = [
+      ["- Alice likes tea\n- Bob likes coffee\n\nCarol approved the budget", []],
+      ["name,city\nAlice,Paris\nBob,Berlin", ["thing:alice>thing:paris", "thing:bob>thing:berlin"]],
+      ["---\ntitle: Trip\nauthor: Dana\n---\nHello Erin", []],
+      ["engineer,Alice\ndesigner,Bob\nAnn Lee,data analyst\nBo Ray,designer", []],
+      ["engineer\tAlice\ndesigner\tBob", []],
+      ["Alice | designer\nBob | writer", []],
+      ["---\nauthor: Dana Smith, writer\n---\nhello Erin", []],
+      ["Alice talked to Bob\nabout Acme", ["thing:alice>thing:bob", "thing:bob>thing:acme"]],
+    ];
+    for (const [text, pairs] of cases) {
+      const res = await fresh().insert.text(text);
+      expect(res.relations.map((r) => `${r.from_entity}>${r.to_entity}`).sort(), text).toEqual(pairs.sort());
+    }
   });
 
   it("extracts text without an LLM, with idempotent source provenance", async () => {
@@ -1493,7 +1541,7 @@ function suite(spec: StoreSpec) {
         ["thing:sam-altman", "thing:altman", "thing:globex"],
       ],
       ["OpenAI's 2023 plan named OpenAI 2023. It's late.", ["thing:openai-2023"]],
-      ["Sam Altman's Board met James' team.", ["thing:sam-altman-s-board", "thing:james"]],
+      ["Sam Altman's Board met James' team.", ["thing:sam-altmans-board", "thing:james"]],
     ];
     for (const [text, expected] of cases) {
       const res = await graph.insert.text(text, { source_id: "possessive" });
@@ -1812,6 +1860,110 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("cuts a long property value in the context and keeps it in the subgraph", async () => {
+    const g = fresh();
+    await g.entities.create("Ann", "Person", { properties: { bio: "She likes tea. ".repeat(1000) } });
+    await g.entities.create("Acme", "Company");
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const result = await g.retrieve("where does Ann work");
+    expect(result.context).toContain("Ann -[WORKS_AT]-> Acme");
+    expect(result.context).toContain(`{bio=${"She likes tea. ".repeat(14).slice(0, 200)}...}`);
+    const ann = result.subgraph.entities.find((e) => e.id === "person:ann");
+    expect(ann?.properties.bio).toBe("She likes tea. ".repeat(1000));
+  });
+
+  it("holds the budget without a tokenizer and says what it left out", async () => {
+    const encoding = getEncoding("cl100k_base");
+    const g = fresh();
+    const people = Array.from({ length: 120 }, (_, i) => ({ type: "Person", name: `Person ${i}` }));
+    const jobs = people.map((_, i) => ({
+      from_entity: `person:person-${i}`,
+      type: "WORKS_AT",
+      to_entity: "company:acme",
+    }));
+    await g.insert.facts({ entities: [...people, { type: "Company", name: "Acme" }], relations: jobs });
+    chunking.setTokenizer(null);
+    try {
+      for (const budget of [50, 200, 500]) {
+        const result = await g.retrieve(null, { entity_ids: ["company:acme"], budget_tokens: budget });
+        expect(encoding.encode(result.context).length).toBeLessThanOrEqual(result.context_tokens);
+        expect(result.context_tokens).toBeLessThanOrEqual(budget);
+        expect(result.omitted_records).toBe(241 - result.context_records.length);
+        expect(result.omitted_records).toBeGreaterThan(0);
+      }
+      const full = await g.retrieve(null, { entity_ids: ["company:acme"], budget_tokens: 100_000 });
+      expect([full.omitted_records, full.context_records.length]).toEqual([0, 241]);
+    } finally {
+      chunking.setTokenizer(encoding);
+    }
+  });
+
+  it("says when max_nodes stopped the walk", async () => {
+    const g = fresh();
+    const people = Array.from({ length: 5 }, (_, i) => ({ id: `person:p${i}`, type: "Person", name: `P${i}` }));
+    const jobs = people.map((p) => ({ from_entity: p.id, type: "WORKS_AT", to_entity: "company:acme" }));
+    await g.insert.facts({ entities: people });
+    await g.insert.facts({ entities: [{ type: "Company", name: "Acme" }], relations: jobs });
+    for (const strategy of ["bfs", "dfs", "ppr"] as const) {
+      const cut = await g.retrieve(null, { entity_ids: ["company:acme"], max_nodes: 3, strategy });
+      const whole = await g.retrieve(null, { entity_ids: ["company:acme"], max_nodes: 6, strategy });
+      expect([cut.subgraph.entities.length, cut.max_nodes_reached]).toEqual([3, true]);
+      expect([whole.subgraph.entities.length, "max_nodes_reached" in whole]).toEqual([6, false]);
+    }
+  });
+
+  it("caps the quoted passages with max_passages", async () => {
+    const g = fresh();
+    await g.entities.create("Ann", "Person");
+    for (let i = 0; i < 3; i++) {
+      await g.insert.text(`Ann note ${i} about tea.`, { source_id: `note-${i}`, facts: { entities: [] } });
+    }
+    const counts = [];
+    for (const n of [0, 1, 6]) {
+      const result = await g.retrieve("Ann tea", { max_passages: n });
+      counts.push(result.context_records.filter((r) => r.kind === "passage").length);
+    }
+    expect(counts).toEqual([0, 1, 3]);
+    await expect(g.retrieve("Ann", { max_passages: -1 })).rejects.toThrow("max_passages must be >= 0, got -1");
+  });
+
+  it("keeps only the given types, relation types, and sources", async () => {
+    const g = fresh();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Acme", "Company");
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const facts = {
+      entities: [{ type: "City", name: "Lisbon" }],
+      relations: [{ from_entity: "person:ann", type: "LIVES_IN", to_entity: "city:lisbon" }],
+    };
+    await g.insert.text("Ann moved to Lisbon.", { source_id: "turn-1", facts });
+    await g.insert.text("Ann likes Acme.", { source_id: "turn-2", facts: { entities: [] } });
+    const shape = (result: { subgraph: { entities: { id: string }[]; relations: { type: string }[] } }) => [
+      result.subgraph.entities.map((e) => e.id).sort(),
+      result.subgraph.relations.map((r) => r.type).sort(),
+    ];
+    expect(shape(await g.retrieve("Ann", { types: ["person", "City"] }))).toEqual([
+      ["city:lisbon", "person:ann"],
+      ["LIVES_IN"],
+    ]);
+    expect(shape(await g.retrieve("Ann", { relation_types: ["works at"] }))).toEqual([
+      ["company:acme", "person:ann"],
+      ["WORKS_AT"],
+    ]);
+    const sourced = await g.retrieve("Ann Lisbon Acme", { source_ids: ["turn-1"] });
+    expect(shape(sourced)).toEqual([["city:lisbon", "person:ann"], ["LIVES_IN"]]);
+    expect(new Set(sourced.context_records.filter((r) => r.kind === "passage").map((r) => r.source_id))).toEqual(
+      new Set(["turn-1"]),
+    );
+    expect(shape(await g.retrieve(null, { entity_ids: ["company:acme"], types: ["City"] }))).toEqual([
+      ["city:lisbon", "company:acme"],
+      [],
+    ]);
+    await expect(g.retrieve("Ann", { relation_types: [] })).rejects.toThrow(
+      "relation_types must name at least one relation type",
+    );
+  });
+
   describe("retrieval context", () => {
     const ENTITIES = [
       { type: "Person", name: "Ann" },
@@ -1835,6 +1987,7 @@ function suite(spec: StoreSpec) {
     const counter = (countTokens: (text: string) => number): void => {
       vi.spyOn(chunking, "loadTokenizer").mockResolvedValue({
         countTokens,
+        contextTokens: countTokens,
         chunkText: chunking.chunkText,
         exact: true,
       });
@@ -3221,6 +3374,14 @@ describe("property values", () => {
     expect((await g.entities.update(jane.id, { name: "JD" })).aliases).toEqual(["Annié", "Janie", "Jane Doe"]);
   });
 
+  it("keeps aliases that differ only in case once, preferring a capital", async () => {
+    const g = open();
+    expect((await g.entities.create("Bob", "Person", { aliases: ["ZZ", "zz", "Zz"] })).aliases).toEqual(["ZZ"]);
+    const ann = await g.entities.create("Ann", "Person", { aliases: ["zz", "Zz", "ZZ", "yy"] });
+    expect(ann.aliases).toEqual(["Zz", "yy"]);
+    expect((await g.entities.update(ann.id, { aliases: ["YY"] })).aliases).toEqual(["Zz", "YY"]);
+  });
+
   it("keeps the old name as an alias on a rename and warns when the new name is taken (#1437)", async () => {
     const g = open();
     await g.insert.facts({
@@ -3417,6 +3578,31 @@ describe("property values", () => {
     expect((await h.retrieve("A")).seeds.map((s) => s.id)).toEqual(["person:a"]);
   });
 
+  it("a seed matched only on a property number gives way to a word match", async () => {
+    const g = open();
+    const ann = { type: "Person", name: "Ann", properties: { phone: "555 2024" } };
+    await g.insert.facts({ entities: [{ type: "Report", name: "Revenue report" }, ann] });
+    const seeds = (await g.retrieve("revenue in 2024")).seeds;
+    expect(seeds.map((s) => [s.id, s.matched])).toEqual([["report:revenue-report", ["revenue"]]]);
+    expect((await g.retrieve("2024")).seeds.map((s) => [s.id, s.matched])).toEqual([["person:ann", ["2024"]]]);
+  });
+
+  it("property numbers do not take the places of word matches or drop embedding seeds", async () => {
+    const embed = async (texts: string[]) => texts.map((t) => (/phone|revenue 2024/.test(t) ? [1, 0] : [0, 1]));
+    const g = open({ embedder: { embed } });
+    const ann = { type: "Person", name: "Ann", properties: { line: "phone 2024" } };
+    const name = "Revenue report for every region and quarter of the year";
+    await g.insert.facts({ entities: [ann, { type: "Report", name }] });
+    const report = "report:revenue-report-for-every-region-and-quarter-of-the-year";
+    const seeds = async (query: string, options: RetrieveOptions) =>
+      (await g.retrieve(query, options)).seeds.map((s) => s.id);
+    expect(await seeds("revenue 2024", { k: 1, seeds: "bm25" })).toEqual([report]);
+    expect(await seeds("2024", { k: 1, seeds: "bm25" })).toEqual(["person:ann"]);
+    const hits = (await g.search("revenue 2024", { k: 1, kinds: ["entity"], seeds: "bm25" })).hits;
+    expect(hits.map((h) => h.id)).toEqual(["person:ann"]);
+    expect((await seeds("revenue 2024", { seeds: "embeddings" })).sort()).toEqual(["person:ann", report]);
+  });
+
   it("rejects empty updates, bad list filters, and missing endpoints, and clears named fields", async () => {
     const g = open();
     await g.insert.facts({
@@ -3449,8 +3635,9 @@ describe("property values", () => {
     }
     const link = (from_entity: string, to_entity: string) =>
       g.insert.facts({ relations: [{ from_entity, type: "R", to_entity }] });
-    await expect(link("person:ann", "t:zz")).rejects.toThrow(/^relation endpoint not found \(to='t:zz'\);/);
-    await expect(link("t:y", "t:zz")).rejects.toThrow(/^relation endpoints not found \(from='t:y', to='t:zz'\);/);
+    await expect(link("person:ann", "t:zz")).rejects.toThrow(
+      /^unknown references \(relations\[0\]\.to_entity='t:zz'\);/,
+    );
     await expect(g.relations.create("t:y", "R", "person:ann")).rejects.toThrow(
       /^relation endpoint not found \(from='t:y'\);/,
     );
@@ -3508,7 +3695,93 @@ describe("property values", () => {
     expect((await g.insert.facts({ relations: [stored] })).relations[0]!.from_entity).toBe("person:ann");
     const missing = { ...stored, from_entity: { type: "Person", name: "Zed" } };
     await expect(g.insert.facts({ relations: [missing] })).rejects.toThrow(
-      /^relation endpoint not found \(from='person:zed'\); .* or \{type, name\}/,
+      /^unknown references \(relations\[0\]\.from_entity='person:zed'\); .* or \{type, name\}/,
+    );
+  });
+
+  it("names every unknown reference with its row and placeholders", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ type: "T", name: "A" }] });
+    const facts = {
+      relations: [
+        { from_entity: "t:a", type: "R", to_entity: "t:a" },
+        { from_entity: "t:y", type: "R", to_entity: "t:zz" },
+      ],
+      preferences: [{ subject_entity: "t:p", key: "k", value_entity: "t:a" }],
+      decisions: [{ title: "D", actor_entity: "t:a", steps: ["relation:ghost"], alternative_entities: ["t:q"] }],
+    };
+    await expect(g.insert.facts(facts)).rejects.toMatchObject({
+      code: "unknown_reference",
+      message:
+        "unknown references (relations[1].from_entity='t:y', relations[1].to_entity='t:zz', " +
+        "preferences[0].subject_entity='t:p', decisions[0].steps[0]='relation:ghost', " +
+        "decisions[0].alternative_entities[0]='t:q'); entity references must be entity ids ('type:name') or " +
+        "{type, name} objects naming an entity in these facts or already in the graph, and placeholders stores a " +
+        "placeholder for each missing entity instead",
+    });
+    const many = Array.from({ length: 25 }, (_, i) => ({ from_entity: "t:a", type: "R", to_entity: `t:m${i}` }));
+    await expect(g.insert.facts({ relations: many })).rejects.toThrow(
+      /relations\[19\]\.to_entity='t:m19', and 5 more\); /,
+    );
+  });
+
+  it("replaces what only earlier facts of a source stated and reports progress", async () => {
+    const g = open();
+    const people = ["Ann", "Bob", "Cy"].map((name) => ({ type: "Person", name }));
+    const old = { from_entity: "person:ann", type: "KNOWS", to_entity: "person:bob" };
+    const next = { from_entity: "person:ann", type: "KNOWS", to_entity: "person:cy" };
+    const first = (await g.insert.facts({ entities: people, relations: [old] }, { source_id: "crm" })).relations[0]!.id;
+    const seen: [number, number][] = [];
+    const res = await g.insert.facts(
+      { entities: people, relations: [next] },
+      { source_id: "crm", replace_source: true, progress: (done, total) => seen.push([done, total]) },
+    );
+    expect(res.source_diff).toMatchObject({ retired: [first], added: [res.relations[0]!.id], kept: [] });
+    expect((await g.relations.list()).items.map((r) => r.id)).toEqual([res.relations[0]!.id]);
+    expect(seen).toEqual([
+      [3, 4],
+      [4, 4],
+      [4, 4],
+      [4, 4],
+    ]);
+    const again = await g.insert.facts(
+      { entities: people, relations: [next] },
+      { source_id: "crm", replace_source: true },
+    );
+    expect(again.source_diff?.kept).toEqual([res.relations[0]!.id]);
+    const send = (source_id: string, relations: object[], replace_source = true) =>
+      g.insert.facts({ entities: people, relations: relations as (typeof old)[] }, { source_id, replace_source });
+    const counts = async () => (await g.relations.list()).items.map((r) => r.source_count);
+    expect((await send("crm", [old])).source_diff).toMatchObject({ added: [first], retired: [res.relations[0]!.id] });
+    await send("wiki", [old]);
+    await send("crm", []);
+    expect(await counts()).toEqual([1]);
+    await send("wiki", []);
+    expect(await counts()).toEqual([]);
+    for (const relations of [[old], [next], [old]]) await send("crm", relations, false);
+    expect(await counts()).toEqual([1, 1]);
+    await g.sources.retire("crm");
+    expect(await counts()).toEqual([]);
+    const evidence = [{ quote: "Ann “knows” Bob", confidence: 1, start_offset: 0, end_offset: 15 }];
+    const properties = { n: 1, é: [1.5, { b: true }] };
+    const rich = { ...old, properties, event_time: "2024-01-02T03:04:05.5+02:00", evidence };
+    const pref = { subject_entity: "person:ann", key: "editor", value_entity: "person:cy", strength: 1 };
+    const decision = { title: "Pick", actor_entity: "person:ann", status: "active" as const };
+    for (const turn of [<T>(items: T[]) => items, <T>(items: T[]) => [...items].reverse()]) {
+      const facts = {
+        entities: turn(people),
+        relations: turn([rich, next]),
+        preferences: [pref],
+        decisions: [decision],
+      };
+      const { source_version } = await g.insert.facts(facts, { source_id: "crm", replace_source: true });
+      expect(source_version).toBe("sv:c6158504218bd0bdd9e7161e");
+    }
+    await expect(g.insert.facts({ entities: people }, { replace_source: true })).rejects.toThrow(
+      "replace_source needs a source_id",
+    );
+    await expect(g.insert.facts({ entities: people }, { progress: 3 as never })).rejects.toThrow(
+      "progress must be a function, got number",
     );
   });
 

@@ -36,18 +36,11 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
             ),
         ]
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
-        assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-            ("notes/a.md", "unchanged"),
-            ("notes/inner.md", "unchanged"),
-        ]
+        assert (out["sources"], out["counts"]["unchanged"]) == ([], 2)
         (root / "notes" / "b.txt").unlink()
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
-        assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-            ("notes/a.md", "unchanged"),
-            ("notes/b.txt", "removed"),
-            ("notes/inner.md", "unchanged"),
-        ]
-        assert out["sources"][1]["source_diff"]["retired"] and out["warnings"][-1]["code"] == "fact_retired_by_source"
+        assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("notes/b.txt", "removed")]
+        assert out["sources"][0]["source_diff"]["retired"] and out["warnings"][-1]["code"] == "fact_retired_by_source"
         for outside in ("..", str(tmp_path), "notes/../.."):
             message = (
                 f"sync_folder reads only directories inside the server's working directory; {outside!r} is outside it"
@@ -70,14 +63,20 @@ def test_mcp_sync_folder_sends_insert_ids_and_counts_unless_full_result(tmp_path
         out = run(srv.sync_folder("notes"))
         lean = out["sources"][0]["result"]
         assert (out["counts"], out["truncated"], out["sources"][0]["counts"]["source_diff"]["added"]) == (
-            {"warnings": 1},
+            {"unchanged": 0, "warnings": 1},
             False,
             1,
         )
+        assert "source_diff" not in lean
         assert lean["entities"] and all(isinstance(e, str) for e in lean["entities"])
         assert lean["counts"]["entities"] == len(lean["entities"]) and lean["truncated"] is False
         (tmp_path / "notes" / "a.md").write_text("Bob works at Acme.", encoding="utf-8")
+        plan = run(srv.sync_folder("notes", dry_run=True))
+        assert [(s["source_id"], s["status"], s["result"]) for s in plan["sources"]] == [
+            ("notes/a.md", "updated", None)
+        ]
         out = run(srv.sync_folder("notes", full_result=True))
+        assert out["sources"][0]["status"] == "updated"
         full = out["sources"][0]["result"]
         assert full["entities"] and all(isinstance(e, dict) for e in full["entities"]) and "counts" not in full
         assert "counts" not in out and "counts" not in out["sources"][0]
@@ -94,7 +93,7 @@ def test_mcp_sync_folder_keeps_every_failed_source_warning(tmp_path):
     failed = [f"{tmp_path.name}/y.md", f"{tmp_path.name}/z.md"]
     assert [s["source_id"] for s in out["sources"] if s["status"] == "failed"] == failed
     assert [w["source_id"] for w in out["warnings"] if w["code"] == "source_failed"] == failed
-    assert (out["counts"], len(out["warnings"]), out["truncated"]) == ({"warnings": 57}, 50, True)
+    assert (out["counts"], len(out["warnings"]), out["truncated"]) == ({"unchanged": 0, "warnings": 57}, 50, True)
 
 
 def test_mcp_sync_folder_skips_what_gitignore_and_selfgraphignore_exclude(tmp_path, monkeypatch):
@@ -130,10 +129,7 @@ def test_mcp_sync_folder_retires_a_file_deleted_after_the_project_moved(tmp_path
         (tmp_path / "proj-b" / "notes" / "b.md").unlink()
         monkeypatch.chdir(tmp_path / "proj-b")
         out = run(srv.sync_folder("notes", remove_missing=True))
-    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-        ("notes/a.md", "unchanged"),
-        ("notes/b.md", "removed"),
-    ]
+    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("notes/b.md", "removed")]
 
 
 def _repo(tmp_path, monkeypatch):
@@ -232,10 +228,7 @@ def test_mcp_sync_folder_warns_and_retires_nothing_when_the_folder_is_ignored(tm
     assert [(w["code"], w["message"]) for w in out["warnings"]] == [
         ("source_skipped", "notes/ was skipped: an ignore rule above it excludes it"),
     ]
-    assert [(s["source_id"], s["status"]) for s in again["sources"]] == [
-        ("notes/a.md", "unchanged"),
-        ("notes/plan.draft.md", "unchanged"),
-    ]
+    assert (again["sources"], again["counts"]["unchanged"]) == ([], 2)
 
 
 def test_mcp_sync_folder_warns_and_retires_nothing_when_ignore_rules_exclude_every_file(tmp_path, monkeypatch):
@@ -265,8 +258,5 @@ def test_mcp_sync_folder_warns_and_retires_nothing_when_ignore_rules_exclude_eve
         assert [(w["code"], w["message"]) for w in out["warnings"]] == [
             ("source_skipped", "notes/ was skipped: an ignore rule excludes every file it would sync"),
         ]
-    assert [(s["source_id"], s["status"]) for s in again["sources"]] == [
-        ("notes/a.md", "unchanged"),
-        ("notes/plan.draft.md", "unchanged"),
-    ]
+    assert (again["sources"], again["counts"]["unchanged"]) == ([], 2)
     assert [(s["source_id"], s["status"]) for s in gone["sources"]] == [("logs/a.md", "removed")]

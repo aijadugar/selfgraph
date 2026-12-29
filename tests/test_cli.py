@@ -30,6 +30,7 @@ from helpers import (
 
 import selfgraph
 import selfgraph.cli as cli_module
+from selfgraph._human import summary
 from selfgraph._serde import from_iso
 from selfgraph.cli import _USAGE_CODES, _metadata, build_parser, dispatch, main
 from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError, install_command
@@ -41,7 +42,8 @@ def test_namespaces_prints_the_store_namespaces_and_the_active_one(capsys):
     run(g.insert.facts(AB_FACTS))
     out = cli(g, ["namespaces"], capsys)
     assert out["active"] == g.namespace
-    assert {"namespace": g.namespace, "entities": 2, "relations": 1} in out["namespaces"]
+    counts = {"relation_history": 0, "preferences": 0, "preference_history": 0, "decisions": 0, "sources": 0}
+    assert {"namespace": g.namespace, "entities": 2, "relations": 1, **counts, "passages": 0} in out["namespaces"]
 
 
 def test_commands_that_found_or_did_nothing_say_so_on_stderr_and_quiet_hides_it(capsys, tmp_path):
@@ -89,6 +91,37 @@ def test_insert_facts_then_read(capsys, tmp_path):
     if RAW_CYPHER:
         query = "MATCH (e:Entity {id:'company:hydradb', ns:'default'}) RETURN e.id AS id"
         assert {"id": "company:hydradb"} in cli(g, ["query", query], capsys)["rows"]
+
+
+def test_insert_facts_reads_jsonl_in_batches(capsys, tmp_path):
+    g = new_graph()
+    rows = [
+        {"entities": [{"type": "Person", "name": "Ann"}]},
+        {"entities": [{"type": "Person", "name": "Bob"}]},
+        {"relations": [{"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:bob"}]},
+    ]
+    path = tmp_path / "facts.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows[:2]) + "\n\n" + json.dumps(rows[2]) + "\n", encoding="utf-8")
+    out = cli(g, ["insert", "facts", str(path), "--jsonl", "--batch-size", "2", "--source-id", "crm"], capsys)
+    assert out["status"] == "created"
+    assert [e["id"] for e in out["entities"]] == ["person:ann", "person:bob"]
+    assert len(out["relations"]) == 1 and out["outcomes"]["entities"]["created"] == 2
+    assert "entities: 2 created\nrelations: 1 created" in str(summary(out))
+    path.write_text(
+        json.dumps({"relations": [{**rows[2]["relations"][0], "to_entity": "person:zed"}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValidationError, match="unknown references"):
+        cli(g, ["insert", "facts", str(path), "--jsonl"], capsys)
+    assert f"no line of {str(path)!r} was written" in capsys.readouterr().err
+    names = [json.dumps({"entities": [{"type": "Person", "name": n}]}) for n in ("Cy\u2028D", "Dee", "Eve")]
+    for bad in (b"{nope", b'{"entities": 1}', b'{"entities": [{"type": 1}]}', b'"\xff"'):
+        path.write_bytes("\n".join([*names, ""]).encode() + bad)
+        with pytest.raises(ValidationError):
+            cli(g, ["insert", "facts", str(path), "--jsonl", "--batch-size", "2"], capsys)
+        assert f"lines 1-2 of {str(path)!r} were written, but none after them" in capsys.readouterr().err
+    assert run(g.entities.get("person:dee")) and run(g.entities.get("person:eve")) is None
+    with pytest.raises(ValidationError, match="--replace-source cannot be used with --jsonl"):
+        cli(g, ["insert", "facts", str(path), "--jsonl", "--replace-source", "--source-id", "s"], capsys)
 
 
 def test_source_commands_list_get_retire_and_erase(capsys):
@@ -264,6 +297,7 @@ def _subcommands(parser):
         (["--uri", ""], {}, "uri cannot be empty"),
         ([], {"SELFGRAPH_URI": ""}, "uri cannot be empty"),
         ([], {"SELFGRAPH_RESOLVER": "bogus"}, "resolver must be one of"),
+        ([], {"SELFGRAPH_EXTRACTION": "bogus"}, "got 'bogus' (from SELFGRAPH_EXTRACTION)"),
         ([], {"SELFGRAPH_SCHEMA_MODE": "bogus"}, "schema_mode must be one of"),
         (["--schema", '{"nodes": []}'], {}, "unknown key 'nodes' in schema"),
         (["--prompts", "/nonexistent/prompts.json"], {}, "cannot read '/nonexistent/prompts.json'"),
@@ -1194,7 +1228,9 @@ def test_typed_and_choice_flags_report_the_same_coded_error_as_typescript(capsys
     assert "usage:" not in err
 
 
-ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update"
+ENTITY_ACTIONS = (
+    "create, delete, delete-many, evidence, find, get, list, merge, merges, retype, unmerge, update, update-many"
+)
 
 
 @pytest.mark.parametrize(
@@ -1386,3 +1422,14 @@ def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unles
     again = cli(g, args, capsys)
     assert again["relations"] == [] and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
     assert cli(g, [*args, "--force"], capsys)["relations"]
+
+
+def test_update_many_and_delete_many_change_several_items_in_one_call(capsys, tmp_path):
+    g = fresh_graph("cli-bulk")
+    run(g.insert.facts(AB_FACTS))
+    updates = json_file(tmp_path, "updates.json", [{"id": "t:a", "aliases": ["Ay"]}, {"id": "t:b", "aliases": ["Bee"]}])
+    assert [e["aliases"] for e in cli(g, ["entity", "update-many", updates], capsys)] == [["Ay"], ["Bee"]]
+    rel = json_file(tmp_path, "rel.json", [{"id": "relation:ab", "set_properties": {"since": 2020}}])
+    assert cli(g, ["relation", "update-many", rel], capsys)[0]["properties"]["since"] == 2020
+    assert cli(g, ["relation", "delete-many", "relation:ab", "relation:zz"], capsys)["deleted_relation_versions"] == 2
+    assert cli(g, ["entity", "delete-many", "t:a", "t:b", "t:zz"], capsys)["deleted_entities"] == 2

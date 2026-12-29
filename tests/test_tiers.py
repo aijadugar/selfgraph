@@ -343,6 +343,7 @@ def test_llm_judged_contradiction_retires_an_older_fact_without_a_schema():
     assert [r.id for r in run(g.relations.list(from_entity="person:ann")).items] == [GLOBEX]
     old = run(g.relations.versions(ACME))[-1]
     assert (old.is_current, old.invalidated_by, old.invalidated_at) == (False, GLOBEX, utc(2022))
+    assert old.invalidated_reason == "judge"
     past = run(g.retrieve("Ann", as_of="2021-06-01"))
     assert [r.id for r in past.subgraph.relations] == [ACME]
 

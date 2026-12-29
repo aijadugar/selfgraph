@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 
+from helpers import heading_slug
+
 from selfgraph.mcp import server as srv
 from selfgraph.runtime import GraphSettings, _pinned_namespace
 
@@ -104,7 +106,7 @@ def anchors(text):
     """
     counts, found = {}, set()
     for heading in re.findall(r"^#+ (.+?)\s*$", FENCE.sub("", text), re.M):
-        slug = re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
+        slug = heading_slug(heading)
         n = counts[slug] = counts.get(slug, -1) + 1
         found.add(f"{slug}-{n}" if n else slug)
     return found
@@ -155,3 +157,21 @@ def test_doc_link_check_flags_missing_pages_and_headings():
 def test_docs_drift_reads_nested_docs_folders():
     pages = {path.as_posix() for path in doc_pages()}
     assert {"docs/tutorial/index.md", "docs/reference/index.md", "docs/maintainers/retrieval.md"} <= pages
+
+
+def test_every_exported_name_is_on_a_docs_page():
+    import selfgraph
+
+    pages = doc_pages()
+    shown = {name for path, text in pages.items() if path.parts[0] == "docs" for name in re.findall(r"\w+", text)}
+    shown |= {name for page in ("README.md", "typescript/README.md") for name in re.findall(r"\w+", read(page))}
+    assert sorted(set(selfgraph.__all__) - shown) == []
+
+
+def test_the_exports_page_marks_the_names_python_does_not_export():
+    import selfgraph
+
+    rows = re.findall(r"^\| (`.+?`)(?: \((Python|TypeScript)\))? \|", read("docs/reference/exports.md"), re.M)
+    names = [(name, mark) for cell, mark in rows for name in re.findall(r"`(\w+)`", cell)]
+    assert len(names) > 100
+    assert [n for n, mark in names if (n in selfgraph.__all__) == (mark == "TypeScript")] == []

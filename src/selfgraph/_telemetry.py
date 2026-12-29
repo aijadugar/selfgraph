@@ -40,8 +40,10 @@ OPERATIONS = frozenset(
         "check_citations",
         "code.change_impact",
         "code.commits",
+        "code.endpoints",
         "code.impact",
         "code.index",
+        "code.unused",
         "decisions.correct",
         "decisions.create",
         "decisions.delete",
@@ -50,12 +52,14 @@ OPERATIONS = frozenset(
         "decisions.update",
         "diff",
         "drop_namespace",
+        "entities.count",
         "entities.create",
         "entities.delete",
         "entities.delete_many",
         "entities.evidence",
         "entities.find",
         "entities.get",
+        "entities.get_many",
         "entities.list",
         "entities.merge",
         "entities.merges",
@@ -91,6 +95,7 @@ OPERATIONS = frozenset(
         "readiness",
         "relations.certify",
         "relations.correct",
+        "relations.count",
         "relations.create",
         "relations.delete",
         "relations.delete_many",
@@ -526,9 +531,14 @@ class UsageReporter:
             return
         self.closed = True
         if self.task is not None:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
+            loop = self.task.get_loop()
+            if loop is asyncio.get_running_loop():
+                self.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.task
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self.task.cancel)
         payload = self._payload("shutdown")
         if payload is not None and self._hand_off(payload) is None:
             with suppress(asyncio.TimeoutError, OSError):

@@ -55,11 +55,12 @@ function expectSharedResults(ops: unknown, store: string): void {
     });
   }
   expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
+  const none = { relation_history: 0, preferences: 0, preference_history: 0, decisions: 0, sources: 0, passages: 0 };
   expect((ops as { namespaces: unknown }).namespaces).toEqual({
     active: "<ns>:listed:a",
     namespaces: [
-      { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
-      { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
+      { namespace: "<ns>:listed:a", entities: 2, relations: 1, ...none, relation_history: 1 },
+      { namespace: "<ns>:listed:b", entities: 0, relations: 0, ...none, decisions: 1 },
     ],
     similar: {
       lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
@@ -94,8 +95,17 @@ function expectSharedResults(ops: unknown, store: string): void {
     nel_space: [0, "Ann\x85Lee works", 0, 13],
     bom_not_space: [1, null, null, null],
   });
-  const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
-  expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
+  const exported = (ops as { export_facts: { first: object; second: object; stale: [string[]] } }).export_facts;
+  expect({ ...exported.second, exported_at: null }, "an export inserts back to the same facts").toEqual({
+    ...exported.first,
+    exported_at: null,
+  });
+  const kept = exported.stale[0].filter((w) => w.startsWith("stored_kept: "));
+  expect(kept.map((w) => w.split(" ")[1]).sort(), "an old export keeps later writes").toEqual([
+    "decision",
+    "entity",
+    "relation",
+  ]);
   const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
     .retrieval_plural_seeds;
   expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(

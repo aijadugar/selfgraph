@@ -1,0 +1,4 @@
+{
+  // shared
+  "compilerOptions": {"paths": {"#shared/*": ["../packages/ui/*"]}}
+}

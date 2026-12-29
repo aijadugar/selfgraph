@@ -48,6 +48,9 @@ await forEachStore("write warnings", (spec) => {
     const graph = open({ level: "light" });
     expect((await graph.retrieve("nobody")).reason).toBe("empty_graph");
     expect((await graph.search("nobody")).reason).toBe("empty_graph");
+    expect((await graph.checkAnswerable("who runs Acme")).missing_information).toEqual([
+      { reason: "empty_graph", terms: ["runs", "acme"], suggestion: null },
+    ]);
     await graph.entities.create("Ada", "Person");
     expect((await graph.retrieve("unmatched")).reason).toBe("no_seeds_matched");
     expect((await graph.search("unmatched")).reason).toBe("no_matches");

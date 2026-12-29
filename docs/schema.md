@@ -54,8 +54,20 @@ Each entity or relation has a model and a corresponding property type.
 Properties include inherited declarations. Required keys need a non-null
 value, and date and time properties use ISO 8601 strings. The generated
 identifiers use letters and digits from the schema type names, with numeric
-suffixes for collisions. The helpers use the stored type name and the original
-property keys.
+suffixes for collisions. A name with no ASCII letter or digit is named by its
+code points, so `人` becomes `TypeU4EBA` wherever it sits in the schema. The
+helpers use the stored type name and the original property keys.
+
+Each entity type also gets an ID type, such as `PersonId`, that a subtype's ID
+type extends. Relation helpers take the ID types of their endpoint types, so a
+type checker flags swapped endpoints and accepts a `Manager` ID where a
+`Person` ID is expected. An endpoint with no types takes any string.
+
+The file starts with a comment naming the SelfGraph version and a digest of
+the schema it came from. `selfgraph schema codegen schema.json --check
+graph_models.py` prints nothing when the file is what codegen writes for that
+schema and version, and fails with `invalid_argument` otherwise, so CI can
+catch a stale file.
 
 This example uses a schema that declares `Person` with a required integer `age`.
 
@@ -77,12 +89,13 @@ const age = person?.properties.age;
 ```
 
 Use the same schema to configure the graph and generate its models. Relation
-helpers take the source ID, destination ID, and properties. The generated
-`create` returns the SDK's full record. The generated `get` returns the ID,
-type, name or endpoints, and typed properties, or null (`None` in Python) for
-a missing record or a different type. Invalid properties raise `schema_violation`
-through these helpers even when the graph uses warning mode. Regenerate the
-module when the schema changes.
+helpers take the source ID, destination ID, and properties. The properties
+argument is optional when the type requires none. The generated `create` and
+`get` return the model: the ID, type, name or endpoints, and typed properties.
+`get` returns null (`None` in Python) for a missing record or a different type.
+Invalid properties raise `schema_violation` through these helpers even when the
+graph uses warning mode, and `create` also refuses a property the type does not
+declare. Regenerate the module when the schema changes.
 
 ## Defining one
 
@@ -303,7 +316,7 @@ result full of `dropped_off_schema` warnings.
 | `entity_merged` | Entity resolution folded an entity into another. See [Entity resolution](resolution.md). |
 | `outcome_in_alternatives` | A decision listed its outcome among its alternatives, so that alternative was dropped. |
 | `merge_self_loop` | A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it. |
-| `stored_kept` | A source gave other values to a [decision written by hand](resources.md#decisions), which keeps its own. |
+| `stored_kept` | A stored record kept its values over an insert's: a source stated others for a [decision written by hand](resources.md#decisions), the record changed after the [facts were exported](retrieval.md#export-as-facts), or the `core` [tool profile](mcp.md#tool-profiles) cannot change a stored decision. |
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
 | `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
 | `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |
@@ -593,6 +606,12 @@ The format it reads:
 - Each label appears once per kind. A repeated label in `node_types` or
   `relationship_types` raises the same `ValidationError` as a schema built
   directly, such as `entities[1].name: duplicate entity type 'Person'`.
+  Node labels are compared ignoring case, so `Person` and `person` clash.
+- A node type has one label. A list of labels raises `ValidationError`, since
+  multi-label nodes are not supported.
+- Property types are read ignoring case, so `string` reads as `STRING`. A
+  property with no `type` is read as `STRING`, with a warning. `required` must
+  be `true` or `false` when present.
 
 | Neo4j | SelfGraph |
 |-------|-----------|
@@ -606,9 +625,35 @@ The format it reads:
 | `DATE`, `LOCAL_DATETIME`, `ZONED_DATETIME` | `datetime` (exported as `ZONED_DATETIME`) |
 | any other type, such as `POINT`, `LIST`, `DURATION` | `json`, with a warning (exported as `STRING`) |
 
+Export does not write `required` on a property. A required property becomes
+an `EXISTENCE` constraint on its type, as in `{"type": "EXISTENCE",
+"property_names": ["name"], "node_type": "Person"}`, and import reads it back
+as `required`.
+
 SelfGraph endpoints are per relation type, not per pattern. Patterns
 `(Person)-[R]->(Company)` and `(Company)-[R]->(City)` become `from: [Person,
 Company]` and `to: [Company, City]`. Export writes every source and target pair.
+
+### Reading the schema of a running Neo4j database
+
+SelfGraph does not connect to Neo4j to read its schema. neo4j-graphrag's
+`SchemaFromExistingGraphExtractor` reads the labels, relationship types,
+properties, and existence constraints of a database and saves them in the
+format above:
+
+```python
+import neo4j
+from neo4j_graphrag.components.schema import SchemaFromExistingGraphExtractor
+
+with neo4j.GraphDatabase.driver("neo4j://localhost:7687", auth=("neo4j", "password")) as driver:
+    neo4j_schema = await SchemaFromExistingGraphExtractor(driver).run()
+neo4j_schema.save("graph_schema.json")
+```
+
+Older neo4j-graphrag releases have it in
+`neo4j_graphrag.experimental.components.schema`. Then run
+`selfgraph schema import --from neo4j graph_schema.json > schema.json`, or
+pass the file's JSON to `Schema.from_neo4j_ontology`.
 
 ### What a round trip loses
 

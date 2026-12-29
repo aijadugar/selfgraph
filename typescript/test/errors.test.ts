@@ -39,6 +39,7 @@ import { Lazy } from "../src/internal/lazy.js";
 import { buildLlmClient } from "../src/llm/index.js";
 import { callTool, configure, TOOLS, unknownTool } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
+import type { GraphPrimitives } from "../src/protocols.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { queryError } from "../src/stores/bolt.js";
@@ -235,6 +236,9 @@ describe("error codes", () => {
     const chained = (await g.entities.merge("company:acme", "company:globex")).merges[0]!.id;
     await g.entities.create("Initech", "Company");
     await g.entities.merge("company:initech", "company:acme");
+    await g.entities.create("Bo", "Person");
+    const bo = (await g.store.getNode(g.namespace, "Entity", "person:bo"))!;
+    await g.store.upsertNode(g.namespace, "Entity", "person:bo", { ...bo, retype_to: "person:ada" });
     await gs.insert.facts({
       ...PEOPLE,
       relations: [{ ...WORKS_AT, to_entity: "company:acme", event_time: "2024-01-01" }],
@@ -267,6 +271,7 @@ describe("error codes", () => {
     await new SelfGraph(g.store, { namespace: versioned, schema: { version: "2" } }).entities.create("Ann", "Person");
     const outdated = new SelfGraph(g.store, { namespace: versioned, schema: { version: "1" } });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
+    const limited = { generate: () => Promise.reject(Object.assign(new Error("slow down"), { statusCode: 429 })) };
     const resolver = { resolve: async () => ({ target_id: "person:nobody", confidence: 1, reason: "test" }) };
     const triggers: Record<string, () => unknown> = {
       credential_in_project: () =>
@@ -300,6 +305,7 @@ describe("error codes", () => {
       preference_invalidated: () => gs.preferences.update(liked, { strength: 0.5 }),
       merge_reverted: () => g.entities.unmerge(mergeId),
       merge_order: () => g.entities.unmerge(chained),
+      unfinished_move: () => g.entities.retype("person:bo", "Robot"),
       invalid_cursor: () => g.entities.list({ cursor: "bogus" }),
       invalid_resolver_decision: () =>
         g.insert.facts({ entities: [{ name: "Cy", type: "Person" }] }, { resolver: resolver as never }),
@@ -335,6 +341,7 @@ describe("error codes", () => {
       not_found: () => g.entities.delete("person:nobody"),
       already_exists: () => g.entities.create("Ada", "Person"),
       extraction_failed: () => new SelfGraph(g.store, { llm: failing }).insert.text("Ada."),
+      llm_rate_limited: () => new SelfGraph(g.store, { llm: limited }).insert.text("Ada."),
       llm_auth_failed: () => callProvider(401),
       llm_model_not_found: () => callProvider(404),
       invalid_llm_output: () =>
@@ -440,6 +447,98 @@ describe("error codes", () => {
     expect(mapped.map((e) => [e.retryable, e.code])).toEqual(
       cases.map(([, , retryable]) => [retryable, retryable ? "write_conflict" : "query_failed"]),
     );
+  });
+
+  it("does not retry a lost commit reply or an out of memory error, and retries a node deleted under a write", async () => {
+    const bolt = (fail: { error?: Error; commit?: Error; down?: boolean }) => {
+      const reply = () => {
+        const summary = { counters: { updates: () => ({}) } };
+        return Object.assign(Promise.resolve({ records: [], summary }), { keys: async () => [] });
+      };
+      const tx = {
+        run: () => {
+          if (fail.error) throw fail.error;
+          return reply();
+        },
+        commit: async () => {
+          if (fail.commit) throw fail.commit;
+        },
+        rollback: async () => undefined,
+      };
+      const session = { beginTransaction: () => tx, run: tx.run, close: async () => undefined };
+      const store = new Neo4jStore("bolt://127.0.0.1:1");
+      Object.assign(store, {
+        driver: {
+          session: () => session,
+          close: async () => undefined,
+          getServerInfo: async () => {
+            if (fail.down) throw fail.commit;
+            return {};
+          },
+        },
+      });
+      return store;
+    };
+    const failed = async (store: Neo4jStore) =>
+      (await store
+        .transaction((tx: GraphPrimitives) => tx.upsertNode("ns", "Source", "s", { id: "s", ns: "ns" }))
+        .catch((e: unknown) => e)) as StoreError;
+    const drop = Object.assign(new Error("read ECONNRESET"), { code: "SessionExpired" });
+    for (const down of [false, true]) {
+      const lost = await failed(bolt({ commit: drop, down }));
+      expect([lost.code, lost.retryable]).toEqual(["connection_lost", false]);
+      expect(lost.message).toContain("the write may already be stored");
+    }
+    expect(HINTS.connection_lost).toContain("read it back first");
+    const limit = "dbms.memory.transaction.total.max threshold reached";
+    const oom = Object.assign(new Error(limit), { code: "Neo.TransientError.General.MemoryPoolOutOfMemoryError" });
+    const memory = await failed(bolt({ error: oom }));
+    expect([memory.code, memory.retryable]).toEqual(["write_too_large", false]);
+    expect(memory.message).toContain(limit);
+    expect(memory.message).toContain("split the write");
+    const gone = Object.assign(new Error("Unable to load NODE 4:abc:12."), {
+      code: "Neo.ClientError.Statement.EntityNotFound",
+    });
+    const deleted = await failed(bolt({ error: gone }));
+    expect([deleted.code, deleted.retryable]).toEqual(["write_conflict", true]);
+  });
+
+  it("splits Bolt writes by size, refuses a row too large, and names the store a server refuses", async () => {
+    const sent: [string, { rows?: unknown[] }][] = [];
+    const summary = { counters: { updates: () => ({}) } };
+    let error: Error | null = null;
+    const run = (query: string, params: { rows?: unknown[] }) => {
+      sent.push([query, params]);
+      if (error) throw error;
+      return Object.assign(Promise.resolve({ records: [], summary }), { keys: async () => [] });
+    };
+    const tx = { run, commit: async () => undefined, rollback: async () => undefined };
+    const session = { beginTransaction: () => tx, run, close: async () => undefined };
+    const store = new Neo4jStore("bolt://127.0.0.1:1");
+    Object.assign(store, {
+      driver: { session: () => session, close: async () => undefined, getServerInfo: async () => ({}) },
+    });
+    const rows = Array.from({ length: 5 }, (_, i) => [`s${i}`, { id: `s${i}`, ns: "ns", text: "x".repeat(3_000_000) }]);
+    await store.transaction((t) => t.upsertNodes("ns", "Source", rows as [string, Record<string, unknown>][]));
+    expect(sent.filter(([query]) => query.includes("UNWIND")).map(([, params]) => params.rows?.length)).toEqual([
+      2, 2, 1,
+    ]);
+    const big = { id: "s", ns: "ns", text: "x".repeat(9_000_000) };
+    for (const huge of [
+      (t: GraphPrimitives) => t.upsertNode("ns", "Source", "s", big),
+      (t: GraphPrimitives) => t.upsertNodes("ns", "Source", [["s", big]]),
+      (t: GraphPrimitives) => t.createEdge("ns", "KNOWS", "Entity", "a", "Entity", "b", big),
+      (t: GraphPrimitives) => t.createEdges("ns", "Entity", "Entity", [["KNOWS", "a", "b", big]]),
+      (t: GraphPrimitives) => t.updateCurrentEdge("ns", "s", big),
+    ]) {
+      sent.length = 0;
+      const refusal = await store.transaction<unknown>(huge).catch((e: unknown) => e);
+      expect([(refusal as StoreError).code, sent.length]).toEqual(["write_too_large", 0]);
+    }
+    error = Object.assign(new Error("Invalid input 'CONSTRAINT'"), { code: "Neo.ClientError.Statement.SyntaxError" });
+    const refused = (await store.initialize().catch((e: unknown) => e)) as StoreError;
+    expect(refused.code).toBe("wrong_engine");
+    expect(refused.message).toContain("use store 'hydradb'");
   });
 
   it("reads a failed connection in plain words", () => {

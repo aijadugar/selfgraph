@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { doctorReport } from "../src/doctor.js";
 import { HydraDBCloudStore, TransientError } from "../src/index.js";
 import { checkSettings, DEFAULT_SETTINGS } from "../src/runtime.js";
 
@@ -56,6 +57,16 @@ describe("HydraDBCloudStore", () => {
     const { sent, store } = await api(() => rows({ n: { id: "person:ann", name: "Ann", _keys: ["ann"] } }));
     expect(await store.getNode("default", "Entity", "person:ann")).toEqual({ id: "person:ann", name: "Ann" });
     expect(sent[0]!.to).toEqual(["/byog/query", `Bearer ${KEY}`, "acme", "selfgraph"]);
+  });
+
+  it("is read by doctor, which creates no index", async () => {
+    const { sent, server } = await api(() => rows());
+    const uri = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const settings = { ...DEFAULT_SETTINGS, store: "hydradb-cloud", uri, database: "acme", auth: KEY };
+    const report = await doctorReport(settings);
+    expect(report.checks.find((check) => check.name === "store")?.status).toBe("ok");
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.filter((r) => /CREATE|MERGE/.test(r.query))).toEqual([]);
   });
 
   it("splits a write over the request limit", async () => {

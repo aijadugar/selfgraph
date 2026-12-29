@@ -51,6 +51,7 @@ import {
   requireKeys,
   sortedEntries,
   toCount,
+  typeCounts,
   whereAfter,
   writeBatches,
 } from "./cypherPrimitives.js";
@@ -1500,29 +1501,29 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Read the distinct entity types and current relation types of a namespace, in the database.
+   * Count a namespace's entities by stored type and its current relations between entities by type, in the database.
    *
    * @param ns (string): namespace.
-   * @return ([string[], string[]]): the entity types, and the current relation types between entities.
+   * @return ([Map<string, number>, Map<string, number>]): the count of each entity type, and of each relation type.
    */
-  async catalog(ns: string): Promise<[string[], string[]]> {
+  async catalog(ns: string): Promise<[Map<string, number>, Map<string, number>]> {
     const entities = await this._run(
       "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label AND json_valid(n.doc) " +
-        "RETURN DISTINCT CAST(json_extract(n.doc, 'type') AS STRING) AS t",
+        "RETURN CAST(json_extract(n.doc, 'type') AS STRING) AS t, count(*) AS n",
       { ns, label: L_ENTITY },
     );
     const relations = await this._run(
       "MATCH (a:N)-[r:R]->(b:N) WHERE a.ns = $ns AND b.ns = $ns AND a.label = $label AND b.label = $label " +
-        "AND r.is_current = true RETURN DISTINCT r.etype AS t",
+        "AND r.is_current = true RETURN r.etype AS t, count(*) AS n",
       { ns, label: L_ENTITY },
     );
-    const types = entities.rows.flatMap((row) => {
-      const value = row.t;
-      if (typeof value !== "string" || !value.startsWith('"')) return [];
-      const unquoted = value.slice(1, -1);
-      return unquoted ? [unquoted] : [];
-    });
-    return [types, relations.rows.flatMap((row) => (typeof row.t === "string" ? [row.t] : []))];
+    const types = typeCounts(
+      entities.rows.flatMap((row) => {
+        const value = row.t;
+        return typeof value === "string" && value.startsWith('"') ? [{ t: value.slice(1, -1), n: row.n }] : [];
+      }),
+    );
+    return [types, typeCounts(relations.rows)];
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {

@@ -48,7 +48,7 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
 3. **Assemble.** Passages, relations, preferences, decisions, and entities are
    written nearest or highest-ranked first. A decision is as near as the
    nearest of its actor, outcome, alternatives, and step endpoints, ties going
-   to the lower id. Passages are scored across every
+   to those not reversed, then to the lower id. Passages are scored across every
    source behind the collected entities: a chunk ranks by BM25 over its text
    and section, ignoring a plain plural ending and splitting code words, then
    by the nearest entity that cites its
@@ -70,6 +70,11 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    the collected entities by reciprocal rank (`k=60`), ties going to the
    collected ones. This quotes a fact held only in passage text.
    The best six distinct chunks are kept, and take at most 60% of the budget.
+   Both lists and the fused one take a superseded chunk, whose facts were all
+   retired by the time read, only when fewer than six others are left. After the
+   rerank tier and diversity, superseded chunks move behind the other passages
+   and reversed decisions behind the others at the same distance, and neither
+   counts as a repeat that moves another record down.
    The context never exceeds `budget_tokens`.
    The first relation, preference, decision, or entity line that does not fit
    ends the context, so a farther line never takes the place of a nearer one.
@@ -105,9 +110,11 @@ the index keeps it until the next SDK write. Scoring from the index still grows
 linearly with the graph, but costs far less than reading and tokenizing it.
 Passages read the chunks of every source behind the collected entities twice,
 a batch of source versions per query, once for corpus statistics and once to
-score. They retain one digest per distinct passage for the statistics and only
-the best six passage texts when scoring. That cost
-grows linearly with the number of those sources. A query also reads every
+score. They retain one digest per distinct passage for the statistics. That cost
+grows linearly with the number of those sources. The evidence of the best six
+passages of each list, and every version of the facts it backs that the walk did not
+collect, are read to find the superseded ones; more passages are read only while
+fewer than six are current. A query also reads every
 source version and its chunks once, as `search` does, so that cost grows
 linearly with the stored text.
 

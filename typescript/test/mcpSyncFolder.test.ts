@@ -26,23 +26,32 @@ it("sends each synced insert result as ids and counts unless full_result", async
   await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_sync_ids") });
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
   type Reply = {
-    counts?: { warnings: number };
+    counts?: { unchanged: number; warnings: number };
     truncated?: boolean;
     sources: Array<{
+      status: string;
       counts?: { source_diff: { added: number } };
-      result: { entities: unknown[]; counts?: { entities: number }; truncated?: boolean };
+      result: { entities: unknown[]; counts?: { entities: number }; truncated?: boolean } | null;
     }>;
   };
   try {
     const out = (await callTool("sync_folder", { directory: "notes" })).result as Reply;
-    expect([out.counts, out.truncated, out.sources[0]!.counts!.source_diff.added]).toEqual([{ warnings: 1 }, false, 1]);
-    const lean = out.sources[0]!.result;
+    expect([out.counts, out.truncated, out.sources[0]!.counts!.source_diff.added]).toEqual([
+      { unchanged: 0, warnings: 1 },
+      false,
+      1,
+    ]);
+    const lean = out.sources[0]!.result!;
+    expect("source_diff" in lean).toBe(false);
     expect(lean.entities.length > 0 && lean.entities.every((e) => typeof e === "string")).toBe(true);
     expect([lean.counts!.entities, lean.truncated]).toEqual([lean.entities.length, false]);
     writeFileSync(join(root, "notes", "a.md"), "Bob works at Acme.");
+    const plan = (await callTool("sync_folder", { directory: "notes", dry_run: true })).result as Reply;
+    expect(plan.sources.map((s) => [s.status, s.result])).toEqual([["updated", null]]);
     const args = { directory: "notes", full_result: true };
     const whole = (await callTool("sync_folder", args)).result as Reply;
-    const full = whole.sources[0]!.result;
+    expect(whole.sources[0]!.status).toBe("updated");
+    const full = whole.sources[0]!.result!;
     expect(full.entities.length > 0 && full.entities.every((e) => typeof e === "object")).toBe(true);
     expect(["counts" in full, "counts" in whole, "counts" in whole.sources[0]!]).toEqual([false, false, false]);
   } finally {
@@ -65,7 +74,7 @@ it("keeps every failed source's warning", async () => {
   const scan = scanFolder(folder, [globPattern("**/*.md")]);
   const result = await syncFiles(g, folder, scan, new Set(scan.found.keys()), {});
   const out = boundedSync(toJsonable(surfaced(result)) as Record<string, unknown>) as Synced & {
-    counts: { warnings: number };
+    counts: { unchanged: number; warnings: number };
     truncated: boolean;
   };
   expect(out.sources.filter((s) => s.status === "failed").map((s) => s.source_id)).toEqual([
@@ -76,7 +85,7 @@ it("keeps every failed source's warning", async () => {
     "failed/y.md",
     "failed/z.md",
   ]);
-  expect([out.counts, out.warnings.length, out.truncated]).toEqual([{ warnings: 57 }, 50, true]);
+  expect([out.counts, out.warnings.length, out.truncated]).toEqual([{ unchanged: 0, warnings: 57 }, 50, true]);
 });
 
 it("syncs a folder inside the MCP server's working directory", async () => {
@@ -107,18 +116,11 @@ it("syncs a folder inside the MCP server's working directory", async () => {
     ]);
     const args = { directory: "notes", globs: ["*.md"], remove_missing: true };
     const narrowed = (await callTool("sync_folder", args)).result as Synced;
-    expect(narrowed.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["notes/a.md", "unchanged"],
-      ["notes/inner.md", "unchanged"],
-    ]);
+    expect(narrowed.sources).toEqual([]);
     rmSync(join(root, "notes", "b.txt"));
     const second = (await callTool("sync_folder", args)).result as Synced;
-    expect(second.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["notes/a.md", "unchanged"],
-      ["notes/b.txt", "removed"],
-      ["notes/inner.md", "unchanged"],
-    ]);
-    expect([second.sources[1]!.source_diff!.retired.length > 0, second.warnings.at(-1)!.code]).toEqual([
+    expect(second.sources.map((s) => [s.source_id, s.status])).toEqual([["notes/b.txt", "removed"]]);
+    expect([second.sources[0]!.source_diff!.retired.length > 0, second.warnings.at(-1)!.code]).toEqual([
       true,
       "fact_retired_by_source",
     ]);
@@ -182,10 +184,7 @@ it("retires a file deleted after the project folder moved", async () => {
     rmSync(join(after, "notes", "b.md"));
     cwd.mockReturnValue(after);
     const out = (await callTool("sync_folder", { directory: "notes", remove_missing: true })).result as Synced;
-    expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["notes/a.md", "unchanged"],
-      ["notes/b.md", "removed"],
-    ]);
+    expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["notes/b.md", "removed"]]);
   } finally {
     cwd.mockRestore();
   }
@@ -322,10 +321,7 @@ it("warns and retires nothing when the synced folder is ignored", async () => {
     expect(out.warnings.map((w) => [w.code, w.message])).toEqual([
       ["source_skipped", "notes/ was skipped: an ignore rule above it excludes it"],
     ]);
-    expect(again.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["notes/a.md", "unchanged"],
-      ["notes/plan.draft.md", "unchanged"],
-    ]);
+    expect(again.sources).toEqual([]);
   } finally {
     cwd.mockRestore();
     vi.unstubAllEnvs();
@@ -364,10 +360,7 @@ it("warns and retires nothing when ignore rules exclude every file in the synced
         ["source_skipped", "notes/ was skipped: an ignore rule excludes every file it would sync"],
       ]);
     }
-    expect(again.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["notes/a.md", "unchanged"],
-      ["notes/plan.draft.md", "unchanged"],
-    ]);
+    expect(again.sources).toEqual([]);
     expect(gone.sources.map((s) => [s.source_id, s.status])).toEqual([["logs/a.md", "removed"]]);
   } finally {
     cwd.mockRestore();

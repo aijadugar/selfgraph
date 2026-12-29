@@ -17,6 +17,7 @@ const CALLBACKS = fileURLToPath(new URL("../../tests/fixtures/code-callbacks", i
 const CPP = fileURLToPath(new URL("../../tests/fixtures/code-cpp", import.meta.url));
 const SCRIPTS = fileURLToPath(new URL("../../tests/fixtures/code-ruby-php", import.meta.url));
 const GO = fileURLToPath(new URL("../../tests/fixtures/code-go", import.meta.url));
+const GO_METHODS = fileURLToPath(new URL("../../tests/fixtures/code-go-methods", import.meta.url));
 const RUST = fileURLToPath(new URL("../../tests/fixtures/code-rust", import.meta.url));
 const JVM = fileURLToPath(new URL("../../tests/fixtures/code-jvm", import.meta.url));
 const SCALA_CSHARP = fileURLToPath(new URL("../../tests/fixtures/code-scala-csharp", import.meta.url));
@@ -201,6 +202,87 @@ function ownKuzu(): StoreSpec {
 
 describe.skipIf(!available("go"))("Go call resolution", () => {
   const open = freshGraphs(ownKuzu(), "code_go");
+
+  it.skipIf(!available("go"))("links calls through a Go alias to the methods of the type it stands for", async () => {
+    const root = tempDir("sg-code-go-alias-");
+    const files = {
+      "go.mod": "module ex.com/x\n\ngo 1.21\n",
+      "a/a.go":
+        "package a\n\ntype Inner struct{}\nfunc (Inner) Ping() {}\n" +
+        "type Server struct{ in Inner }\nfunc (s *Server) Run() {}\ntype A = Server\n" +
+        "type P = *Server\ntype AA = A\ntype D Server\ntype AD = D\nfunc (D) Own() {}\n" +
+        "func (a *A) Via() {}\ntype Holder struct{ s A }\ntype Emb struct{ P }\n" +
+        "func made() A { return A{} }\n" +
+        "func use(a A, p P, aa *AA, h Holder, e Emb, ad AD, d D, s Server) {\n\ta.Run()\n" +
+        "\tp.Run()\n\taa.Run()\n\th.s.Run()\n\te.Run()\n\tmade().Run()\n\ta.in.Ping()\n\tvar v A\n" +
+        "\tv.Run()\n\tw := &A{}\n\tw.Run()\n\tad.Own()\n\ts.Via()\n\td.Run()\n\tad.Run()\n\td.in.Ping()\n}\n",
+      "b/b.go":
+        'package b\n\nimport q "ex.com/x/a"\ntype L = q.A\nfunc use(a q.A, l L) {\n\ta.Run()\n' + "\tl.Run()\n}\n",
+      "c/c.go":
+        'package c\n\nimport q "ex.com/x/a"\n\ntype Base struct{ deep q.Inner }\nfunc (*Base) Stop() {}\nfunc (*Base) Halt() {}\n' +
+        "type Wrap struct{ *Base; in q.Inner; Halt func() }\nfunc (Wrap) Mine() {}\n" +
+        "type W Wrap\ntype WW W\ntype Ref *Wrap\ntype Box struct{ W }\ntype Loop Again\ntype Again Loop\n" +
+        "func use(w W, ww WW, r Ref, b Box, p *WW, l Loop) {\n\tw.in.Ping()\n\tww.in.Ping()\n\tr.in.Ping()\n" +
+        "\tb.in.Ping()\n\tp.in.Ping()\n\tw.deep.Ping()\n\tw.Stop()\n\tww.Stop()\n\tb.Stop()\n\tp.Stop()\n" +
+        "\tw.Halt()\n\tw.Mine()\n\tl.in.Ping()\n}\n",
+    };
+    for (const dir of ["a", "b", "c"]) mkdirSync(join(root, dir));
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(root, path), text);
+    const g = open();
+    await g.code.index(root);
+    const calls = (await relations(g)).filter((r) => r.type === "CALLS");
+    const lines = calls.map((r) => `${r.from_entity} ${r.to_entity} ${r.properties.lines}`).sort();
+    expect(lines).toEqual([
+      "function:a/a.go:use function:a/a.go:made 23",
+      "function:a/a.go:use method:a/a.go:a.via 30",
+      "function:a/a.go:use method:a/a.go:d.own 29",
+      "function:a/a.go:use method:a/a.go:inner.ping 24,33",
+      "function:a/a.go:use method:a/a.go:server.run 18,19,20,21,22,23,26,28",
+      "function:b/b.go:use method:a/a.go:server.run 6,7",
+      "function:c/c.go:use method:a/a.go:inner.ping 17,18,19,20,21,22",
+      "function:c/c.go:use method:c/c.go:base.stop 23,24,25,26",
+    ]);
+  });
+
+  it("links types to the interfaces their methods satisfy", async () => {
+    const g = open();
+    await g.code.index(GO_METHODS);
+    expect((await resolved(g)).filter((line) => !/^(IMPORTS|CONSTRUCTS)/.test(line)).sort()).toEqual([
+      "CALLS function:model/model.go:lock method:model/model.go:sealed.seal member",
+      "CALLS function:store/more.go:run method:model/model.go:closer.close member",
+      "CALLS function:store/more.go:run method:model/model.go:keeper.keep member",
+      "CALLS function:store/more.go:run method:model/model.go:lister.all member",
+      "EXTENDS interface:model/model.go:keeper interface:model/model.go:closer scope",
+      "EXTENDS struct:store/disk.go:cached struct:store/disk.go:disk scope",
+      "EXTENDS struct:store/disk.go:held struct:store/disk.go:disk scope",
+      "EXTENDS struct:store/disk.go:hidden struct:store/disk.go:disk scope",
+      "EXTENDS struct:store/disk.go:local struct:store/disk.go:disk scope",
+      "EXTENDS struct:store/disk.go:pair struct:store/disk.go:disk scope",
+      "EXTENDS struct:store/disk.go:pair struct:store/more.go:other scope",
+      "EXTENDS struct:store/disk.go:sub struct:model/model.go:base import",
+      "IMPLEMENTS struct:model/model.go:base interface:model/model.go:sealed methods",
+      "IMPLEMENTS struct:model/model.go:base type:model/model.go:locked methods",
+      "IMPLEMENTS struct:store/disk.go:cached interface:model/model.go:closer methods",
+      "IMPLEMENTS struct:store/disk.go:cached interface:model/model.go:keeper methods",
+      "IMPLEMENTS struct:store/disk.go:cached interface:model/model.go:lister methods",
+      "IMPLEMENTS struct:store/disk.go:disk interface:model/model.go:closer methods",
+      "IMPLEMENTS struct:store/disk.go:disk interface:model/model.go:keeper methods",
+      "IMPLEMENTS struct:store/disk.go:disk interface:model/model.go:lister methods",
+      "IMPLEMENTS struct:store/disk.go:held interface:model/model.go:closer methods",
+      "IMPLEMENTS struct:store/disk.go:held interface:model/model.go:keeper methods",
+      "IMPLEMENTS struct:store/disk.go:held interface:model/model.go:lister methods",
+      "IMPLEMENTS struct:store/disk.go:hidden interface:model/model.go:lister methods",
+      "IMPLEMENTS struct:store/disk.go:local interface:model/model.go:closer methods",
+      "IMPLEMENTS struct:store/disk.go:local interface:model/model.go:keeper methods",
+      "IMPLEMENTS struct:store/disk.go:own interface:model/model.go:sizer methods",
+      "IMPLEMENTS struct:store/disk.go:sub interface:model/model.go:sealed methods",
+      "IMPLEMENTS struct:store/disk.go:sub type:model/model.go:locked methods",
+      "IMPLEMENTS struct:store/more.go:box interface:model/model.go:closer methods",
+      "IMPLEMENTS struct:store/more.go:other interface:model/model.go:closer methods",
+    ]);
+    const listed = (await relations(g)).filter((r) => r.from_entity === "interface:model/model.go:keeper");
+    expect(listed.map((r) => r.to_entity)).toContain("method:model/model.go:keeper.keep");
+  });
 
   it("resolves calls through versioned modules, literals, assertions, and embedding", async () => {
     const g = open();

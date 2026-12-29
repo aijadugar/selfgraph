@@ -98,6 +98,13 @@ const DROPPED = {
   sources: 1,
   source_versions: 1,
 };
+const DOCTOR = {
+  ok: false,
+  checks: [
+    { name: "settings", status: "ok", detail: "every setting is valid", fix: null },
+    { name: "store", status: "fail", detail: "refused", fix: "start it" },
+  ],
+};
 const DELETED = { deleted_entities: 1, deleted_relation_versions: 0, warnings: [] };
 
 describe("CLI text output", () => {
@@ -136,6 +143,8 @@ describe("CLI text output", () => {
     [DELETED, { quiet: true }, ""],
     [SOURCE, {}, null],
     [SOURCE, { quiet: true }, "source:s1"],
+    [DOCTOR, {}, "ok    settings: every setting is valid\nfail  store: refused\n      fix: start it"],
+    [DOCTOR, { quiet: true }, "fail  store: refused\n      fix: start it"],
     [DROPPED, {}, null],
     [DROPPED, { quiet: true }, ""],
   ])("summarizes %j like the Python CLI", (data, options, expected) => {

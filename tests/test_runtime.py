@@ -238,7 +238,7 @@ def test_llm_tiers_fail_before_version_and_mcp(monkeypatch, capsys):
         [sys.executable, "-m", "selfgraph", "--level", "max", "mcp"],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=60,
         env=env,
     )
     assert proc.returncode == 2

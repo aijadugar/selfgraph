@@ -1,5 +1,17 @@
+from functools import partial
+
 import pytest
-from helpers import AUTO_COMMIT, as_read, create_entities, cut_store_write, fresh_graph, new_graph, run, skip_on_generic
+from helpers import (
+    AUTO_COMMIT,
+    as_read,
+    create_entities,
+    cut_store_write,
+    fresh_graph,
+    new_graph,
+    run,
+    skip_on_generic,
+    store_calls,
+)
 
 from selfgraph import ConflictError, NotFoundError, ValidationError, ids
 from selfgraph._serde import L_ENTITY, L_STEP, L_TRACE
@@ -410,3 +422,17 @@ def test_a_decision_update_cut_off_at_any_write_keeps_its_steps_after_a_retry(mo
             run(g.decisions.update("decision:d1", **change))
         run(g.decisions.update("decision:d1", **change))
         assert trace_state(g, "decision:d1") == whole, f"cut at write {cut}: {writes[cut]}"
+
+
+def test_a_decision_is_written_in_as_many_store_calls_with_many_steps(monkeypatch):
+    counts = []
+    for size in (4, 16):
+        g = fresh_graph("many_steps")
+        create_entities(g, "Person:Ann", "Person:Bob")
+        steps = [f"relation:l{i}" for i in reversed(range(size))]
+        links = [{"id": rid, "from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:bob"} for rid in steps]
+        run(g.insert.facts({"relations": links}))
+        decision = {"id": "decision:d", "title": "D", "steps": steps}
+        counts.append(len(store_calls(g, monkeypatch, partial(g.insert.facts, {"decisions": [decision]}))))
+        assert [step.relation_id for step in run(g.decisions.get("decision:d")).steps] == steps
+    assert counts[0] == counts[1]

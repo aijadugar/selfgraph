@@ -1,8 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { NotFoundError, type SelfGraph } from "../src/index.js";
-import { L_ENTITY } from "../src/labels.js";
+import { L_ENTITY, L_STEP } from "../src/labels.js";
 import { bury, nodesById, relationVersions } from "../src/ops.js";
-import { countStoreWrites, forEachStore, freshGraphs } from "./helpers.js";
+import { countStoreWrites, forEachStore, freshGraphs, storeCalls } from "./helpers.js";
 
 const OPERATIONS: Record<string, (g: SelfGraph) => Promise<unknown>> = {
   entities_delete: (g) => g.entities.delete("person:ann"),
@@ -119,6 +119,33 @@ await forEachStore("interrupted delete (#1569)", (spec) => {
     expect(d.entities_deleted).toHaveLength(0);
     expect(d.relations_deleted).toHaveLength(0);
     expect((await g.relations.get("relation:works"))?.from_entity).toBe("person:bob");
+  });
+
+  it("deletes a hub entity in as many store calls with many relations and decisions", async () => {
+    const counts: number[] = [];
+    for (const size of [4, 16]) {
+      const g = open();
+      const range = Array.from({ length: size }, (_, i) => i);
+      const entities = ["hub", ...range.map((i) => `p${i}`)].map((name) => ({ type: "Person", name }));
+      const relations = range.map((i) => {
+        return { id: `relation:l${i}`, from_entity: "person:hub", type: "KNOWS", to_entity: `person:p${i}` };
+      });
+      const decisions = range.flatMap((i) => [
+        { id: `decision:s${i}`, title: `S${i}`, actor_entity: `person:p${i}`, steps: [`relation:l${i}`] },
+        { id: `decision:a${i}`, title: `A${i}`, actor_entity: "person:hub" },
+        { id: `decision:k${i}`, title: `K${i}`, alternative_entities: ["person:hub", `person:p${i}`] },
+      ]);
+      await g.insert.facts({ entities, relations, decisions });
+      const calls = await storeCalls(g, async () => {
+        const gone = await g.entities.delete("person:hub");
+        expect([gone.deleted_relation_versions, gone.deleted_decisions]).toEqual([size, 2 * size]);
+      });
+      counts.push(calls.length);
+      const left = (await g.decisions.list({ limit: 100 })).items.map((d) => [d.id, d.alternative_entities]);
+      expect(left.sort()).toEqual(range.map((i) => [`decision:k${i}`, [`person:p${i}`]]).sort());
+      expect(await g.store.matchNodes(g.namespace, L_STEP)).toEqual([]);
+    }
+    expect(counts[0]).toBe(counts[1]);
   });
 
   it("operations that drop ids without burying clear pending tombstones", async () => {

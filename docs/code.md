@@ -5,8 +5,9 @@ and HTTP endpoints. Every fact quotes the lines it came from, so an answer can c
 file and a line. Read it with `retrieve`, `neighbors`, and `find_path`, and follow calls
 with [`graph.code.impact`](#impact).
 
-Over MCP, with the [`write` tools](mcp.md#tool-profiles): `index_code` and
-`code_impact`. In a shell: `selfgraph code index <folder>`, `code impact`, `code commits`.
+Over MCP, with the [`write` tools](mcp.md#tool-profiles): `index_code`,
+`code_impact`, `code_unused`, and `code_endpoints`. In a shell:
+`selfgraph code index <folder>`, `code impact`, `code unused`, `code endpoints`, `code commits`.
 
 The indexer parses source files without executing them. It never runs the
 project, installs its dependencies, starts a language server, or runs a build.
@@ -99,7 +100,7 @@ to check. Git output and URLs are omitted from errors.
 | JavaScript | `javascript` | `.js` `.jsx` `.mjs` `.cjs` | functions, classes, methods, `const f = () => ...`, class fields holding a function, CommonJS exports as in TypeScript | same as TypeScript | calls, `new`, JSX elements as in TypeScript |
 | Python | `python` | `.py` `.pyi` | functions, classes; a function in a class is a method | `import`, `from ... import` | calls |
 | Java | `java` | `.java` | classes, records, interfaces, annotation types, enums, methods, constructors | `import` | method calls, `new` |
-| Go | `go` | `.go` | functions, methods (named by receiver type), structs, interfaces, other types | `import` | calls, exported composite literals |
+| Go | `go` | `.go` | functions, methods (named by receiver type), structs, interfaces and the methods they list, other types | `import` | calls, exported composite literals |
 | Rust | `rust` | `.rs` | functions (methods inside `impl`, named by its type), structs, unions, enums, traits, type aliases, modules | `use` | calls |
 | C | `c` | `.c` `.h` | function definitions, structs, unions, enums with a body, typedefs | `#include` | calls |
 | C++ | `cpp` | `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.hxx` `.cu` `.cuh` | as C, plus classes, namespaces, and `Type::method` definitions | `#include` | calls |
@@ -137,10 +138,10 @@ what the parser recovered, and each error line is reported as a notice.
 | Entity type | Id | Name | Properties |
 |-------------|----|------|------------|
 | `File` | `file:<path>` | the path | `path`, `language`, `lines`, `digest` |
-| `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
+| `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters), and on a `Function` or `Method` `exported` ([what counts](#what-counts-as-exported)) |
 | `Module` | `module:<language>:<name>` | the module as imported; a Python relative import inside a package that sits at the top of a root or of `src/` is named by its dotted module name, so `from .core import x` and `import pkg.core` share one module, and any other relative import by the path it leads to | `language`, `relative` |
 | `Table` | `table:<path>:<model qualified name>` | the mapped table name | `path`, `language` |
-| `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
+| `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get`; a chained call leaves out the arguments and comments of the calls before it, such as `fetch().then`, and further chains in the file with the same name get `#2`, `#3` in their ids, in document order | `path`, `language` |
 | `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
 
 | Relation | From | To | Properties |
@@ -149,14 +150,14 @@ what the parser recovered, and each error line is reported as a notice.
 | `USES_MODULE` | a file | a module it imports | `lines` |
 | `IMPORTS` | a file | an indexed file one of its imports names | `lines`, `resolution` |
 | `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` or `export * as ns from "./helpers"` | `lines`, `resolution` |
-| `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
+| `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines`, and `unresolved`, the number of these calls with no `CALLS` or `CONSTRUCTS` relation, when there are any |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
 | `REFERENCES` | the innermost declaration around a function passed as an argument or assigned by name, as in `map(helper, xs)` or `p.then(helper)`, or the file for top-level code | the function or method the name resolves to | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
 | `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
-| `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
+| `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base, or in Go one its methods satisfy, see [Go interfaces](#go-interfaces) | `lines`, `resolution` |
 | `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
 | `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines`, and `resolution`, see [Client calls](#client-calls) |
 
@@ -172,7 +173,7 @@ language `javascript`, and C and C++ share `c`.
 
 Resolution never guesses: a call or import is linked only when what the source
 and the project files say settles its target, and `resolution` records how
-(`scope`, `import`, `member`, or `path`; client calls have [their own](#client-calls)). Anything else stays a call site or a
+(`scope`, `import`, `member`, `path`, or `methods`; client calls have [their own](#client-calls)). Anything else stays a call site or a
 module. Nothing is matched by a name's spelling alone.
 
 ### Imports
@@ -239,17 +240,58 @@ A type that names a base declared inside the roots links to it with
 `EXTENDS` otherwise. The evidence quotes the base as written, and `resolution`
 says how its name was bound.
 
+### Go interfaces
+
+A Go type satisfies an interface without naming it, so the index compares their methods as
+the compiler does. A type gets `IMPLEMENTS` with `resolution` `methods` to each indexed
+interface whose methods it all has, with the same parameter and result types.
+
+- Methods with a pointer receiver count, and so do methods of embedded structs,
+  interfaces, and aliases of a pointer, such as `type P = *Base`. A field or method nearer to the type hides one of the same name, and two at
+  the same depth cancel out.
+- Types are compared by what they resolve to. `Item` in its own package and `model.Item`
+  elsewhere are one type, two packages that each declare `Item` have two, and renamed
+  imports, aliases, `byte` and `uint8`, and `any` and `interface{}` are followed.
+- An unexported method matches only one of the same package.
+- An alias, such as `type A = Server`, is the type it stands for: a call on its value links to the methods of
+  `Server`. A type defined from a struct, such as `type D Server`, has the fields of `Server` and the
+  methods its embedded types promote, but not the methods declared on `Server`.
+- A type defined from an interface, such as `type Saver Store`, is linked like the
+  interface, and a call on its value links to the method the interface lists.
+- The evidence quotes the first line of the type's declaration, in the file that declares
+  it. The type is what gains the link, and it has such a line even when every method comes
+  from elsewhere. When a method in another file changes, the next run updates both files.
+
+There is no link when the source does not settle the match:
+
+- The interface is empty, generic, or a constraint such as `~int | string`, or it embeds
+  one from outside the roots, such as `io.Reader`.
+- A signature uses a type parameter, a struct or interface written in place, an array length
+  that is not a plain number, or a type of a cgo package.
+- The method would come through an embedded type from outside the roots, or the type's package
+  has a syntax error that could hide a nearer one.
+- The method is in a file for one system, a test, or a build constraint, and the type is not
+  in a file with the same one. Such a method still blocks an embedded method of its name with
+  another signature.
+
+An interface that satisfies another gets no link, and neither does an alias. A run checks up
+to 1,000,000 pairs of a type and an interface that share a method.
+
+A call on a value whose declared type is an interface links to the interface's method with
+`CALLS`, not to the methods of the types that satisfy it, since the source does not say which
+one runs. The `IMPLEMENTS` links into the interface list the candidates.
+
 ### Other languages
 
 | Language | How an import finds its file |
 |----------|------------------------------|
-| Go | Reads the module path in `go.mod`. An import names every file of a package directory, by the last path segment before a version suffix such as `/v5`. |
-| Rust | Follows `crate::`, `self::`, and `super::`, `mod.rs` files, inline modules, nested `use` groups, and the names in `Cargo.toml`, so tests and examples reach `src/lib.rs`. |
+| Go | Reads the module path in the nearest `go.mod`, and in the others of the index. An import names every file of a package directory, by the last path segment before a version suffix such as `/v5`. |
+| Rust | Follows `crate::`, `self::`, and `super::`, `mod.rs` files, inline modules, nested `use` groups, and the crate names in the `Cargo.toml` files, so tests and examples reach `src/lib.rs`. |
 | Java, Kotlin, Scala, C# | Group files by declared package or namespace, so `src/test/java` sees `src/main/java`. An import names a package, a class, or a nested class. Scala also looks in the enclosing packages. C# `using static`, `global using`, and aliases work. |
 | PHP | Maps a namespace to folders. |
 | C, C++, Ruby, Shell, Lua, Solidity | Look next to the file and at each root. |
 | Julia | `include("file.jl")` names a file. `using` and `import` name modules. |
-| TypeScript, JavaScript | `paths` and `baseUrl` in `tsconfig.json` or `jsconfig.json` map aliases; comments and trailing commas in them are accepted. A `package.json` `name` maps to its `source`, `module`, or `main` file, so roots indexed together resolve across each other. |
+| TypeScript, JavaScript | `paths` and `baseUrl` in the nearest `tsconfig.json` or `jsconfig.json` map aliases; comments and trailing commas in them are accepted. A `package.json` `name` maps to the file the package names as its entry, so workspace packages, and roots indexed together, resolve across each other. |
 
 - A Rust generic receiver resolves to the one trait inside the roots that bounds it. A
   method defined in impls in several files stays ambiguous. A call never resolves to a type
@@ -257,9 +299,9 @@ says how its name was bound.
 - A C# `#if` block keeps only its first branch. A Kotlin `context(...)` line before a
   declaration is read as blank.
 
-Project files are read only at the top of each root, and never run. A `go.mod` or `Cargo.toml`
-deeper in a root, as in a monorepo indexed from its top, is not read and gives a
-`nested_project_file` notice; index its folder as a root of its own.
+Project files are read at the top of each root and in every folder below it that no ignore
+rule skips. They are never run, and nothing outside the root is read. See
+[Packages of a monorepo](#packages-of-a-monorepo).
 
 A plain name that no enclosing scope or import binds is looked up in the
 language's package, with `resolution` `scope`:
@@ -284,6 +326,39 @@ A call on another call's result, such as `make().render()` or
 `member`. A Lua module that returns a table, as in `local M = {}` and
 `return M`, exposes the functions defined on it, so `util.helper()` after
 `local util = require("util")` reaches `M.helper`.
+
+### Packages of a monorepo
+
+One root can hold many packages. An import from one to another links like any other import:
+
+| Project file | What it does |
+|--------------|--------------|
+| `package.json` with `workspaces` (a list, or `packages` in an object), `pnpm-workspace.yaml` | Each package it names resolves by its `name` for the files at or below that workspace file, and for other roots. |
+| `tsconfig.json`, `jsconfig.json` | A file uses the nearest one at or above it. `paths` and `baseUrl` also come from the files it `extends` by a relative path; the last file that states one wins, also with `{}` or `null`. |
+| `go.mod` | A Go file belongs to the nearest one. Modules resolve each other by module path, the longest match first, and a folder with its own `go.mod` is not part of the module above it. |
+| `Cargo.toml` | A Rust file belongs to the nearest one. Crates resolve each other by crate name. |
+
+- A name that two packages share links to neither, except inside a package of that name.
+- A package's entry is its `source`, its `exports`, its `module`, then its `main`. `exports` counts where a
+  key without `*` spells out paths, also under conditions such as `import`; when the
+  conditions lead to different indexed files, the import stays unlinked, and so does one that only a `*` key covers.
+  An `exports` entry with no path, such as `null`, closes the package to that import.
+- When a path names a built file outside the index, such as `dist/index.js`, it stands for the source file of the
+  same name, `index.ts` or `src/index.ts`. Only an output folder such as `dist`, `build`, `lib`, or `dist/esm` is left
+  out, so `dist/react/index.js` stands for `src/react.tsx` or `src/react/index.ts`, never for `src/index.ts`. With both, the import stays unlinked; with neither, the next field
+  counts. A path over 256 characters stands only for itself.
+- `@s/ui/button` is `button` in the package, then `src/button`, unless `exports` has a key for it.
+- Workspace patterns take `*`, `**`, `?`, `[a-z]`, and a leading `!`, which excludes a package wherever it stands in the
+  list. `{a,b}` is not expanded. A pattern that leaves the folder of its file names nothing. A file with over 500
+  patterns, or one over 256 characters, names no package.
+- `pnpm-workspace.yaml` is read only as a `packages:` list with one `- pattern` to a line, plain or quoted, with
+  comments. A `[a, b]` list, an anchor, an escape, or a block value makes the whole list unread.
+- An `extends` that names a package, a `go.work`, `replace` lines, renamed Cargo dependencies, and lock files are not read.
+
+A project file over 256 KiB or not in UTF-8 is not used. A nested one gives a `nested_project_file` notice, and so does
+a `go.mod` with no module path or a `Cargo.toml` with neither a crate name nor a `[workspace]`. The
+files read count toward `total_bytes`. When only a project file changes, the next run updates the links in the
+files it affects.
 
 ## Impact
 
@@ -363,6 +438,36 @@ fixture as a parameter has no call to it, so the fixture stands for it. Calls
 in a callback, such as `it("...", () => ...)`, belong to the file, so the test
 `File` is listed. Only calls the index resolved are followed, so an empty list
 does not prove that no test covers the symbol.
+
+### Endpoints that reach a symbol
+
+`graph.code.endpoints` lists the [endpoints](#endpoints) whose route handler is
+the symbol or reaches it, following the same relations as `impact`.
+
+```python
+hits = await graph.code.endpoints("function:src/db.py:load")
+for hit in hits.endpoints:
+    print(hit.distance, hit.endpoint.name, hit.handler.id)
+```
+
+```ts
+const hits = await graph.code.endpoints("function:src/db.py:load");
+```
+
+This can print `1 GET /users/{id} function:src/app.py:get_user`. `distance`
+counts hops from the symbol to the handler, and is 0 when the symbol is the
+handler. An endpoint with several handlers is listed once, with the nearest.
+Entries come nearest first, then by id. `limit` (default 500) bounds the list,
+and `truncated` is true when more were found. A missing start raises
+`NotFoundError`.
+
+An inline handler, such as `app.get("/x", () => load())`, stands for the
+function or file around it, so a symbol that file reaches at its top level lists
+every endpoint registered inline there. Only calls the index resolved are
+followed, so an empty list does not prove that no endpoint reaches the symbol.
+
+From the CLI, run `selfgraph code endpoints ID`
+([CLI](cli.md#code-endpoints)). The MCP tool is the read-only `code_endpoints`.
 
 ### Impact of a change
 
@@ -447,6 +552,77 @@ commit. With no recorded ancestor, or outside the repository, it raises
 From the CLI, pass `--at-commit SHA` to `code impact`, `neighbors`, and
 `retrieve`; the MCP `code_impact`, `neighbors`, and `retrieve` tools take
 `at_commit`.
+
+## Unused functions
+
+`graph.code.unused` lists the functions and methods in the index with no
+incoming `CALLS`, `CONSTRUCTS`, or `REFERENCES`, by id.
+
+```python
+result = await graph.code.unused(skip_handlers=True, skip_tests=True, skip_exported=True)
+for hit in result.unused:
+    print(hit.entity.id, hit.unresolved_calls)
+```
+
+```ts
+const result = await graph.code.unused({ skip_handlers: true, skip_tests: true, skip_exported: true });
+```
+
+This can print `method:src/store.py:store._drop 2`: nothing links to
+`Store._drop`, but two calls such as `item._drop()` have a receiver the index
+could not resolve, so it may still be in use.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `skip_handlers` | `false` | Leave out what exposes an [endpoint](#endpoints). |
+| `skip_tests` | `false` | Leave out test code, told as in [Tests that reach a symbol](#tests-that-reach-a-symbol). |
+| `skip_exported` | `false` | Leave out what is [exported](#what-counts-as-exported). |
+| `limit` | 500 | The most functions to return. `truncated` is true when there are more. |
+
+`unresolved_calls` counts the unresolved calls whose last name is the
+function's, from the `unresolved` count of each `CALL_SITE`.
+
+The list is where to look, not what to delete. It also holds functions that run
+without a call the index can link:
+
+- Dynamic calls, such as `getattr(obj, name)()`, and functions kept in a list or
+  returned. `unresolved_calls` does not count these.
+- An override called through its base: the call links to the base's method.
+- Methods the language calls, such as `__enter__` or `toString`.
+- Constructors: building a class links to the class, not to its constructor.
+- Overload signatures and interface methods.
+
+A function that only calls itself, or two that only call each other, have a
+caller and are not listed.
+
+From the CLI, run `selfgraph code unused` ([CLI](cli.md#code-unused)). The MCP
+tool is the read-only `code_unused`.
+
+### What counts as exported
+
+The index stores `exported` on each function and method: true when code outside
+its file or package can use it by the language's own rule. A member also needs
+its class to be exported, and a function inside a function never is.
+
+| Language | Exported |
+|----------|----------|
+| TypeScript, JavaScript | In or named by an `export` statement, or assigned to `module.exports` or `exports`; class members that are not `private`, `protected`, or `#name` |
+| Python | Named in the file's `__all__`; without a literal `__all__`, and for methods, a name that does not start with `_`, or a `__name__` |
+| Java, C# | `public`, or a member of an exported interface; and `main` or `Main` |
+| Go | A name that starts with a capital; and `main` and `init` |
+| Rust | `pub`, not `pub(crate)`, or a member of a `pub` trait; and `main` |
+| Kotlin, Scala, PHP | Not `private`, `protected`, or `internal` |
+| C, C++ | Not a `static` function; every member of a C++ class, as access labels are not read |
+| Elixir | `def` and `defmacro` |
+| Solidity | `public` and `external` |
+| Lua | Not `local` |
+| Ruby, Shell, Julia | Every one; Ruby's `private` is not read |
+
+In a language where names are public by default, such as Python, `skip_exported`
+leaves out most functions, so leave it off for an application that nothing
+imports. A graph indexed before these properties existed has no marks and no `unresolved`
+counts, so `skip_exported` leaves out nothing and `unresolved_calls` is 0 until
+`code.index` runs again.
 
 ## Commits
 

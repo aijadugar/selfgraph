@@ -273,5 +273,5 @@ export async function readAtCommit(
   if (options.at_commit == null) return ops.readAtHeld(store, ns, given, held);
   const known = await commitKnownAt(store, ns, options.at_commit, options.known_at);
   const { as_of, valid_from, valid_to, valid_mode } = options;
-  return ops.readAtHeld(store, ns, ops.parseAsOf(as_of, known, valid_from, valid_to, valid_mode), held);
+  return ops.readAtHeld(store, ns, ops.parseAsOf(as_of, known, valid_from, valid_to, valid_mode, true), held);
 }

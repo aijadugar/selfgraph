@@ -56,12 +56,30 @@ to this repository.
 
 | Command | What it does |
 |---------|--------------|
-| `make dev` | Installs the Python package in editable mode with the dev and store extras, and runs `npm ci` in `typescript/`. |
-| `make test` | Runs the Python suite and the TypeScript suite on embedded SQLite. The fast local default. |
+| `make dev` | Creates a virtual environment in `.venv` when there is none, installs the Python package there in editable mode with the dev and store extras, and runs `npm ci` in `typescript/`. |
+| `make test` | Runs the Python suite and the TypeScript suite on embedded SQLite, with the conformance tests. The fast local default. |
 | `make test-store STORE=kuzu` | Runs both suites on one store: `kuzu`, `ladybug`, `sqlite`, `neo4j`, `memgraph`, `falkordb`, or `hydradb`. A server store reads its address from the variables in [`AGENTS.md`](AGENTS.md). |
 | `make ci` | Runs what CI runs: the pre-commit hooks, the TypeScript build, both suites and the conformance test on Kuzu, and the probes. |
+| `make docs` | Runs the tests that check the docs, the examples, and the code blocks in them. |
 
-Set `PYTHON=` to pick an interpreter, such as `make test PYTHON=.venv/bin/python`.
+The targets use `.venv/bin/python` when it exists, else `python3`. Set `PYTHON=` to pick
+another interpreter, such as `make test PYTHON=python3.13`. Debian, Ubuntu, Arch, and
+Homebrew refuse `pip install` into their own Python, so keep the `.venv` that `make dev`
+creates, or activate your own environment and pass its interpreter.
+
+Run one test file or one test while you work. Name the store, or the Python suite uses
+embedded SQLite:
+
+```bash
+SELFGRAPH_TEST_STORE=kuzu .venv/bin/python -m pytest tests/test_entities.py -k merge
+cd typescript && SELFGRAPH_TEST_STORES=kuzu npx vitest run test/entityMerge.test.ts -t "unmerge"
+```
+
+Each vitest run builds `typescript/dist` first. Set `SELFGRAPH_TEST_PREBUILT=1` to skip
+that build when `dist` is already current. The conformance tests in `typescript/` skip
+unless `SELFGRAPH_PY` names a Python that has this checkout installed; vitest prints a
+line when it is not set. Vitest retries a failed test twice and prints
+`passed only on a retry` for each test that passed only then; treat it as flaky.
 [`AGENTS.md`](AGENTS.md) covers the architecture and the conventions every change
 must follow. To add a backend or a code index language, read
 [Adding a store](docs/contributing/adding-a-store.md) or
@@ -82,14 +100,21 @@ static part of the precheck, the TypeScript build, and the probes. The CI `lint`
 the commit hooks on every file. The Python hooks use `SELFGRAPH_PY`, then
 `.venv/bin/python`, then `python3`.
 
-1. Run the precheck: `python scripts/precheck.py --base origin/main` (or `make precheck`).
-   It is stdlib only and runs on embedded Kuzu. It flags tests that already pass on
-   main, banned comments, em dashes, BOMs, a bare `SelfGraphError` with no code or a
-   `code=` that `ErrorCode` lacks, a new core dependency in `pyproject.toml` or
-   `typescript/package.json`, a half-updated conformance pair, a PR over 1,000
-   changed lines, and a branch that no longer merges. A maintainer can allow a new
-   core dependency with the `deps-ok` label. The CI job `review-precheck` runs the
-   same script.
+1. Run the precheck: `make precheck`, which fetches `main` from this repository first,
+   or `python scripts/precheck.py --base <ref>`. A base ref that does not exist stops it.
+   It checks committed, staged, and untracked files. It flags banned comments, em dashes,
+   BOMs, a bare `SelfGraphError` with no code or a `code=` that `ErrorCode` lacks, a new
+   core dependency in `pyproject.toml` or `typescript/package.json`, a half-updated
+   conformance pair, a PR over 1,000 changed lines, a branch that no longer merges, and a
+   changed test that does not pass on the branch or already passes on main. The static
+   checks need only the standard library (reading `pyproject.toml` needs Python 3.11 or
+   later; on 3.10 that check reports itself as not checked). The test check runs the
+   changed tests on embedded Kuzu: pytest and the `kuzu` extra (`make dev`) for Python
+   tests, and `typescript/node_modules` (`npm ci`) for TypeScript tests; it fails when
+   either cannot run. Pass `--python` to pick the interpreter. A maintainer can allow a
+   new core dependency with the `deps-ok` label, a changed test that does not guard the
+   fix with `tests-ok`, and a PR over 1,000 lines with `size-ok`. The CI job
+   `review-precheck` runs the same script.
 2. Run the probes for the area you changed: `make probes`, or one at a time under
    `scripts/probes/`. Each runs on Kuzu with no network. Use `parity_table.py` for a
    Python or TypeScript change, `plan_apply.py` for maintenance or the contradiction
@@ -100,6 +125,22 @@ the commit hooks on every file. The Python hooks use `SELFGRAPH_PY`, then
    The CI `lint` job runs the same. Every PR also gets a dependency review that fails
    on a new dependency with a high or critical advisory, and `area:` labels from
    `.github/labeler.yml`.
+
+### Docs
+
+Tests check the code blocks in `README.md`, `docs/`, and `skill/` (`make docs` runs them):
+
+- A `python` block runs on its own only when it contains `asyncio.run(` or
+  `with SyncSelfGraph(` and names no server store; every other Python block is compiled
+  and checked for undefined names, with `graph` predeclared. `EXPECTED` in
+  `tests/test_docs_snippets.py` holds the output a block must print, keyed by page and
+  heading anchor.
+- Label TypeScript blocks `ts`. They are type-checked against `typescript/src`, with
+  `graph` predeclared unless the block makes its own. `ts` blocks in
+  `typescript/README.md` and `docs/tutorial/index.md` must also run as plain
+  JavaScript, so leave out type annotations there.
+- The scripts in `examples/`, `typescript/examples/`, and `skill/examples/` run in the
+  tests, except those that need an LLM. Keep them on SQLite.
 
 ### Checklist
 

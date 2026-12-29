@@ -10,6 +10,14 @@ databases=${SELFGRAPH_TEST_DATABASES:-1}
 hydradb_image=ghcr.io/hydra-db/hydradb:0.6.0@sha256:dad3ed19f3dd4ceb8d2e304a6e2bcc23259faef107aabbfd04c0d93b9caf5ae7
 hydradb_token=local-dev-auth-token-32-characters-long
 
+pull() {
+  for wait in 5 15 30 0; do
+    docker pull -q "$1" && return
+    sleep "$wait"
+  done
+  return 1
+}
+
 start_hydradb() {
   local name=$1 port=$2
   local dir="${RUNNER_TEMP:-/tmp}/$name"
@@ -50,7 +58,15 @@ ready() {
 }
 
 case $action in
-  start) for ((i = 0; i < databases; i++)); do start "$i"; done ;;
+  start)
+    case $store in
+      neo4j) pull neo4j:5.26 ;;
+      memgraph) pull memgraph/memgraph:latest ;;
+      falkordb) pull falkordb/falkordb:latest ;;
+      hydradb) pull "$hydradb_image" ;;
+    esac
+    for ((i = 0; i < databases; i++)); do start "$i"; done
+    ;;
   wait)
     for ((i = 0; i < databases; i++)); do
       for ((tries = 0; ; tries++)); do

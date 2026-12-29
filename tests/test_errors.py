@@ -547,6 +547,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     chained = run(g.entities.merge("company:acme", "company:globex")).merges[0].id
     run(g.entities.create("Initech", "Company"))
     run(g.entities.merge("company:initech", "company:acme"))
+    run(g.entities.create("Bo", "Person"))
+    bo = run(g.store.get_node(g.namespace, "Entity", "person:bo"))
+    run(g.store.upsert_node(g.namespace, "Entity", "person:bo", {**bo, "retype_to": "person:ada"}))
     schema = {"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}]}
     gs = new_graph(store=g.store, namespace=unique_ns("codes"), schema=schema, contradiction="supersede")
     run(
@@ -605,6 +608,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "preference_invalidated": lambda: gs.preferences.update(liked, strength=0.5),
         "merge_reverted": lambda: g.entities.unmerge(merge_id),
         "merge_order": lambda: g.entities.unmerge(chained),
+        "unfinished_move": lambda: g.entities.retype("person:bo", "Robot"),
         "invalid_cursor": lambda: g.entities.list(cursor="bogus"),
         "invalid_resolver_decision": lambda: g.insert.facts(
             {"entities": [{"name": "Cy", "type": "Person"}]}, resolver=_Resolver("person:nobody")
@@ -627,6 +631,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "already_exists": lambda: g.entities.create("Ada", "Person"),
         "extraction_failed": lambda: SelfGraph(
             store=g.store, llm=FakeLLM({"_EntitiesOut": RuntimeError("boom")})
+        ).insert.text("Ada."),
+        "llm_rate_limited": lambda: SelfGraph(
+            store=g.store, llm=FakeLLM({"_EntitiesOut": _ProviderError(429)})
         ).insert.text("Ada."),
         "llm_auth_failed": lambda: _raise(_fatal(_ProviderError(401), llm, llm.model)),
         "llm_model_not_found": lambda: _raise(_fatal(_ProviderError(404), llm, llm.model)),
@@ -745,6 +752,139 @@ def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypat
 
         err = run(check())
     assert (type(err), err.code, err.retryable) == (StoreError, "store_unreachable", False)
+
+
+class _BoltReply:
+    counters = None
+
+    def keys(self):
+        return []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+    async def consume(self):
+        return self
+
+
+class _Bolt:
+    def __init__(self, error=None, commit=None):
+        """A Bolt driver whose server fails every statement in a transaction with error, and its commit with commit.
+
+        @param error (Exception | None): what a statement in a transaction raises, or None.
+        @param commit (Exception | None): what the commit raises, or None.
+        """
+        self.error, self.commit_error, self.tries, self.sent = error, commit, 0, []
+
+    def session(self, **_):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    async def begin_transaction(self):
+        self.tries += 1
+        return self
+
+    async def run(self, query, params=None):
+        self.sent.append((query, params))
+        if self.error is not None:
+            raise self.error
+        return _BoltReply()
+
+    async def commit(self):
+        if self.commit_error is not None:
+            raise self.commit_error
+
+    async def rollback(self):
+        pass
+
+    async def close(self):
+        pass
+
+
+def _bolt_write(driver, write):
+    store = Neo4jStore("bolt://127.0.0.1:1")
+    run(store._driver.close())
+    store._driver = driver
+    graph = SelfGraph(store)
+    graph._ready = True
+    return graph._run_tx(write, False)
+
+
+async def _upsert(tx):
+    await tx.upsert_node("ns", "Source", "s", {"id": "s", "ns": "ns"})
+
+
+def test_a_bolt_commit_that_loses_its_reply_is_not_run_again():
+    from neo4j.exceptions import IncompleteCommit
+
+    driver = _Bolt(commit=IncompleteCommit("Failed to read from defunct connection"))
+    with pytest.raises(StoreError) as raised:
+        run(_bolt_write(driver, _upsert))
+    assert (raised.value.code, raised.value.retryable, driver.tries) == ("connection_lost", False, 1)
+    assert "the write may already be stored" in str(raised.value)
+    assert "read it back first" in raised.value.to_dict()["hint"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected", "tries"),
+    [
+        ("Neo.TransientError.General.MemoryPoolOutOfMemoryError", "write_too_large", 1),
+        ("Neo.ClientError.Statement.EntityNotFound", "write_conflict", 12),
+    ],
+)
+def test_a_bolt_out_of_memory_is_not_retried_and_a_deleted_node_is(monkeypatch, code, expected, tries):
+    monkeypatch.setattr("selfgraph.client._TX_RETRY_BASE_DELAY", 0)
+    driver = _Bolt(error=DriverError(code, "dbms.memory.transaction.total.max threshold reached"))
+    with pytest.raises(StoreError) as raised:
+        run(_bolt_write(driver, _upsert))
+    assert (raised.value.code, driver.tries) == (expected, tries)
+    if expected == "write_too_large":
+        assert "dbms.memory.transaction.total.max" in str(raised.value)
+        assert "split the write" in str(raised.value)
+
+
+def test_bolt_writes_split_by_size_and_refuse_a_row_too_large():
+    driver = _Bolt()
+    rows = [(f"s{i}", {"id": f"s{i}", "ns": "ns", "text": "x" * 3_000_000}) for i in range(5)]
+
+    async def write(tx):
+        await tx.upsert_nodes("ns", "Source", rows)
+
+    run(_bolt_write(driver, write))
+    sizes = [len(params["rows"]) for query, params in driver.sent if "UNWIND" in query]
+    assert sizes == [2, 2, 1]
+
+    big = {"id": "s", "ns": "ns", "text": "x" * 9_000_000}
+    for huge in (
+        lambda tx: tx.upsert_node("ns", "Source", "s", big),
+        lambda tx: tx.upsert_nodes("ns", "Source", [("s", big)]),
+        lambda tx: tx.create_edge("ns", "KNOWS", "Entity", "a", "Entity", "b", big),
+        lambda tx: tx.create_edges("ns", "Entity", "Entity", [("KNOWS", "a", "b", big)]),
+        lambda tx: tx.update_current_edge("ns", "s", big),
+    ):
+        driver = _Bolt()
+        with pytest.raises(StoreError) as raised:
+            run(_bolt_write(driver, huge))
+        assert (raised.value.code, driver.sent) == ("write_too_large", [])
+
+
+def test_a_bolt_server_that_refuses_the_constraint_statement_is_the_wrong_engine():
+    store = Neo4jStore("bolt://127.0.0.1:1")
+    run(store._driver.close())
+    store._driver = _Bolt(error=DriverError("Neo.ClientError.Statement.SyntaxError", "Invalid input 'CONSTRAINT'"))
+    store._driver.begin_transaction = None
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    assert raised.value.code == "wrong_engine"
+    assert "use store 'hydradb'" in str(raised.value)
 
 
 def test_a_failed_connection_reads_in_plain_words():

@@ -897,7 +897,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     raw.exec("DROP INDEX IF EXISTS nodes_target_id");
     raw.prepare("UPDATE nodes SET doc = '{' WHERE id = 'person:bo'").run();
     raw.close();
-    expect(await store.catalog("sq")).toEqual([["Drink"], []]);
+    expect(await store.catalog("sq")).toEqual([new Map([["Drink", 1]]), new Map()]);
     await store.close();
   });
 

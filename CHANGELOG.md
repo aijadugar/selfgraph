@@ -13,20 +13,36 @@ under Unreleased here.
 ### Added
 
 - `extraction="off"` on the graph stores texts with their passages and extracts nothing, to load many documents fast (#2085).
+- `readiness` and `check_readiness` report the graph's `tiers`, and the memory block that `selfgraph install` writes tells agents to check them before the first save (#1774).
 
 ### Changed
 
 - A graph that extracts with an LLM and disables all four extraction passes in `llm_tasks` fails with `invalid_setting`. `decisions.create` and `decisions.update` refuse an outcome that is also an alternative. `entity_merged` warns only for a new merge. `selfgraph diff` prints times with `Z`, and `--timeline` adds a relation's endpoints and type (#1997).
+- On Neo4j and Memgraph, a node or edge row over 8 MiB fails with `write_too_large`, and so does a transaction the server has no memory for. A connection lost during a commit fails once with `connection_lost` and is not run again. A server that refuses the constraint statement gives `wrong_engine` (#2016).
 - `entity find`, `relation versions`, `preference versions`, and `maintenance duplicate-entities` print `{"items": [...], "next_cursor": null}` instead of a bare list, and `diff --timeline --json` always prints the object with `events`. `readiness` gives `counts` as null instead of `{}` when the store could not be read (#2013).
+- `retrieve` cuts a property value over 200 characters in its context line, holds `budget_tokens` without a tokenizer by a stricter estimate, and quotes evidence passages that do not name the entity in `entity_ids` reads (#1983).
 - An insert with a `source_id` no longer changes a decision written by hand. It keeps the stored values and warns `stored_kept`. A blank `by` in `relations.certify` fails with `field` `by` (#1994).
+- **Python:** the `llm` and `all` extras need `litellm` 1.108.1 or later, so pip can no longer keep or pick a release with a published advisory, such as the compromised 1.82.7 and 1.82.8 (#1882).
+- Derived ids drop more legal forms from organization names (`SAS`, `Pty`, `KK`, `BV`, `AB`, `Oy`, `SRL`, `SpA`, `Pvt`) and an apostrophe inside a word, so such a name gets a new id. Fuzzy matching keeps names apart when one has an extra word, such as `Windows 10` and `Windows 10 Pro` (#1987).
+- Derived ids drop the Arabic tatweel and spaces between Japanese or Chinese characters. Shared words count at most 0.92 toward the fuzzy similarity of names that do not fold alike. Of aliases that differ only in case, one is stored. `entities.unmerge` brings back a certification the merge ended (#1989).
 - An empty `SELFGRAPH_*` variable counts as unset, except `SELFGRAPH_URI` and `SELFGRAPH_NAMESPACE`. So `SELFGRAPH_START_LOCAL=` no longer turns the local node off (#2006).
+- The id and name of a chained `CallSite` leave out the arguments and comments of the calls before it, such as `callsite:web.js:fetch().then` ([changed ids](docs/upgrading.md#changed-ids)) (#2063).
+- `store_contract` (`storeContract` in TypeScript) checks that a closed store raises `StoreError` with code `store_closed` on a read and a write (#2034).
 - The JSON of `selfgraph code index` and `code impact` holds at most 50 entries per list, short entities in `code impact`, and `counts` and `truncated`. `--full-result` prints everything (#2010).
+- Generated `create` helpers return the generated model, take typed endpoint ids, and refuse an undeclared property. A schema with a blank or stopword-only synonym, or a mapping with neither `source` nor `table`, is refused. `Schema.from_neo4j_ontology` refuses a list of labels and a `required` that is not a boolean (#2004).
+- A `known_at` more than a minute in the future fails with `invalid_argument`. The last line of `selfgraph diff` leaves out kinds with no changes and names each kind, or says `No changes`. **TypeScript**: `Relation` and `Preference` have a required `invalidated_reason` (#1996).
 - The Ossie export uses the keys of the published schema: `concepts` instead of `ontology`, and each concept's `name` instead of `concept` (#1942).
 - Derived ids drop seven more invisible characters, such as the Hangul filler U+3164, so a name holding one gets a new id. Stored names and aliases drop invisible characters too, and fuzzy matching no longer pairs words that only start alike, such as Austria and Australia (#1913).
+- An LLM `base_url` reaches the same endpoint in both SDKs: Python sends `openai` with a `base_url` a `json_schema` response format, and TypeScript adds `/v1` to an Anthropic `base_url` that lacks it. The entities prompt changed, so sources are extracted again on their next sync. An insert whose LLM calls were all rate limited fails with `llm_rate_limited` (#2000).
 - An MCP token with a character outside ASCII fails at startup. A certification whose `until` is in the future or before its `at` fails with `invalid_argument`. In TypeScript, an unknown option to `SQLiteStore`, `Neo4jStore`, `CypherStore`, or `HydraDBStore` throws `unknown_key` (#1922).
 - With a schema that uses `parent`, the type filters of `entities.list`, `entities.iterate`, `entities.find`, and `search`, and `--type` on `export mermaid` and `export dot`, now also return the subtypes of the type you name (#1901).
+- With a schema that lists relation types, the relations prompt asks only for relationships the text states, in the direction it states them, and for a type of the model's own when no listed type fits. With an LLM and such a schema, the next insert or `sync` of a stored source extracts it again, and types outside your schema appear more often; `schema_mode="strict"` drops those (#1975).
 - `check_answerable` counts a term as covered when a string property value holds it, so its verdict can change (#1956).
+- `export_facts` records `exported_at`, and inserting those facts keeps any record written or retired since, with a `stored_kept` warning. Remove `exported_at` to go back to the exported values; 0.4.0 and older reject the field (#1905).
+- On an MCP server with the default `core` tool profile, `insert_facts` and `insert_text` no longer change a value of a stored decision, such as its `status`. Start the server with `--tools write` to allow it (#1905).
+- The JSON of `selfgraph sync` and MCP `sync_folder` counts unchanged sources instead of listing them, and gives each source's diff once. `insert.sync` gives one `fact_retired_by_source` warning per source. `sync --watch` prints a start line (#2007).
 - **Python:** `--prop`, `--set`, and `--param` fail with `invalid_argument` on a number too large for a float, such as `1e400`, instead of storing it as text (#2014).
+- A list `Page` has a length and iterates over its items, so in Python an empty page is falsy. The `catalog` method of the SQLite, Kuzu, and Cypher stores returns counts by type instead of lists of type names (#2022).
 - `search -`, `retrieve -`, and `query -` read the query from stdin instead of using `-` as the query (#2014).
 
 ### Fixed

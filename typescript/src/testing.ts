@@ -1,5 +1,6 @@
-import { deepStrictEqual, strictEqual } from "node:assert/strict";
+import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { StoreError } from "./errors.js";
 import type { GraphStore, MatchEdgesOptions, Props } from "./protocols.js";
 
 export type StoreFactory = () => GraphStore | Promise<GraphStore>;
@@ -201,6 +202,18 @@ const CASES: Record<string, ContractCase> = {
       await tx.lockNode(ns, "Item", "a");
     });
     deepStrictEqual(own(await store.getNode(ns, "Item", "a")), node("a"));
+  },
+  a_closed_store_refuses_calls: async (store, ns) => {
+    if (!store.close) return;
+    await store.close();
+    for (const call of [() => store.getNode(ns, "Item", "a"), () => store.upsertNode(ns, "Item", "a", node("a"))]) {
+      const error = await call().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      ok(error instanceof StoreError, "a closed store must throw StoreError with code store_closed");
+      strictEqual(error.code, "store_closed");
+    }
   },
 };
 

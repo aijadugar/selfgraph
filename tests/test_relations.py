@@ -1,6 +1,8 @@
 import asyncio
 import re
 from collections.abc import Awaitable
+from datetime import datetime, timezone
+from functools import partial
 
 import pytest
 from helpers import (
@@ -17,6 +19,7 @@ from helpers import (
     new_graph,
     overlap_reads,
     run,
+    store_calls,
     utc,
     works_at,
 )
@@ -29,6 +32,7 @@ from selfgraph import (
     StoreError,
     TransientError,
     ValidationError,
+    _ops,
 )
 from selfgraph._serde import L_ENTITY, L_EVIDENCE
 from selfgraph.stores.hydradb import _MAX_WRITE_BYTES
@@ -632,4 +636,76 @@ def test_a_settled_batch_update_reads_its_relations_back_together_where_the_stor
     assert [(r.id, r.is_current, r.invalidated_by, r.properties) for r in updated] == [
         (a.id, False, b.id, {"role": "x"}),
         (b.id, True, None, {"role": "y"}),
+    ]
+
+
+def test_iterating_past_relations_reads_the_versions_of_each_page_once(monkeypatch):
+    g = fresh_graph("iterate_past")
+    n = 24
+    ids = [f"relation:r{i:02}" for i in range(n)]
+    links = [
+        {"id": rid, "from_entity": f"t:{i}", "type": ("KNOWS", "LIKES")[i % 2], "to_entity": "t:hub"}
+        for i, rid in enumerate(ids)
+    ]
+    people = [{"type": "T", "name": name} for name in ("hub", *map(str, range(n)))]
+    run(g.insert.facts({"entities": people, "relations": links}, event_time="2020-01-01"))
+    for role in range(3):
+        run(g.relations.update_many([{"id": rid, "set_properties": {"role": role}} for rid in ids[:12]]))
+    run(g.relations.end(ids[3], at="2021-01-01"))
+    run(g.relations.certify(ids[7], by="ann"))
+
+    async def drain(**options):
+        return [r async for r in g.relations.iterate(**options)]
+
+    known_at = datetime.now(timezone.utc).isoformat()
+    for mode in ({"as_of": "2040-01-01"}, {"known_at": known_at}, {"include_invalidated": True}):
+        alive = [rid for rid in ids if rid != ids[3] or "include_invalidated" in mode]
+        for limit in (1, 7, 100):
+            found = run(drain(**mode, limit=limit))
+            assert [r.id for r in found] == alive
+            assert [r.revision for r in found] == [4 if rid in ids[:12] else 1 for rid in alive]
+            assert [r.id for r in run(drain(**mode, limit=limit, type="LIKES"))] == [r for r in ids[1::2] if r in alive]
+            assert [r.id for r in run(drain(**mode, limit=limit, certified=True))] == [ids[7]]
+        calls = store_calls(g, monkeypatch, partial(drain, **mode, limit=3))
+        read = [edge for name, rows in calls if name == "match_edges" for edge in rows]
+        assert len(read) < 4 * (12 * 4 + 12)
+
+    async def edited():
+        seen = []
+        async for r in g.relations.iterate(as_of="2040-01-01", limit=2):
+            seen.append(r.id)
+            if r.id == ids[1]:
+                await g.relations.delete(ids[9])
+                await g.relations.create("t:1", "KNOWS", "t:2", id="relation:r99", event_time="2020-01-01")
+        return seen
+
+    assert run(edited()) == [*(rid for rid in ids if rid not in (ids[3], ids[9])), "relation:r99"]
+
+
+@pytest.mark.parametrize("server_cap", [None, 1200])
+def test_past_relations_of_a_type_and_its_alias_are_whole_under_a_server_row_cap(server_cap):
+    g = fresh_graph("past_cap")
+    links = [
+        {"id": f"relation:{name}", "from_entity": "t:a", "type": type, "to_entity": "t:b"}
+        for name, type in (("many", "KNOWS"), ("next", "KNOWS"), ("other", "LIKES"))
+    ]
+    run(g.insert.facts({"entities": [{"type": "T", "name": name} for name in "ab"], "relations": links}))
+    ends = {"from_label": "Entity", "to_label": "Entity"}
+    stored = sorted(run(g.store.match_edges(g.namespace, **ends)), key=lambda e: e["props"]["id"])
+    past = [
+        {**stored[0], "props": {**stored[0]["props"], "revision": n, "is_current": n == 1300}} for n in range(1, 1301)
+    ]
+    edges = [*past, *stored[1:]]
+
+    class Capped:
+        async def match_edges(self, ns, *, type, id_gt, skip, limit, **_):
+            rows = [e for e in edges if e["type"] == type and (id_gt is None or e["props"]["id"] > id_gt)]
+            return rows[skip : skip + min(limit, server_cap or limit)]
+
+    filters = {"from_entity": None, "type": "KNOWS", "to_entity": None, "aliases": ["LIKES"]}
+    listed = run(_ops.list_relations(Capped(), g.namespace, **filters, skip=0, limit=50, include_invalidated=True))
+    assert [(r.id, r.revision) for r in listed] == [
+        ("relation:many", 1300),
+        ("relation:next", 1),
+        ("relation:other", 1),
     ]

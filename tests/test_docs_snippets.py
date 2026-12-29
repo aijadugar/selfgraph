@@ -1,12 +1,14 @@
 import ast
 import builtins
 import importlib
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from helpers import heading_slug
 
 from selfgraph import SelfGraph, SQLiteStore
 
@@ -46,7 +48,7 @@ def blocks():
             indent = len(match.group(1))
             code = "".join(line[indent:] for line in match.group(2).splitlines(keepends=True))
             headings = re.findall(r"^#+ (.+)$", FENCE.sub("", text[: match.start()]), re.M)
-            slug = re.sub(r"[^a-z0-9]+", "-", headings[-1].lower()).strip("-") if headings else "top"
+            slug = heading_slug(headings[-1].strip()) if headings else "top"
             key = f"{path.relative_to(ROOT).as_posix()}#{slug}"
             n = 1
             while key in found:
@@ -221,20 +223,56 @@ def run_snippet(code, cwd):
     """
     script = cwd / "snippet.py"
     script.write_text(code, encoding="utf-8")
-    return subprocess.run([sys.executable, str(script)], cwd=cwd, capture_output=True, text=True, timeout=120)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")]))}
+    return subprocess.run([sys.executable, str(script)], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
 
 
-def test_docs_programs_run_and_print_what_the_docs_say(tmp_path):
-    pytest.importorskip("kuzu")
-    found = programs()
-    assert sorted(set(EXPECTED) - set(found)) == []
+def program_failures(found, tmp_path):
+    """Run docs programs and collect each one that fails or prints other than the docs say.
+
+    @param found (dict[str, str]): the program's code by `file#heading`.
+    @param tmp_path (Path): the folder each program gets its own working directory in.
+    @return (dict[str, list[str]]): each failing program's whole stderr, or its stdout when the output differs.
+    """
     failed = {}
     for key, code in found.items():
         cwd = tmp_path / re.sub(r"[^A-Za-z0-9]+", "-", key)
         cwd.mkdir()
         done = run_snippet(code, cwd)
         if done.returncode != 0:
-            failed[key] = done.stderr.strip().splitlines()[-1:]
+            failed[key] = done.stderr.strip().splitlines()
         elif key in EXPECTED and done.stdout.splitlines() != EXPECTED[key]:
             failed[key] = done.stdout.splitlines()
-    assert failed == {}
+    return failed
+
+
+def test_docs_programs_run_and_print_what_the_docs_say(tmp_path):
+    pytest.importorskip("kuzu")
+    found = programs()
+    assert sorted(set(EXPECTED) - set(found)) == []
+    assert program_failures(found, tmp_path) == {}
+
+
+def test_a_failing_docs_program_shows_its_whole_error_and_runs_on_this_src(tmp_path):
+    failed = program_failures(
+        {
+            "a.md#fails": "def inner():\n    raise ValueError('bad')\n\ninner()\n",
+            "a.md#path": "import os, sys\nsys.exit(os.environ['PYTHONPATH'])\n",
+        },
+        tmp_path,
+    )
+    assert failed["a.md#fails"][0] == "Traceback (most recent call last):"
+    assert failed["a.md#fails"][-1] == "ValueError: bad"
+    assert failed["a.md#path"][0].split(os.pathsep)[0] == str(ROOT / "src")
+
+
+def test_block_keys_use_the_github_anchor_of_their_heading():
+    off = []
+    for key in blocks():
+        page, slug = key.split("#", 1)
+        text = FENCE.sub("", (ROOT / page).read_text(encoding="utf-8"))
+        slugs = {heading_slug(h.strip()) for h in re.findall(r"^#+ (.+)$", text, re.M)} | {"top"}
+        if slug not in slugs and re.sub(r"-\d+$", "", slug) not in slugs:
+            off.append(key)
+    assert off == []
+    assert heading_slug("Step 2: `graph.retrieve()`") == "step-2-graphretrieve"

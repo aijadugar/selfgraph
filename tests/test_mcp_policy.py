@@ -72,6 +72,12 @@ def test_core_profile_refuses_arguments_that_loosen_the_server_policy():
             "facts.relations[0] lists certifications",
         ),
         ("insert_text", REPLACE, "replace_source", "replace_source can retire facts other writers stated"),
+        (
+            "insert_facts",
+            {"facts": {"entities": []}, "source_id": "doc2", "replace_source": True},
+            "replace_source",
+            "replace_source can retire facts other writers stated",
+        ),
     ]
     try:
         with mcp_session(prefix="policy", tools=None, schema=SCHEMA, schema_mode="strict"):
@@ -85,6 +91,7 @@ def test_core_profile_refuses_arguments_that_loosen_the_server_policy():
             graph = run(srv._graph_handle())
             assert run(graph.entities.get("weapon:x")) is None and run(graph.relations.list()).items == []
             assert _destructive(server)["insert_text"] is False
+            assert _destructive(server)["insert_facts"] is False
     finally:
         run(srv.configure())
 
@@ -95,7 +102,10 @@ def test_larger_profiles_allow_what_they_cover_and_future_certifications_fail():
         with mcp_session(prefix="policy", tools="write", schema=SCHEMA, schema_mode="strict"):
             server = srv.build_server()
             assert _destructive(server)["insert_text"] is True
+            assert _destructive(server)["insert_facts"] is True
             assert _call(server, "insert_text", REPLACE)[0] is False
+            replace = {"facts": {"entities": PEOPLE}, "source_id": "doc3", "replace_source": True}
+            assert _call(server, "insert_facts", replace)[0] is False
             is_error, body = _call(server, "insert_facts", {"facts": CERTIFIED})
             assert is_error and body["error"] == "facts.relations[0] lists certifications" + NEEDS.format(
                 "admin", "write"
@@ -262,5 +272,42 @@ def test_core_profile_finishes_an_incomplete_version_when_it_restates_every_fact
             run(writer.insert.text(text, source_id="doc"))
             found = run(writer.relations.list()).items
             assert [(r.from_entity, r.type, r.to_entity) for r in found] == [added, left]
+    finally:
+        run(srv.configure())
+
+
+@needs_mcp
+def test_core_profile_does_not_change_a_stored_decision():
+    decision = {"id": "decision:db", "title": "Pick a database"}
+    first = {**decision, "status": "active", "outcome_entity": "company:acme"}
+    change = {**decision, "status": "reversed", "outcome_entity": "person:ann", "summary": "Cheaper"}
+    try:
+        for tools, switch in (("core", False), ("core", True), ("write", False)):
+            with mcp_session(prefix="policy", tools=tools):
+                server = srv.build_server()
+                graph = run(srv._graph_handle())
+                writer = SelfGraph(graph.store, namespace=graph.namespace)
+                run(writer.insert.facts({"entities": PEOPLE, "decisions": [first]}))
+                if switch:
+                    for namespace in (f"{graph.namespace}-other", graph.namespace):
+                        assert _call(server, "use_namespace", {"namespace": namespace})[0] is False
+                failed, out = _call(server, "insert_facts", {"facts": {"decisions": [change, change]}})
+                stored = run(writer.decisions.get("decision:db"))
+                assert (failed, stored.summary) == (False, "Cheaper")
+                if tools == "write":
+                    assert (stored.status, stored.outcome_entity, out.get("warnings", [])) == (
+                        "reversed",
+                        "person:ann",
+                        [],
+                    )
+                    continue
+                assert (stored.status, stored.outcome_entity) == ("active", "company:acme")
+                assert [(w["code"], w["message"]) for w in out["warnings"]] == [
+                    (
+                        "stored_kept",
+                        "decision decision:db keeps its stored outcome_entity, status, because the core tool profile "
+                        "cannot change a stored decision",
+                    )
+                ] * 2
     finally:
         run(srv.configure())

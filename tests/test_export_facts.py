@@ -1,10 +1,11 @@
 import json
 
 import pytest
-from helpers import WORKS_AT_SPEC, cli, fresh_graph, run, utc, works_at
+from helpers import CONCURRENT_TRANSACTIONS, PARALLEL_WRITES, WORKS_AT_SPEC, cli, fresh_graph, run, utc, works_at
 
 from selfgraph import ExportFacts, Extraction, RelationInput, ValidationError, decision_id, relation_id
 from selfgraph._serde import json_iso
+from selfgraph.ids import profile_id
 from selfgraph.runtime import dumps, to_jsonable
 
 ANN_ACME = relation_id("person:ann", "WORKS_AT", "company:acme")
@@ -98,7 +99,64 @@ def test_export_lists_current_facts_by_id_and_inserts_back_to_the_same_json():
     ]
     empty = _graph("export_back")
     run(empty.insert.facts(facts, placeholders=True))
-    assert dumps(run(empty.export_facts())) == dumps(out)
+    again = to_jsonable(run(empty.export_facts()))
+    assert again["exported_at"] > out["exported_at"]
+    assert dumps({**again, "exported_at": None}) == dumps({**out, "exported_at": None})
+
+
+def test_an_old_export_does_not_undo_what_was_written_since():
+    g = fresh_graph("export_stale")
+    pref = {"subject_entity": "person:ann", "key": "db", "value_entity": "tool:pg"}
+    liked = {**pref, "key": "editor", "strength": 0.2}
+    decision = {"title": "Pick a database", "actor_entity": "person:ann", "outcome_entity": "tool:pg"}
+    uses = {"from_entity": "person:ann", "type": "USES", "to_entity": "tool:pg"}
+    knows = {**uses, "type": "KNOWS"}
+    names = [("Person", "Ann"), ("Tool", "PG"), ("Tool", "My")]
+    entities = [{"type": kind, "name": name, "properties": {"note": "old"}} for kind, name in names]
+    likes = {**uses, "type": "LIKES"}
+    relations = [{**r, "properties": {"plan": "old"}} for r in (uses, likes)] + [knows]
+    decisions = [{**decision, "status": "active"}]
+    facts = {"entities": entities, "relations": relations, "preferences": [pref, liked], "decisions": decisions}
+    run(g.insert.facts(facts))
+    old = run(g.export_facts())
+    assert run(g.insert.facts(old)).status == "unchanged"
+    run(
+        g.insert.facts(
+            {
+                "entities": [{**entities[0], "properties": {"note": "new"}}],
+                "relations": [
+                    {**uses, "properties": {"plan": "new"}, "event_time": "2024-01-01"},
+                    {**likes, "properties": {"plan": "new"}},
+                ],
+                "preferences": [{**pref, "stance": "disinterest"}, {**liked, "strength": 0.9}],
+                "decisions": [{**decision, "status": "reversed", "outcome_entity": "tool:my"}],
+            }
+        )
+    )
+    run(g.relations.end(relation_id("person:ann", "KNOWS", "tool:pg")))
+    before = to_jsonable(run(g.export_facts()))
+
+    late = run(g.insert.facts(old))
+    exported = "after these facts were exported, so it"
+    kept = {p.key: p.id for p in old.preferences}
+    assert {(w.code, w.message) for w in late.warnings} == {
+        ("stored_kept", message)
+        for message in (
+            f"entity person:ann was written {exported} keeps its stored properties",
+            f"relation {relation_id('person:ann', 'USES', 'tool:pg')} was written {exported} keeps its stored properties",
+            f"relation {relation_id('person:ann', 'LIKES', 'tool:pg')} was written {exported} keeps its stored properties",
+            f"relation {relation_id('person:ann', 'KNOWS', 'tool:pg')} was retired {exported} stays retired",
+            f"preference {kept['db']} was retired {exported} stays retired",
+            f"preference {kept['editor']} was written {exported} keeps its stored strength",
+            f"decision {late.decisions[0].id} was written {exported} keeps its stored outcome_entity, status",
+        )
+    }
+    assert late.status == "unchanged"
+    twice = old.model_copy(update={"decisions": old.decisions * 2})
+    assert run(g.insert.facts(twice, event_time="2022-01-01")).status == "unchanged"
+    assert {**to_jsonable(run(g.export_facts())), "exported_at": None} == {**before, "exported_at": None}
+    run(g.insert.facts(old.model_copy(update={"exported_at": None})))
+    assert run(g.decisions.get(late.decisions[0].id)).status == "active"
 
 
 def test_export_facts_is_a_typed_extraction_that_dumps_only_the_fields_each_record_sets(capsys):
@@ -150,14 +208,51 @@ def test_inserted_certifications_start_a_new_relation_and_leave_a_stored_one_alo
 def test_cli_exports_to_stdout_or_a_file_that_insert_facts_reads(capsys, tmp_path):
     g = _filled()
     out = to_jsonable(run(g.export_facts()))
-    assert cli(g, ["export", "facts"], capsys) == out
+    first = cli(g, ["export", "facts"], capsys)
+    assert {**first, "exported_at": None} == {**out, "exported_at": None}
     path = str(tmp_path / "facts.json")
     counts = {"entities": 4, "relations": 4, "preferences": 1, "decisions": 1}
     assert cli(g, ["export", "facts", path], capsys) == {"file": path, **counts}
-    assert (tmp_path / "facts.json").read_text(encoding="utf-8") == dumps(out) + "\n"
+    text = (tmp_path / "facts.json").read_text(encoding="utf-8")
+    assert text == dumps({**out, "exported_at": json.loads(text)["exported_at"]}) + "\n"
     back = _graph("export_cli")
     cli(back, ["insert", "facts", path, "--placeholders"], capsys)
-    assert cli(back, ["export", "facts"], capsys) == out
+    copied = cli(back, ["export", "facts"], capsys)
+    assert copied["exported_at"] > out["exported_at"]
+    assert {**copied, "exported_at": None} == {**out, "exported_at": None}
     with pytest.raises(ValidationError, match=f"^cannot write the facts to {str(tmp_path)!r}: is a directory$") as bad:
         cli(g, ["export", "facts", str(tmp_path)], capsys)
     assert bad.value.field == "file"
+
+
+@pytest.mark.skipif(CONCURRENT_TRANSACTIONS or PARALLEL_WRITES, reason="the other write runs inside the insert's own")
+def test_an_old_export_keeps_what_a_writer_it_waited_for_wrote(monkeypatch):
+    spec = {"relations": [{"type": "LEADS", "to": {"max_count": 1}}]}
+    g = fresh_graph("export_locks", schema=spec, contradiction="supersede")
+    people = [{"type": "Person", "name": name} for name in ("Ann", "Bob")]
+    leads = {"from_entity": "person:ann", "type": "LEADS", "to_entity": "company:acme"}
+    pref = {"subject_entity": "person:ann", "key": "editor", "value_entity": "company:acme", "strength": 0.2}
+    decision = {"title": "Pick Acme", "actor_entity": "person:ann", "status": "active"}
+    facts = {"relations": [leads], "preferences": [pref], "decisions": [decision]}
+    done = run(g.insert.facts({"entities": [*people, {"type": "Company", "name": "Acme"}], **facts}))
+    old = run(g.export_facts()).model_copy(update={"entities": []})
+    picked = done.decisions[0].id
+    writes = {
+        "company:acme": lambda: g.relations.create("person:bob", "LEADS", "company:acme"),
+        profile_id("person:ann"): lambda: g.preferences.update(done.preferences[0].id, strength=0.9),
+        picked: lambda: g.decisions.update(picked, status="completed"),
+    }
+    real = g.store.lock_node
+
+    async def lock_node(ns, label, oid):
+        await real(ns, label, oid)
+        if write := writes.pop(oid, None):
+            await write()
+
+    monkeypatch.setattr(g.store, "lock_node", lock_node)
+    late = run(g.insert.facts(old))
+    assert writes == {}
+    assert [w.code for w in late.warnings] == ["stored_kept"] * 3
+    assert [r.from_entity for r in run(g.relations.list()).items] == ["person:bob"]
+    assert run(g.preferences.get(done.preferences[0].id)).strength == 0.9
+    assert run(g.decisions.get(picked)).status == "completed"

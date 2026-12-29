@@ -5,6 +5,7 @@ import {
   type Correction,
   type DecisionStep,
   type DecisionTrace,
+  type EndReason,
   type Entity,
   type Evidence,
   EvidenceSchema,
@@ -161,6 +162,20 @@ export function relevanceProps(relevance: number | null, relevanceAt: Date | nul
   return relevance === null ? {} : { relevance, relevance_at: toIso(relevanceAt) };
 }
 
+/**
+ * Why a stored relation or preference version was retired, read from its invalidated_by and judge mark.
+ *
+ * @param props (Props): the stored edge properties.
+ * @return (EndReason | null): ended, superseded, judge, or source, or null when the version is not retired.
+ */
+export function endReason(props: Props): EndReason | null {
+  if (props.invalidated_at == null) return null;
+  const by = props.invalidated_by;
+  if (by == null) return "ended";
+  if (String(by).startsWith("sv:")) return "source";
+  return props.invalidated_reason === "judge" ? "judge" : "superseded";
+}
+
 export function decodeEntity(props: Props): Entity {
   try {
     return {
@@ -197,6 +212,7 @@ export function encodeRelationProps(args: {
   invalidated_at?: Date | null;
   invalidated_by?: string | null;
   invalidated_known_at?: Date | null;
+  invalidated_reason?: EndReason | null;
 }): Props {
   return {
     id: args.id,
@@ -210,6 +226,7 @@ export function encodeRelationProps(args: {
     invalidated_at: toIso(args.invalidated_at),
     invalidated_by: args.invalidated_by ?? null,
     invalidated_known_at: toIso(args.invalidated_known_at),
+    ...(args.invalidated_reason === "judge" ? { invalidated_reason: "judge" } : {}),
   };
 }
 
@@ -242,6 +259,7 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
       invalidated_at: fromIso(props.invalidated_at),
       invalidated_by: optStr(props.invalidated_by),
       invalidated_known_at: fromIso(props.invalidated_known_at),
+      invalidated_reason: endReason(props),
       relevance: optNum(props.relevance),
       relevance_at: fromIso(props.relevance_at),
       certified_at: fromIso(props.certified_at),
@@ -317,6 +335,7 @@ export function decodePreference(
       invalidated_at: fromIso(props.invalidated_at),
       invalidated_by: optStr(props.invalidated_by),
       invalidated_known_at: fromIso(props.invalidated_known_at),
+      invalidated_reason: endReason(props),
       corrections: correctionsOf(props),
     };
   } catch (exc) {

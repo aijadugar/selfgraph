@@ -321,6 +321,23 @@ describe("Schema.parse and asSchema", () => {
       [{ entities: [{ name: "Person", aliases: [""] }] }, "entities[0].aliases[0]: must be a non-empty string, got ''"],
       [{ relations: [{ type: "R", aliases: [" "] }] }, "relations[0].aliases[0]: must be a non-empty string, got ' '"],
       [
+        { entities: [{ name: "Person", synonyms: ["human", ""] }] },
+        "entities[0].synonyms[1]: must be a non-empty string, got ''",
+      ],
+      [
+        { relations: [{ type: "R", synonyms: ["of the"] }] },
+        "relations[0].synonyms[0]: has no word other than a stopword, so no question can match it, got 'of the'",
+      ],
+      [
+        { entities: [{ name: "Person", definitions: [{ name: "n", expression: "e", synonyms: ["-"] }] }] },
+        "entities[0].definitions[0].synonyms[0]: has no word other than a stopword, so no question can match it, got '-'",
+      ],
+      [{ entities: [{ name: "Person", mappings: [{}] }] }, "entities[0].mappings[0]: needs a source or a table"],
+      [
+        { entities: [{ name: "Person", mappings: [{ table: "t" }, { column: "c" }] }] },
+        "entities[0].mappings[1]: needs a source or a table",
+      ],
+      [
         { entities: [person, { name: "Employee", parent: "Person", properties: [{ name: "age", type: "integer" }] }] },
         "entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'",
       ],
@@ -548,10 +565,14 @@ describe("renderSchemaCatalog", () => {
         "- Manager: no description\n" +
         "- Company: no description. aliases: org",
     );
-    expect(relations).toBe("Known relationship types:\n- WORKS_AT (Person -> Company)\n- KNOWS (Person -> Person)");
+    const [listed, rules] = relations.split(/\n(?=[^\n]*$)/);
+    expect(listed).toBe("Known relationship types:\n- WORKS_AT (Person -> Company)\n- KNOWS (Person -> Person)");
+    expect(rules).toMatch(/^Only extract a relationship that the text itself states; /);
+    expect(rules).toMatch(/use a short type of your own instead of the nearest listed one\.$/);
+    expect(renderSchemaCatalog(Schema.parse({ entities: SPEC.entities }))[1]).toBe("");
     expect(renderSchemaCatalog(Schema.parse({}))).toEqual(["", ""]);
     expect(renderSchemaCatalog(Schema.parse(RULES_SPEC))[1]).toMatch(
-      /- HOLDS \(any -> any\)\. properties: since \(integer, >= 1900\)$/,
+      /- HOLDS \(any -> any\)\. properties: since \(integer, >= 1900\)$/m,
     );
   });
 });
@@ -605,6 +626,10 @@ describe("schema through the client", () => {
     const joined = prompts.join("\n");
     expect(joined).toContain("Extract entities using these known types");
     expect(joined).toContain("Known relationship types:");
+    expect(joined).toContain("use a short type of your own");
+    prompts.length = 0;
+    await open({ llm: recorder }).insert.text("Jane manages Acme.");
+    expect(prompts.join("\n")).not.toContain("use a short type of your own");
   });
 
   it("rejects a bad schema mode and strict mode without a schema everywhere", async () => {

@@ -28,9 +28,9 @@ schema = Schema(
 
 | Field | On | Meaning |
 |-------|----|---------|
-| `synonyms` | entity types, relation types, definitions | Other words a question may use for the term. |
+| `synonyms` | entity types, relation types, definitions | Other words a question may use for the term. A blank synonym, or one with no word other than a stopword such as `the`, is refused. |
 | `certified` | entity types, relation types, definitions | `True` once a person has reviewed it. Default `False`. |
-| `mappings` | entity types | Where the term's data lives: a `source`, or a `table` and `column`. |
+| `mappings` | entity types | Where the term's data lives: a `source`, or a `table` and an optional `column`. A mapping with neither a `source` nor a `table` is refused. |
 | `definitions` | entity types | A named, reusable `expression`, such as a metric, with a `description`. |
 
 **Synonyms and aliases differ.** An [alias](schema.md#defining-one) is rewritten
@@ -59,7 +59,7 @@ report.verdict  # "partial"
 Types, definitions, and relation types match by name, alias, and synonym,
 ignoring case and a plain plural ending, so `employers` matches `Company`
 through the synonym `employer`. A multi-word form such as `staff size` is one
-term. Two entity types cannot share a synonym, and a synonym cannot be another
+term, and a question matches it word by word, so `staff-size` matches too. Two entity types cannot share a synonym, and a synonym cannot be another
 type's name or alias: the schema is rejected, as it is for aliases. A match
 through a certified term is marked `certified`. A term counts only when the
 graph holds something of it, here the company Acme; a term only the schema

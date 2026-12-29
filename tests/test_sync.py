@@ -66,6 +66,9 @@ def test_an_edited_source_updates_and_retires_what_it_no_longer_says():
     assert (diff.kept, diff.retired, len(diff.added)) == ([knows], [works], 1)
     assert [w.code for w in edited.warnings] == ["fact_retired_by_source"]
     assert edited.warnings[0].source_id == "a.md"
+    assert edited.warnings[0].message == (
+        "1 relation was retired: source a.md no longer states them; its source_diff.retired lists them"
+    )
     retired = run(g.relations.versions(works))[0]
     assert (retired.is_current, retired.invalidated_by) == (False, edited.sources[0].source_version)
 
@@ -273,6 +276,8 @@ def test_removing_a_source_whose_only_sync_failed_retires_its_version(monkeypatc
     assert statuses(run(g.insert.sync({"a.md": "zed KNOWS quux"}))) == {"a.md": "failed"}
     monkeypatch.undo()
     left = {"a.md": "removed"} if AUTO_COMMIT else {}
+    assert statuses(run(g.insert.sync({"a.md": ""}, dry_run=True))) == left
+    assert statuses(run(g.insert.sync({}, remove_missing=True, dry_run=True))) == left
     assert statuses(run(g.insert.sync({}, remove_missing=True))) == left
     assert run(g.search("quux", kinds=["passage"])).hits == []
 
@@ -416,7 +421,7 @@ def test_hosts_with_different_extraction_settings_warn_once_per_sync():
     back = run(custom.insert.sync(sources))
     assert [w.message for w in back.warnings if w.code == "extraction_settings_changed"] == [
         "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' or other "
-        "chunking or LLM settings and this sync runs tier 'custom'; hosts that sync one graph with different "
+        "chunking, spaCy model, or LLM settings and this sync runs tier 'custom'; hosts that sync one graph with different "
         "extraction settings extract it all again on every sync"
     ]
 
@@ -511,10 +516,58 @@ def test_an_empty_text_retires_its_source():
     knows, likes = (s.result.relations[0].id for s in first.sources)
     emptied = run(g.insert.sync({"a.md": " \n", "b.md": "bob LIKES tea", "c.md": ""}))
     assert statuses(emptied) == {"a.md": "removed", "b.md": "unchanged"}
+    assert [(w.code, w.message) for w in emptied.warnings] == [
+        (
+            "fact_retired_by_source",
+            "1 relation was retired: source a.md was removed; its source_diff.retired lists them",
+        ),
+        ("source_skipped", "c.md was skipped: it is empty"),
+    ]
     assert emptied.sources[0].source_diff.retired == [knows]
     assert run(g.relations.get(knows)) is None
     assert run(g.relations.get(likes)).is_current
     assert statuses(run(g.insert.sync({"a.md": ""}))) == {}
+
+
+def test_a_dry_run_reports_each_status_and_writes_nothing():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-dry-run", extractor=counter)
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "bob LIKES tea", "c.md": "cy LIKES tea"}))
+    sources = {"a.md": "ann KNOWS bob", "b.md": "bob LIKES cake", "d.md": "dan KNOWS eve"}
+    plan = run(g.insert.sync(sources, remove_missing=True, dry_run=True))
+    assert statuses(plan) == {"a.md": "unchanged", "b.md": "updated", "c.md": "removed", "d.md": "added"}
+    assert (counter.calls, plan.warnings) == (3, [])
+    assert all(s.result is None and s.source_diff is None for s in plan.sources)
+    assert statuses(run(g.insert.sync(sources, remove_missing=True))) == statuses(plan)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_store_calls_of_remove_missing_do_not_grow_with_the_sources_retired_before(monkeypatch, dry_run):
+    g = fresh_graph("sync-retired-reads", extractor=CountingExtractor())
+    calls = []
+
+    def counting(name):
+        real = getattr(g.store, name)
+
+        def call(*args, **kwargs):
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        return call
+
+    def cost():
+        calls.clear()
+        assert run(g.insert.sync({}, remove_missing=True, dry_run=dry_run)).sources == []
+        return len(calls)
+
+    run(g.insert.sync({"0.md": "n0 KNOWS bob"}))
+    run(g.insert.sync({}, remove_missing=True))
+    for name in ("match_nodes", "child_nodes", "get_node", "transaction"):
+        monkeypatch.setattr(g.store, name, counting(name))
+    few = cost()
+    run(g.insert.sync({f"{n}.md": f"n{n} KNOWS bob" for n in range(1, 9)}))
+    run(g.insert.sync({}, remove_missing=True))
+    assert cost() == few
 
 
 def test_remove_missing_retires_only_the_sources_of_the_same_folder():
@@ -698,6 +751,42 @@ def test_a_decision_with_a_dropped_actor_is_dropped_and_the_stored_one_stays_whi
     run(g.insert.sync({"notes.md": "The lead owns the project."}))
     [gone] = run(g.decisions.list()).items
     assert (gone.id, gone.status) == (stored.id, "reversed")
+
+
+def test_sync_stores_each_sources_event_time_and_metadata():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-per-source", extractor=counter)
+    times, meta = {"a": "2020-01-02"}, {"a": {"author": "ann"}, "b": {"author": "bob"}}
+    res = run(g.insert.sync({"a": "x R y", "b": "y R z"}, event_time=times, metadata=meta))
+    version = res.sources[0].source_version
+    stored = run(g.store.get_node(g.namespace, "SourceVersion", version))
+    assert stored["event_time"].startswith("2020-01-02T00:00:00") and stored["metadata_json"] == '{"author": "ann"}'
+    assert res.sources[0].result.relations[0].event_time.year == 2020
+    assert statuses(run(g.insert.sync({"a": "x R y", "b": "y R z"}, event_time=times, metadata=meta))) == {
+        "a": "unchanged",
+        "b": "unchanged",
+    }
+    moved = run(g.insert.sync({"a": "x R y", "b": "y R z"}, event_time={"a": "2021-01-01"}, metadata=meta))
+    assert statuses(moved) == {"a": "updated", "b": "unchanged"}
+    ann, cy = {"a": meta["a"]}, {"a": {"author": "cy"}}
+    for given, status in (
+        ({"event_time": {"a": "2021-01-01"}, "metadata": ann}, "unchanged"),
+        ({"event_time": {"a": "2021-01-01"}}, "unchanged"),
+        ({"metadata": cy}, "updated"),
+        ({"metadata": cy}, "unchanged"),
+        ({}, "unchanged"),
+        ({"event_time": times, "metadata": ann}, "updated"),
+        ({"event_time": times, "metadata": ann}, "unchanged"),
+    ):
+        again = run(g.insert.sync({"a": "x R y"}, **given))
+        assert (statuses(again), [w.code for w in again.warnings]) == ({"a": status}, [])
+    calls = counter.calls
+    for _ in range(2):
+        run(g.insert.text("x R y", source_id="a", metadata={"author": "dee"}))
+        assert counter.calls == calls + 1
+    with pytest.raises(ValidationError, match="metadata names sources that sources does not: c") as raised:
+        run(g.insert.sync({"a": "x R y"}, metadata={"c": {}}))
+    assert raised.value.field == "metadata"
 
 
 def test_line_endings_and_a_bom_keep_one_source_version():

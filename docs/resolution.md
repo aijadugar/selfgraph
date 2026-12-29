@@ -102,7 +102,10 @@ facing `person:jane` (alias `Jane`) and `person:jane3` (named `Jane`), merges
 into `person:jane`.
 
 Lexical similarity is the higher of two scores: Jaro-Winkler over the
-case-folded names, and the Jaccard overlap of their content tokens.
+case-folded names, and the Jaccard overlap of their content tokens. The overlap
+ignores word order, so `Wei Li` and `Li Wei` match. For names that do not fold
+alike it counts at most 0.92, below an exact match, so such a pair merges at the
+default threshold and not above it.
 
 With `fuzzy=True` an entity can also merge into one earlier in the same insert
 (`within_batch`). Without it, only stored entities are targets.
@@ -133,6 +136,7 @@ the same distinguishing tokens (`distinct_names`). Id derivation is unaffected.
 | A dot that starts a word, read as the word `dot`, must match. | `.NET` and `NET` (but `.NET` and `Dot NET` can merge) |
 | When both names have several words, every word of the shorter one (of both, at equal length) needs a counterpart in the other. | `Katherine Zorkfuzzy` and `Katherine Zorkdefault` |
 | Without an LLM to confirm it, two one-word names, or two similar words, must differ by a misspelling, not only start alike. | `Austria` and `Australia`, `Niger` and `Nigeria`, `Bank of Austria` and `Bank of Australia` (but `Microsoft` and `Microsft` can merge) |
+| Without an LLM to confirm it, every word of both names needs a counterpart in the other, one-word names included, except an initial before another word and the corporate suffixes of [organization names](resources.md#ids). Names that differ only in where the words are split pass. | `Photoshop Pro` and `Photoshop`, `Windows 10 S` and `Windows 10`, `Mary Smith-Jones` and `Mary Smith`, `John Fitzgerald Kennedy` and `John Kennedy` (but `John F Kennedy` and `John Kennedy`, or `Wal Mart Stores` and `Walmart Stores`, can merge) |
 
 A counterpart is a word it starts with or that starts with it, such as `Jon` and
 `Jonathan` or the initial `J`. It can also be a word whose Jaro-Winkler
@@ -154,6 +158,11 @@ Examples:
   below the default 0.92. They merge only with a lower threshold, such as
   `DefaultResolver(fuzzy=True, threshold=0.85)`, or when an `LLMResolver`
   confirms them.
+
+Spelling alone never ties a nickname or an acronym to the full name, so `Bob Smith`
+and `Robert Smith`, or `IBM` and `International Business Machines`, stay two
+entities under `fuzzy`. Give one an alias that names the other, the same external
+id, or join them with [`entities.merge`](#merging-stored-entities-by-hand).
 
 ## LLMResolver
 
@@ -248,14 +257,20 @@ result = await graph.entities.unmerge(page.items[0].id)
 A merge record holds:
 
 - the survivor and absorbed ids, and the absorbed input;
-- the reason and confidence;
+- the reason and confidence, and in `matched` what matched: the candidate's
+  and the entity's name or alias (or the two names for `similarity` and
+  `llm`), the external id as `system=id`, or the id; empty for a merge by hand;
+- `note` and `actor`, as given to `entities.merge`;
 - `source_id` (the first source) and `source_ids`;
 - exactly what the merge added to the survivor (`added_aliases`,
-  `added_external_ids`, `added_properties`);
+  `added_external_ids`, `added_properties`), and the survivor's aliases it
+  respelled with a capital letter (`replaced_aliases`), which `unmerge` puts back;
 - each rewritten relation, preference, and decision, in its original and
   rewritten form, with the `evidence` of a relation dropped as a self-loop.
 
-Inserting the same merge again updates the one record. A repeat's aliases,
+Inserting the same merge again updates the one record. Merging the same pair again
+after an unmerge writes a new record, and the reverted one moves to an id of its
+own, so `entities.merges` and `diff` still list the earlier merge and its undo. A repeat's aliases,
 external ids, and properties fold into the absorbed input as an upsert of the
 absorbed id would fold them, so unmerging restores them too.
 
@@ -279,8 +294,9 @@ absorbed id would fold them, so unmerging restores them too.
 - Keeps decision steps on the relations they name. A step list edited after the merge is
   kept as edited.
 - Puts a relation from before the merge back to its earlier revision, when only the merge
-  wrote after it, nothing certified it, and nothing else backs it. One the merge made
-  current again goes back retired.
+  wrote after it, nothing certified the merge's version, and nothing else backs it. A
+  certification the merge ended comes back with it. One the merge made current again goes
+  back retired.
 - Never brings back a fact a [replaced source](inserting.md#replacing-a-source) withdrew
   or [`relations.end`](resources.md#ending-a-relation) ended.
   One stated by hand after that stays current.
@@ -307,7 +323,12 @@ absorbed id would fold them, so unmerging restores them too.
 
 The record stays, marked with `reverted_at`. `entities.merges` still lists it, so
 a record with `reverted_at` set is no longer live. Unmerging it twice raises
-`ValidationError`.
+`ValidationError`. `unmerge` takes a merge id (`entitymerge:...`); an entity id
+raises `NotFoundError` saying so.
+
+`entities.merges` with the id of an absorbed entity, which no longer exists, lists
+the merges that absorbed it. Other calls given that id raise `NotFoundError`
+naming the survivor and the merge id of the live merge that absorbed it.
 
 Deleting the survivor, or an entity whose id a merge absorbed, deletes those merge
 records. A later merge of the same pair starts fresh.
@@ -332,7 +353,17 @@ the survivor, the moved objects, the record, and the `entity_merged`,
 `merge_self_loop`, and conflict warnings.
 
 The record has reason `manual` and confidence 1.0, so `entities.merges` lists it
-and `unmerge` reverses it. With `contradiction="supersede"`, moving facts settles
+and `unmerge` reverses it. `note` and `actor` are kept on the record, and
+`dry_run=True` writes nothing and returns the survivor as it would be and the
+unstored record, whose `rewrites` list every relation, preference, and decision
+that would move, with the warnings the merge would give; a merge that would fail
+raises the same error.
+
+```python
+plan = await graph.entities.merge("company:acme", "company:acme-widgets", dry_run=True)
+res = await graph.entities.merge("company:acme", "company:acme-widgets", note="same company", actor="ops")
+```
+ With `contradiction="supersede"`, moving facts settles
 capped relation endpoints and opposite preference stances by event time. Unmerge
 restores facts retired by the merge. In the `warn` and `llm` modes both facts stay
 current, and each moved one gets a `contradiction` warning that names the other;
@@ -343,8 +374,11 @@ every mode but `off`. Unmerge writes facts back with checks off in every mode.
 
 - Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
 - Their types must be compatible as for a resolver merge: the same, or related
-  through the schema's `parent` or aliases (`ValidationError`). To fix an
-  entity stored under the wrong type, use [`entities.retype`](resources.md#changing-an-entitys-type) first.
+  through the schema's `parent` or aliases (`ValidationError`). To join
+  `organization:acme` and `company:acme`, declare one type as a `parent` or
+  alias of the other in the schema and merge them; a retype to the other type
+  fails, since both ids end in the same name. To fix an entity stored under the
+  wrong type with no entity of the same name there, use [`entities.retype`](resources.md#changing-an-entitys-type).
 - The survivor cannot be a [placeholder](inserting.md#references-to-entities-not-yet-inserted),
   since writing into it would fill it. A placeholder can be absorbed.
 - A certified relation of the absorbed entity is refused, as `unmerge` refuses one.

@@ -19,7 +19,6 @@ const HYDRADB_ONLY = ["tenant", "sub_tenant"];
 const NOT_SETTINGS = [
   "llm",
   "extractor",
-  "extraction",
   "seeds",
   "embedder",
   "rerank",

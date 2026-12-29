@@ -26,6 +26,13 @@ const SINGULARS = new Map([
   ["series", "series"],
   ["species", "species"],
 ]);
+/** The singular of each irregular plural, by the plural without its final s. */
+export const IRREGULAR = new Map([
+  ["people", "person"],
+  ["children", "child"],
+  ["indice", "index"],
+  ["matrice", "matrix"],
+]);
 const KEEP_S = new Set(["alias", "atlas", "bias", "canvas", "gas", "iris"]);
 const NOT_US_ENDINGS = ["menus", "fuses"];
 const NOT_US = new Set([
@@ -95,7 +102,7 @@ function keepsS(token: string): boolean {
  * @param token (string): a casefolded token.
  * @return (string): the token in its singular form.
  */
-export function stem(token: string): string {
+function stripPlural(token: string): string {
   const known = SINGULARS.get(token);
   if (known !== undefined) return known;
   if (keepsS(token)) return token;
@@ -114,6 +121,17 @@ export function stem(token: string): string {
   if (token.endsWith("es") && cpLen(token) > 4 && takesEs(token.slice(0, -2))) return token.slice(0, -2);
   if (token.endsWith("s") && !token.endsWith("ss") && cpLen(token) > 3) return token.slice(0, -1);
   return token;
+}
+
+/**
+ * Give the singular of a token, irregular plurals included, so "children", "childrens", and "child" compare equal.
+ *
+ * @param token (string): a casefolded token.
+ * @return (string): the token without its plural ending, or the singular that IRREGULAR gives for the rest.
+ */
+export function stem(token: string): string {
+  const base = stripPlural(token);
+  return IRREGULAR.get(base) ?? base;
 }
 
 /**

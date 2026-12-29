@@ -117,6 +117,24 @@ def project(monkeypatch, tmp_path):
     return path
 
 
+@needs_openssl
+def test_doctor_creates_nothing_in_the_folder_of_a_running_node(project):
+    from selfgraph._doctor import doctor_report
+
+    folder = _project_cert(runtime._default_store_path("hydradb"))
+    for name in ("store", "cache"):
+        os.rmdir(os.path.join(folder, name))
+    before = sorted(os.listdir(folder))
+    server, seen = _bolt_server(folder, node_port(folder))
+    try:
+        report = run(doctor_report(GraphSettings(store="hydradb")))
+    finally:
+        server.close()
+    row = next(row for row in report["checks"] if row["name"] == "store")
+    assert len(seen) > 1 and row["status"] == "fail"
+    assert sorted(os.listdir(folder)) == before
+
+
 def test_no_store_opens_this_projects_local_hydradb_node(project):
     folder = runtime._default_store_path("hydradb")
     assert store_kind(GraphSettings()) == "hydradb" and folder.endswith(".hydradb")

@@ -1123,6 +1123,7 @@ describe("namespace edge counts", () => {
       ],
       Source: [{ ns: "c", c: 1 }],
       DecisionTrace: [],
+      Chunk: [],
     };
     const edges = Array.from({ length: 5000 }, (_, i) => ({
       iid: i * 3 + 2,
@@ -1146,12 +1147,14 @@ describe("namespace edge counts", () => {
       }
       return { rows };
     };
-    const wanted = (ns: string) => edges.filter((e) => e.ns === ns && e.tl === "Entity" && e.active).length;
+    const wanted = (ns: string, active = true) =>
+      edges.filter((e) => e.ns === ns && e.tl === "Entity" && e.active === active).length;
+    const none = { preferences: 0, preference_history: 0, decisions: 0, sources: 0, passages: 0 };
     try {
       expect(await listNamespaces(store)).toEqual([
-        { namespace: "a", entities: 6000, relations: wanted("a") },
-        { namespace: "b", entities: 3000, relations: wanted("b") },
-        { namespace: "c", entities: 0, relations: 0 },
+        { namespace: "a", entities: 6000, relations: wanted("a"), relation_history: wanted("a", false), ...none },
+        { namespace: "b", entities: 3000, relations: wanted("b"), relation_history: wanted("b", false), ...none },
+        { namespace: "c", entities: 0, relations: 0, relation_history: 0, ...none, sources: 1 },
       ]);
     } finally {
       await store.close();

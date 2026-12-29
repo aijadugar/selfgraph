@@ -93,6 +93,7 @@ const relation = (id: string, from: string, type: string, to: string): Relation 
   invalidated_at: null,
   invalidated_by: null,
   invalidated_known_at: null,
+  invalidated_reason: null,
   relevance: null,
   relevance_at: null,
   certified_at: null,

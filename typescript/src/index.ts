@@ -15,12 +15,14 @@ export {
   type CheckAnswerableOptions,
   type DiffOptions,
   type DropNamespaceOptions,
+  type ImportSnapshotOptions,
   SelfGraph,
   type SelfGraphOptions,
   type SuggestSchemaCountsOptions,
   type SuggestSchemaOptions,
 } from "./client.js";
-export type { Code, CodeIndexOptions } from "./code/index.js";
+export type { Code, CodeCommitsOptions, CodeIndexOptions } from "./code/index.js";
+export type { CodeEndpointsOptions, CodeUnusedOptions } from "./code/unused.js";
 export type { ContextFormat, ContextRenderer } from "./context.js";
 export { Verdict } from "./contradiction.js";
 export { neighborsDot, neighborsMermaid } from "./diagram.js";
@@ -97,9 +99,13 @@ export {
   type DeleteResult,
   type DropNamespaceResult,
   type DuplicateEntityGroup,
+  type EndpointsResult,
+  type EndReason,
   type Entity,
   EntityInput,
+  type EntityLabel,
   type EntityMatch,
+  type EntityUpdate,
   type Evidence,
   EvidenceInput,
   type EvidenceRecord,
@@ -145,20 +151,28 @@ export {
   type Preference,
   PreferenceInput,
   PromptTemplate,
+  type PropertyChange,
+  type PruneCriterion,
+  type PrunedEntity,
+  type PrunedRelation,
   type PruneResult,
   QueryPlan,
   type QueryResult,
   type QuoteCheck,
   type QuoteDrift,
+  type ReachedEndpoint,
   type Readiness,
   type ReadinessCounts,
   type Relation,
   type RelationConflict,
   RelationInput,
+  type RelationLabel,
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
   type RetypeResult,
+  type RevisedPreference,
+  type RevisedRelation,
   type ScoreParts,
   type SearchHit,
   type SearchPassage,
@@ -184,6 +198,8 @@ export {
   type Tombstone,
   type UnmergeResult,
   type UnsupportedSentence,
+  type UnusedFunction,
+  type UnusedResult,
 } from "./models.js";
 export { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 export { dumps, toJsonable } from "./output.js";
@@ -232,6 +248,8 @@ export type {
   EntityListOptions,
   EntityUpdateFields,
   GetOptions,
+  MigrateAttributesOptions,
+  PageOptions,
   PreferenceCreateOptions,
   PreferenceListOptions,
   PreferenceUpdateOptions,
@@ -239,6 +257,7 @@ export type {
   RelationCreateOptions,
   RelationListOptions,
   RelationUpdateOptions,
+  RenameTypeOptions,
   SourceCheckQuotesOptions,
   SourceEraseOptions,
   SourceListOptions,
@@ -255,7 +274,7 @@ export type {
   Strategy,
 } from "./retrieval.js";
 export { markPartial } from "./retrieval.js";
-export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
+export { DEFAULT_SETTINGS, type GraphSettings, migrate, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,
   Definition,

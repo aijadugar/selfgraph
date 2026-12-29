@@ -3,21 +3,22 @@
 `retrieve` returns whatever its keywords reach, even when that has nothing to do
 with the question. Run these checks first. None calls an LLM.
 
-Over MCP: `check_readiness` and `check_answerable`, plus `certify_relation` with the
-[`admin` tools](mcp.md#tool-profiles). In a shell: `selfgraph readiness`,
-`check-answerable`, `relation certify`.
+Over MCP: `check_readiness`, `check_answerable`, and `check_citations`, plus
+`certify_relation` with the [`admin` tools](mcp.md#tool-profiles). In a shell:
+`selfgraph readiness`, `check-answerable`, `check-citations`, `relation certify`.
 
 | Check | Answers |
 |-------|---------|
 | [`readiness`](#readiness) | Is the store reachable, and does the namespace hold data? |
 | [`check_answerable`](#check_answerable) | Does the graph hold what this question asks about? |
+| [`check_citations`](#check_citations) | Does each sentence of an answer cite a record that holds its words? |
 | [Hubs](#hubs) | Is a connection real, or does it run through an entity linked to everything? |
 | [Certification](#certification) | Which facts did a person verify? |
 | [Cypher notes](#cypher-notes) | Why did a raw query return nothing? |
 
 The MCP server tells clients to use them in this order: `check_readiness`, then
-`check_answerable`, then `retrieve`, and to say "not in the graph" on a
-`not_answerable` verdict.
+`check_answerable`, then `retrieve` (with `numbered` to cite), then `check_citations`,
+and to say "not in the graph" on a `not_answerable` verdict.
 
 ## readiness
 
@@ -30,6 +31,7 @@ report = await graph.readiness()
 | `ready` | True when the store is reachable and the namespace has at least one entity. |
 | `reachable`, `error`, `error_code` | Whether the store answered, and its error and [error code](errors.md) when it did not, such as `store_unreachable`. An unreachable store is reported, not raised. A store that refuses to read every item (`unsupported_read`) is reported ready and reachable, with that error and code, `counts` null, and only the `missing_trgm_index` lint. |
 | `store`, `namespace`, `has_schema` | The store class, the namespace, and whether a schema is set. |
+| `tiers` | The level, the cap, and the [tier](tiers.md) each capability runs at by default, as `graph.tiers` gives them, also when the store is unreachable. When `tiers.extraction` is not `llm`, pass `facts` with the text you insert. |
 | `counts` | Null when the store could not be read. Else entities, current relations, current preferences, decisions, and sources that still have a version not replaced or removed, then `entity_types` and `relation_types`: each type with its count of entities and of current relations, in type order. A placeholder counts under its type. |
 | `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order (for `missing_trgm_index`, up to five statements, and for `similar_namespace`, up to five namespace names). |
 
@@ -53,7 +55,11 @@ what is already stored, so you can see what to clean up before you set
 `schema_mode="strict"`. A placeholder is left out of them.
 
 `readiness` reads every item in the namespace and writes nothing. Act on what it
-finds with [prune](maintenance.md#prune) or the typed deletes.
+finds with [prune](maintenance.md#prune) or the typed deletes. `prune
+--orphaned` keeps an `orphan_entity` that an evidence record still references,
+so an entity inserted from facts or text stays until you delete it with
+`entities.delete` or `delete_many`. For counts alone, `entities.count` and
+`relations.count` do not read every item ([listing](resources.md#listing-and-iterating)).
 
 ## Which one do I want: check_answerable or search?
 
@@ -78,6 +84,7 @@ your own, at most 1000 of 500 characters each. `depth` runs from 1 to 4.
 | Words that spell a stored multi-word name or alias, or a schema term such as `staff size` | One term |
 | Any other word | Its own term |
 | Stopwords and filler: "where", "tell", "me" | Dropped |
+| Function words such as "ever", "not", "each", or "wer", "ist", "où" | Left out of `terms` and `missing` unless they spell a stored name. In English, French, Spanish, Italian, Portuguese, and German, in lowercase or capitalized as the first word, so "May" in mid-question stays a term. |
 | Endings `'s`, `n't`, `'ll`, `'re`, `'ve`, `'d`, `'m` | Dropped, in names too: "Ann's" is `ann`. "won't" and "can't" stay whole. |
 | Accents on Latin letters | Dropped after stopwords: `jose` matches `José`, and `thé` stays a term |
 | A date word that matches nothing | Left out of `terms` and `missing` |
@@ -103,6 +110,7 @@ The first of these that the graph holds covers the term:
 
 - Matching is lexical and ignores a plain plural ending. Kinds 2 to 5 also match part
   of a word, from three letters, as in [seeding](maintainers/retrieval.md#scoring-and-assembly).
+  For an entity type, "people" also matches `Person`.
 - [Synonyms](ontology.md#terms) count, so `firm` covers `Company`. A type's synonym must
   match exactly its words. A relation type's synonym of several words must appear whole
   and in order: `used for` on `TREATS` matches "What is aspirin used for?".
@@ -141,19 +149,27 @@ gives `张伟` and `工作`, and "田中太郎はどこで働いていますか�
 
 | Verdict | When |
 |---------|------|
-| `answerable` | Every term is covered, and the entities matched by different terms, or holding their values, connect within `depth` hops. |
+| `answerable` | Every term is covered, and the entities matched by different terms, or holding their values, connect within `depth` hops. `hops` says how far apart they are. |
 | `partial` | Some terms are covered and some are not; `missing` lists them. |
 | `uncertain` | Every term is covered, but matched entities do not connect, or connect only through a hub (`hub_only`), or no one passage covers every term that passages cover. |
 | `not_answerable` | No term is covered, by the graph or by any stored passage. |
 
 Passages connect terms only when one passage covers them all.
 
+`hops` is the most hops on the shortest path between the entities of any two such terms
+that connect, or `null` with fewer than two. "Does Ann work at Acme?" gives 1 with
+`Ann -[WORKS_AT]-> Acme`. "Does Ann live in Berlin?" is `answerable` with 3 when only
+Ann's coworker lives there, so check `hops` before you read a chain as one fact.
+
 ### What is missing, and what is ambiguous
 
 The report says why a question falls short, so an agent can tell the user or ask back:
 
-- `missing_information` lists `{reason, terms}`. It is empty when the verdict is
-  `answerable`, and never empty otherwise.
+- `missing_information` lists `{reason, terms, suggestion}`. It is empty when the
+  verdict is `answerable`, and never empty otherwise. For a `not_stored` term of
+  three or more letters, `suggestion` is the name of the first entity, in id order, with a
+  word one deleted, swapped, changed, or added letter away from it, so "Annn" suggests
+  `Ann`; otherwise it is `null`. Stores that cannot list every row give `null`.
 
   | `reason` | Means |
   |----------|-------|
@@ -163,6 +179,7 @@ The report says why a question falls short, so an agent can tell the user or ask
   | `hub_only` | Only a path through a hub joins the two terms. |
   | `no_shared_passage` | Passages cover these terms, but no one passage covers them all. |
   | `no_terms` | The question has only stopwords and dates. |
+  | `empty_graph` | No term is covered and the namespace holds no entities, sources, or traces, as in `retrieve`. One entry lists every term. |
 
 - `ambiguities` lists `{term, count, entities}` for a term that several entities match,
   when no single one has it as its whole name or alias. `entities` holds the first 10 as
@@ -174,13 +191,14 @@ The report says why a question falls short, so an agent can tell the user or ask
 
 ### The report
 
-Each entry of `terms` is `{term, status, matches, certified}`:
+Each entry of `terms` is `{term, status, matches, certified, matched}`:
 
 | Field | Holds |
 |-------|-------|
 | `status` | `entity`, `type`, `definition`, `relation`, `property`, `passage`, `schema_only`, or `missing` |
 | `matches` | Up to ten matched ids, term names, chunk ids, or decision ids |
 | `certified` | Whether a certified schema term matched. It says nothing about stored facts ([certification](#certification)). A definition several types declare needs all of them certified. |
+| `matched` | For `entity`, `name` when an entity's name matches, else `alias`. `null` for other statuses. |
 
 With [embedding seeds](retrieval.md#how-it-works), a report with missing terms carries a
 `note`, since `retrieve` may still find them by meaning. `as_of` and `known_at` judge the
@@ -195,8 +213,43 @@ graph [as it was then](retrieval.md#as-of-a-point-in-time) and
 | Later checks | Relations within `depth - 1` hops of the named entities |
 | [SQLite](backends.md#sqlite) | Its own index table |
 | `as_of`, `known_at`, or over 200,000 entities | Every entity and relation, each time |
-| A term still missing | Every quotable passage too |
+| A term still missing | Every quotable passage too, and for each `not_stored` term the entities with a word one letter away |
 | A store that cannot list every row, such as [Postgres](backends.md#postgres-tables-read-only) | Entities whose names hold a word of the question or of `terms`, and those within `depth` hops. The report has `truncated` set, and `as_of` and `known_at` raise `unsupported_read`. |
+
+## check_citations
+
+```python
+result = await graph.retrieve("who works at Acme", numbered=True)
+report = await graph.check_citations("Ann works at Acme [1]. Bob lives in Paris [1, 3].", result)
+```
+
+It checks each sentence of an answer against the records a
+[numbered `retrieve`](retrieval.md#citing-the-context) returned, without an LLM. Over
+MCP it reads the evidence of the session's numbered `retrieve` calls. With records
+`1: Ann -[WORKS_AT]-> Acme`, `2: Bob -[WORKS_AT]-> Acme`, and `3: Bob lives in Berlin.`:
+
+```json
+{
+  "ok": false,
+  "unknown": [],
+  "uncited": [],
+  "unsupported": [
+    {"sentence": "Bob lives in Paris [1, 3].", "cited": [1, 3], "missing": ["Paris"], "closest": 3}
+  ]
+}
+```
+
+- `unknown` lists cited numbers that are not in the evidence, `uncited` the sentences
+  with no citation, and `unsupported` the sentences with words no cited record holds.
+- `closest` is the cited record holding the most of the sentence's words, the first on a
+  tie, or `null` when none holds any.
+- `[n]`, `[n, m]`, `[n-m]`, `[^n]`, and `【n】` are citations. A range with up to three
+  digits on each end cites its ends and the numbers between them the evidence holds, so
+  `[2021-2022]` is not a citation.
+- A sentence without citations that only declines, such as "I don't know." or "The graph
+  does not say.", passes.
+
+See [citing the context](retrieval.md#citing-the-context) for how words are matched.
 
 ## Hubs
 
@@ -230,7 +283,7 @@ person reviewed. A certified relation:
   the `llm` contradiction tier would retire it, with a `certified_kept` warning
   instead of `relation_superseded`;
 - stays current when a [replaced source](inserting.md#replacing-a-source) no
-  longer states it, with a `certified_kept` warning;
+  longer states it, and keeps its values, with a `certified_kept` warning;
 - is kept by [prune](maintenance.md#prune), with the entities it connects,
   unless `include_certified` is set;
 - holds its group back from [dedupe_relations](maintenance.md#dedupe_relations),

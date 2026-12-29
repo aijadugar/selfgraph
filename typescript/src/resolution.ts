@@ -3,8 +3,10 @@ import { z } from "zod";
 import { ConflictError, ExtractionError, NotFoundError, needsLlm, storedDataError, ValidationError } from "./errors.js";
 import { FALLBACK_TYPE } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
+import { casefold } from "./internal/casefold.js";
 import { dumps, loads, loadsStored } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
+import { edgePreview } from "./internal/preview.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, sleep, toIso } from "./internal/time.js";
 import { traced } from "./internal/tracing.js";
@@ -51,7 +53,7 @@ import {
   type UnmergeResult,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { EdgeRow, EdgeWrite, GraphPrimitives, LLMClient, Props } from "./protocols.js";
+import type { EdgeRow, EdgeWrite, GraphPrimitives, LLMClient, NodeRow, Props } from "./protocols.js";
 import { fold, nameTokens, plain } from "./retrieval.js";
 import { canonicalEntityType, entityIndex, lineage, type ParsedSchema, requireMode } from "./schema.js";
 import { decodeEntity, decodeEvidence } from "./serde.js";
@@ -92,6 +94,7 @@ export interface ResolutionDecision {
   target_id?: string | null;
   confidence?: number | null;
   reason?: string | null;
+  matched?: string[];
 }
 
 export interface EntityResolver {
@@ -228,12 +231,13 @@ function surfaceOf(name: string): Surface {
  * @param a (Surface): the first name's surface (see surfaceOf).
  * @param b (Surface): the second name's surface.
  * @param floor (number): the similarity that matters; a pair that cannot reach it may score lower than its similarity.
- * @return (number): the similarity, exact whenever it reaches the floor.
+ * @return (number): the similarity, exact whenever it reaches the floor. Token overlap ignores word order, so for names that do not fold alike it counts at most the default threshold, below an exact match.
  */
 function scored(a: Surface, b: Surface, floor: number): number {
   let shared = 0;
   for (const t of a.words) if (b.words.has(t)) shared++;
-  const jaccard = a.words.size && b.words.size ? shared / (a.words.size + b.words.size - shared) : 0;
+  let jaccard = a.words.size && b.words.size ? shared / (a.words.size + b.words.size - shared) : 0;
+  if (a.folded !== b.folded) jaccard = Math.min(jaccard, DEFAULT_THRESHOLD);
   const need = a.folded === b.folded ? 0 : overlapNeeded(a.length, b.length, floor);
   if (need === null) return jaccard;
   let common = 0;
@@ -356,7 +360,25 @@ function covered(mine: string[], others: string[], threshold: number, strict: bo
 }
 
 /**
- * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II to XXXIX) differ (Bobby Tables Jr and Bobby Tables, Henry VII and Henry VIII), when their + and # symbols or word-leading dots differ (C, C++, and C#; .NET and NET), when both have single letters and those differ (Model A and Model B, CompanyA and CompanyB), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not. A strict check, for a merge no LLM confirms, also tells apart one-word names and words that only start alike, so Austria and Australia differ while Microsoft and Microsft do not.
+ * Report whether one of two names has a word that the other lacks, read without an organization's legal form.
+ *
+ * @param a (string): the first name.
+ * @param b (string): the second name.
+ * @param threshold (number): the per-word similarity a counterpart needs.
+ * @return (boolean): true when a word other than a corporate suffix or an initial before another word has no strict counterpart, unless the names only space the same letters differently.
+ */
+function extraWord(a: string, b: string, threshold: number): boolean {
+  const [coreA, coreB] = [words(ids.canonicalName("company", a)), words(ids.canonicalName("company", b))];
+  const needed = (core: string[]): string[] =>
+    core.filter((w, i) => (cpLen(w) > 1 || i === core.length - 1) && !ids.ENTITY_SUFFIXES.has(w));
+  return (
+    coreA.join("") !== coreB.join("") &&
+    !(covered(needed(coreA), coreB, threshold, true) && covered(needed(coreB), coreA, threshold, true))
+  );
+}
+
+/**
+ * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II to XXXIX) differ (Bobby Tables Jr and Bobby Tables, Henry VII and Henry VIII), when their + and # symbols or word-leading dots differ (C, C++, and C#; .NET and NET), when both have single letters and those differ (Model A and Model B, CompanyA and CompanyB), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not. A strict check, for a merge no LLM confirms, also tells apart one-word names and words that only start alike, so Austria and Australia differ while Microsoft and Microsft do not, and needs every word of both names but initials before another word and corporate suffixes to have a counterpart, so Windows 10 Pro and Windows 10 differ while John F Kennedy and John Kennedy, or Wal Mart Stores and Walmart Stores, do not.
  *
  * @param a (string): the first name.
  * @param b (string): the second name.
@@ -373,11 +395,13 @@ export function distinctNames(a: string, b: string, threshold: number = DEFAULT_
   if (!same(digitsA, digitsB) || !same(suffixesA, suffixesB)) return true;
   if (lettersA.length > 0 && lettersB.length > 0 && !same(lettersA, lettersB)) return true;
   if (wordsA.length === 1 && wordsB.length === 1) return strict && !misspelled(wordsA[0]!, wordsB[0]!, threshold);
-  if (wordsA.length < 2 || wordsB.length < 2) return false;
-  return (
-    (wordsA.length <= wordsB.length && !covered(wordsA, wordsB, threshold, strict)) ||
-    (wordsB.length <= wordsA.length && !covered(wordsB, wordsA, threshold, strict))
-  );
+  if (
+    Math.min(wordsA.length, wordsB.length) > 1 &&
+    ((wordsA.length <= wordsB.length && !covered(wordsA, wordsB, threshold, strict)) ||
+      (wordsB.length <= wordsA.length && !covered(wordsB, wordsA, threshold, strict)))
+  )
+    return true;
+  return strict && extraWord(a, b, threshold);
 }
 
 const candidateId = (candidate: ParsedEntityInput): string =>
@@ -557,7 +581,7 @@ export function lookupKeys(
   ]);
 }
 
-const noMatch = (): ResolutionDecision => ({ target_id: null, confidence: 0, reason: "no_match" });
+const noMatch = (): ResolutionDecision => ({ target_id: null, confidence: 0, reason: "no_match", matched: [] });
 
 /**
  * Validate a number lies in the unit interval, optionally excluding zero.
@@ -648,7 +672,7 @@ export class DefaultResolver implements EntityResolver {
       }
       if (aliasBinds(candidate, ent)) return [ALIAS_CONFIDENCE, "alias"];
       if (this.fuzzy && ekey === ckey) {
-        const similarity = this.similarity(names, [ent.name, ...mergeableAliases(ent.aliases)]);
+        const [similarity] = this.similarity(names, [ent.name, ...mergeableAliases(ent.aliases)]);
         if (similarity >= this.threshold) return [similarity, "similarity"];
       }
       return null;
@@ -660,22 +684,55 @@ export class DefaultResolver implements EntityResolver {
    *
    * @param names (readonly string[]): the candidate's name and aliases.
    * @param others (readonly string[]): the existing entity's name and aliases.
-   * @return (number): the highest similarity of a pair that may merge, 0 when none may. Forms that fold alike belong to the alias signal and never score here.
+   * @return ([number, string[]]): the highest similarity of a pair that may merge and that pair, 0 and no pair when none may. Forms that fold alike belong to the alias signal and never score here.
    */
-  private similarity(names: readonly string[], others: readonly string[]): number {
+  private similarity(names: readonly string[], others: readonly string[]): [number, string[]] {
     const theirs = others.map((b) => [b, surfaceOf(b)] as const);
     const pair = [names[0]!, others[0]!] as const;
     let best = 0;
+    let closest: string[] = [];
     for (const [i, a] of names.entries()) {
       const mine = surfaceOf(a);
       for (const [j, [b, form]] of theirs.entries()) {
         const sim = scored(mine, form, this.threshold);
         if (sim <= best || sim < this.threshold || mine.folded === form.folded) continue;
         if ((i && genericAlias(a, pair)) || (j && genericAlias(b, pair))) continue;
-        if (!distinctNames(a, b, this.threshold, true)) best = sim;
+        if (!distinctNames(a, b, this.threshold, true)) [best, closest] = [sim, [a, b]];
       }
     }
-    return best;
+    return [best, closest];
+  }
+
+  /**
+   * The forms behind a match: the id, the external id as system=id, or the candidate's and the entity's form.
+   *
+   * @param candidate (ParsedEntityInput): the candidate entity.
+   * @param ent (Entity): the entity it matched.
+   * @param reason (string): the signal that fired.
+   * @return (string[]): what matched.
+   */
+  private matched(candidate: ParsedEntityInput, ent: Entity, reason: string): string[] {
+    if (reason === "id") return [ent.id];
+    if (reason === "external_id") {
+      const [key, value] = Object.entries(ent.external_ids)
+        .sort(([a], [b]) => comparePy(a, b))
+        .find(([k, v]) => candidate.external_ids[k] === v)!;
+      return [`${key}=${value}`];
+    }
+    const mine = [candidate.name, ...mergeableAliases(candidate.aliases)];
+    const theirs = [ent.name, ...mergeableAliases(ent.aliases)];
+    if (reason === "similarity") return this.similarity(mine, theirs)[1];
+    const formOf = (f: string): string => [...formsOf(f, [])][0]!;
+    const own = new Set(mine.map(formOf));
+    const shared = new Set(theirs.map(formOf).filter((f) => own.has(f)));
+    const names: [string, string] = [candidate.name, ent.name];
+    const named = names.filter((f) => shared.has(formOf(f)));
+    const picks = named.length
+      ? named
+      : [...candidate.aliases, ...ent.aliases].filter((raw) => shared.has(formOf(raw)) && !genericAlias(raw, names));
+    if (!picks.length) return [];
+    const key = formOf(picks[0]!);
+    return [mine, theirs].map((side) => side.find((f) => formOf(f) === key)!);
   }
 
   /**
@@ -706,7 +763,9 @@ export class DefaultResolver implements EntityResolver {
    */
   decide(candidate: ParsedEntityInput, existing: readonly Entity[]): ResolutionDecision {
     const best = this.matches(candidate, existing)[0];
-    return best === undefined ? noMatch() : { target_id: best[1], confidence: best[0], reason: best[2] };
+    if (best === undefined) return noMatch();
+    const matched = this.matched(candidate, existing.find((e) => e.id === best[1])!, best[2]);
+    return { target_id: best[1], confidence: best[0], reason: best[2], matched };
   }
 }
 
@@ -910,6 +969,29 @@ function* similarLater(bucket: Entity[], floor: number): Generator<Set<number>> 
 }
 
 /**
+ * The key of the id a stored entity's name derives under its type.
+ *
+ * @param ent (Entity): the stored entity.
+ * @return (string): the key, shared by entities whose names derive one id.
+ */
+const derivedKey = (ent: Entity): string => `id:${ids.entityId(ent.type, ent.name)}`;
+
+/**
+ * Pair two stored entities whose names derive one id, as an alias match, unless their external ids conflict.
+ *
+ * @param a (Entity): the first entity.
+ * @param b (Entity): the second entity.
+ * @return ([number, string] | null): the alias confidence and reason, or null.
+ */
+function derivedPair(a: Entity, b: Entity): [number, string] | null {
+  if (derivedKey(a) !== derivedKey(b)) return null;
+  const conflict = Object.entries(a.external_ids).some(
+    ([k, v]) => Object.hasOwn(b.external_ids, k) && b.external_ids[k] !== v,
+  );
+  return conflict ? null : [ALIAS_CONFIDENCE, "alias"];
+}
+
+/**
  * Group the stored entities a fuzzy default resolver would merge, reading every entity in id order. Two entities pair when their types are compatible and the resolver scores one against the other; a group is a connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The pair loop yields to the event loop every SCORE_SLICE_MS, so other calls keep running.
  *
  * @param runner (Runner): the graph runner.
@@ -938,7 +1020,7 @@ export async function duplicateEntities(
     for (const ent of rows.map(decodeEntity)) {
       const tkey = ops.entityTypeKey(ent.type);
       if (ent.placeholder || (wanted !== null && !wanted.has(tkey))) continue;
-      for (const key of [`type:${tkey}`, ...matchKeys(ent.name, ent.aliases, ent.external_ids)]) {
+      for (const key of [`type:${tkey}`, derivedKey(ent), ...matchKeys(ent.name, ent.aliases, ent.external_ids)]) {
         const bucket = buckets.get(key);
         if (bucket === undefined) buckets.set(key, [ent]);
         else bucket.push(ent);
@@ -982,7 +1064,7 @@ export async function duplicateEntities(
       if (similar !== null) {
         if (Date.now() - slice >= SCORE_SLICE_MS) await breathe();
         const near = similar.next().value as Set<number>;
-        for (const k of matchKeys(a.name, a.aliases, a.external_ids)) {
+        for (const k of [derivedKey(a), ...matchKeys(a.name, a.aliases, a.external_ids)]) {
           for (const e of buckets.get(k)!) if ((at.get(e.id) ?? -1) > i) near.add(at.get(e.id)!);
         }
         later = [...near].sort((x, y) => x - y).map((j) => bucket[j]!);
@@ -995,7 +1077,7 @@ export async function duplicateEntities(
           if (bkey === ops.entityTypeKey(a.type) || !compatible.get(a.type)!.has(bkey) || seen.has(pair)) continue;
           seen.add(pair);
         }
-        const hit = resolver.score(a, b);
+        const hit = resolver.score(a, b) ?? derivedPair(a, b);
         if (hit === null) continue;
         links.push([a.id, b.id, hit]);
         const [ra, rb] = [root(parent, a.id), root(parent, b.id)].sort(comparePy) as [string, string];
@@ -1087,7 +1169,8 @@ export class LLMResolver implements EntityResolver {
           field: "same",
         });
       }
-      if (parsed.data.same) return { target_id: ent.id, confidence: similarity, reason: "llm" };
+      if (parsed.data.same)
+        return { target_id: ent.id, confidence: similarity, reason: "llm", matched: [candidate.name, ent.name] };
     }
     return noMatch();
   }
@@ -1176,25 +1259,35 @@ function compatibleTypes(etype: string, schema: ParsedSchema | null): Set<string
   return out;
 }
 
+export interface ManualMerge {
+  note?: string | null;
+  actor?: string | null;
+  dry_run?: boolean;
+}
+
+type Absorbed = [aliases: string[], externalIds: string[], properties: string[], replaced: string[]];
+
 interface PendingMerge {
   absorbed_id: string;
   survivor_id: string;
   candidate: ParsedEntityInput;
-  decision: { confidence: number; reason: string };
+  decision: { confidence: number; reason: string; matched: string[] };
   added_aliases: string[];
+  replaced_aliases: string[];
   added_external_ids: string[];
   added_properties: string[];
   rewrites: MergeRewrite[];
 }
 
 /**
- * Record the aliases, external id keys, and property keys a fold added to the survivor.
+ * Record the aliases, external id keys, and property keys a fold added to the survivor, and what it respelled.
  *
  * @param merge (PendingMerge): the merge, updated in place.
- * @param added ([string[], string[], string[]]): what absorbInto returned.
+ * @param added (Absorbed): what absorbInto returned.
  */
-function noteAdded(merge: PendingMerge, added: [string[], string[], string[]]): void {
+function noteAdded(merge: PendingMerge, added: Absorbed): void {
   merge.added_aliases.push(...added[0]);
+  merge.replaced_aliases.push(...added[3]);
   merge.added_external_ids.push(...added[1]);
   merge.added_properties.push(...added[2]);
 }
@@ -1331,14 +1424,16 @@ function viewOf(ent: ParsedEntityInput, eid: string, etype: string, ename: strin
  * @param ent (ParsedEntityInput): the input being folded in.
  * @param ename (string): the input's cleaned name.
  * @param merge (boolean): fold as a merge (fill missing keys only) rather than as an upsert of the same id (input wins).
- * @return ([string[], string[], string[]]): the aliases, external id keys, and property keys the view did not have.
+ * @return (Absorbed): the aliases, external id keys, and property keys the view did not have, and its own aliases that a capitalized spelling replaced.
  */
-function absorbInto(view: Entity, ent: ParsedEntityInput, ename: string, merge = true): [string[], string[], string[]] {
-  const aliases = ops.aliasList(view.name, [ename, ...ent.aliases]).filter((f) => !view.aliases.includes(f));
+function absorbInto(view: Entity, ent: ParsedEntityInput, ename: string, merge = true): Absorbed {
+  const names = ops.aliasList(view.name, [...view.aliases, ename, ...ent.aliases]);
+  const aliases = names.filter((f) => !view.aliases.includes(f));
+  const replaced = view.aliases.filter((f) => !names.includes(f));
   const external = Object.keys(ent.external_ids).filter((k) => !Object.hasOwn(view.external_ids, k));
   const given = ops.canonProps(ent.properties);
   const props = Object.keys(given).filter((k) => !Object.hasOwn(view.properties, k) && given[k] !== null);
-  view.aliases = [...view.aliases, ...aliases];
+  view.aliases = names;
   if (merge) {
     view.external_ids = { ...view.external_ids, ...Object.fromEntries(external.map((k) => [k, ent.external_ids[k]!])) };
     view.properties = { ...view.properties, ...Object.fromEntries(props.map((k) => [k, given[k]!])) };
@@ -1346,7 +1441,7 @@ function absorbInto(view: Entity, ent: ParsedEntityInput, ename: string, merge =
     view.external_ids = { ...view.external_ids, ...ent.external_ids };
     view.properties = ops.mergeProps(view.properties, ent.properties);
   }
-  return [aliases, external, props];
+  return [aliases, external, props, replaced];
 }
 
 /**
@@ -1855,8 +1950,13 @@ export async function planResolution(
       absorbed_id: eid,
       survivor_id: target.id,
       candidate: ent,
-      decision: { confidence: decision.confidence as number, reason: decision.reason as string },
+      decision: {
+        confidence: decision.confidence as number,
+        reason: decision.reason as string,
+        matched: [...(decision.matched ?? [])],
+      },
       added_aliases: [],
+      replaced_aliases: [],
       added_external_ids: [],
       added_properties: [],
       rewrites: [],
@@ -2112,9 +2212,13 @@ function encodeMerge(ns: string, rec: MergeRecord): Props {
     absorbed_id: rec.absorbed_id,
     reason: rec.reason,
     confidence: rec.confidence,
+    matched_json: dumps(rec.matched),
+    note: rec.note,
+    actor: rec.actor,
     source_id: rec.source_id,
     absorbed_json: dumps(rec.absorbed),
     added_aliases_json: dumps(rec.added_aliases),
+    replaced_aliases_json: dumps(rec.replaced_aliases),
     added_external_ids_json: dumps(rec.added_external_ids),
     added_properties_json: dumps(rec.added_properties),
     source_entries: rec.source_ids.length,
@@ -2192,9 +2296,13 @@ function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord 
     absorbed: loadsStored<JsonObject>(props, "absorbed_json", {}, "object"),
     reason: (props.reason as string | null) || "",
     confidence: Number(props.confidence ?? 0) || 0,
+    matched: loadsStored<string[]>(props, "matched_json", [], "array"),
+    note: (props.note as string | null | undefined) ?? null,
+    actor: (props.actor as string | null | undefined) ?? null,
     source_id: (props.source_id as string | null | undefined) ?? null,
     source_ids: listed.source as string[],
     added_aliases: loadsStored<string[]>(props, "added_aliases_json", [], "array"),
+    replaced_aliases: loadsStored<string[]>(props, "replaced_aliases_json", [], "array"),
     added_external_ids: loadsStored<string[]>(props, "added_external_ids_json", [], "array"),
     added_properties: loadsStored<string[]>(props, "added_properties_json", [], "array"),
     rewrites: (listed.rewrite as MergeRewrite[]).map((rw) => ({
@@ -2221,18 +2329,21 @@ function decodeMerge(props: Props, entries: readonly Props[] = []): MergeRecord 
  * @param ns (string): the namespace.
  * @param records (readonly MergeRecord[]): the records to store.
  * @param stored (ReadonlyMap<string, Props[]>): each already stored record's entry rows, by id.
+ * @param moves (ReadonlyMap<string, unknown>): the move_id of the merge that writes or wrote each record, by id.
  */
 async function writeMerges(
   runner: Runner,
   ns: string,
   records: readonly MergeRecord[],
   stored: ReadonlyMap<string, Props[]>,
+  moves: ReadonlyMap<string, unknown> = new Map(),
 ): Promise<void> {
   const nodes: Array<readonly [string, Props]> = [];
   const entries: Array<readonly [string, Props]> = [];
   for (const rec of records) {
     const rows = stored.get(rec.id) ?? [];
-    nodes.push([rec.id, encodeMerge(ns, rec)]);
+    const move_id = moves.get(rec.id);
+    nodes.push([rec.id, { ...encodeMerge(ns, rec), ...(move_id ? { move_id } : {}) }]);
     const have = new Map(rows.map((row) => [row.id as string, row.value_json]));
     for (const [id, row] of entryRows(ns, rec)) if (have.get(id) !== row.value_json) entries.push([id, row]);
   }
@@ -2300,7 +2411,7 @@ function evidenceWithVia(rw: MergeRewrite): Array<[Evidence, string[]]> {
 /**
  * Write one record per merge, folding a repeat of the same merge into its live record so inserts stay idempotent.
  *
- * A dropped relation has no stored evidence to carry back, so its rewrite keeps the evidence it would have recorded.
+ * A reverted record of the same pair moves to an id of its own first, so the earlier merge and its undo stay listed. A dropped relation has no stored evidence to carry back, so its rewrite keeps the evidence it would have recorded.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2309,6 +2420,9 @@ function evidenceWithVia(rw: MergeRewrite): Array<[Evidence, string[]]> {
  * @param sourceVersion (string | null): the inserted source's version, if any.
  * @param evidence (readonly Evidence[]): the insert's source-level evidence, empty without a source.
  * @param createdAt (Date): the insert time.
+ * @param note (string | null): why a merge by hand was made.
+ * @param actor (string | null): who made a merge by hand.
+ * @param moveId (string | null): the attempt of a merge of stored entities, or null to keep the one of each record.
  * @return (MergeRecord[]): the stored records, in candidate order.
  */
 export async function saveMerges(
@@ -2319,6 +2433,9 @@ export async function saveMerges(
   sourceVersion: string | null,
   evidence: readonly Evidence[],
   createdAt: Date,
+  note: string | null = null,
+  actor: string | null = null,
+  moveId: string | null = null,
 ): Promise<MergeRecord[]> {
   if (!resolution.merges.length) return [];
   for (const [rewrite, own] of resolution.held ?? []) {
@@ -2333,6 +2450,7 @@ export async function saveMerges(
   );
   const entries = await loadEntries(runner, ns, [...stored.values()]);
   const records: MergeRecord[] = [];
+  const archived: MergeRecord[] = [];
   for (const [mid, merge] of keyed) {
     let rec: MergeRecord = {
       id: mid,
@@ -2341,9 +2459,13 @@ export async function saveMerges(
       absorbed: { ...dumpEntity(merge.candidate), id: merge.absorbed_id },
       reason: merge.decision.reason,
       confidence: merge.decision.confidence,
+      matched: merge.decision.matched,
+      note,
+      actor,
       source_id: sourceId,
       source_ids: sourceId === null ? [] : [sourceId],
       added_aliases: merge.added_aliases,
+      replaced_aliases: merge.replaced_aliases,
       added_external_ids: merge.added_external_ids,
       added_properties: merge.added_properties,
       rewrites: merge.rewrites,
@@ -2355,17 +2477,23 @@ export async function saveMerges(
     if (prev !== null && prev.reverted_at === null) {
       rec = {
         ...prev,
+        note: note ?? prev.note,
+        actor: actor ?? prev.actor,
         source_ids: ops.dedupList([...prev.source_ids, ...rec.source_ids]),
         absorbed: dumpEntity(foldAbsorbed(parseOrThrow(EntityInput, prev.absorbed, "entity"), merge.candidate)),
         added_aliases: ops.dedupList([...prev.added_aliases, ...merge.added_aliases]),
+        replaced_aliases: ops.dedupList([...prev.replaced_aliases, ...merge.replaced_aliases]),
         added_external_ids: ops.dedupList([...prev.added_external_ids, ...merge.added_external_ids]),
         added_properties: ops.dedupList([...prev.added_properties, ...merge.added_properties]),
         rewrites: foldRewrites(prev.rewrites, merge.rewrites),
       };
+    } else if (prev !== null) {
+      archived.push({ ...prev, id: ids.entityMergeId(mid, prevProps!.created_at as string) });
     }
     records.push(rec);
   }
-  await writeMerges(runner, ns, records, entries);
+  const moves = new Map(keyed.map(([mid]) => [mid, moveId ?? stored.get(mid)?.move_id] as const));
+  await writeMerges(runner, ns, [...archived, ...records], entries, moves);
   return records;
 }
 
@@ -2619,7 +2747,7 @@ async function moveRetiredPreferences(
   }
   if (rows.length === 0) return;
   const subjects = [...new Set(rows.map(([, , , props]) => props.subject_entity as string))].sort(comparePy);
-  for (const subject of subjects) await ops.ensureProfile(runner, ns, subject, createdAt);
+  await ops.ensureProfiles(runner, ns, subjects, createdAt);
   ops.precheckEdges(runner, ns, L_PROFILE, L_ENTITY, rows);
   await ops.schedule(
     runner,
@@ -2705,6 +2833,7 @@ async function moveRetired(
  * @param sourceId (string | null): source of the merge.
  * @param contradiction (string): "supersede" settles contradictions on moved facts, "warn" keeps both and reports them, and "off" skips the check.
  * @param caps (ReadonlyMap<string, ops.RelationCap> | null): relation limits.
+ * @param manual (ManualMerge): the note and actor kept on the record, and dry_run to only read: return the survivor as it would be and the unstored record of what would move.
  * @return (Promise<InsertResult>): merged facts, warnings, and merge record.
  */
 export async function mergeEntities(
@@ -2717,12 +2846,15 @@ export async function mergeEntities(
   sourceId: string | null = null,
   contradiction = "off",
   caps: ReadonlyMap<string, ops.RelationCap> | null = null,
+  manual: ManualMerge = {},
 ): Promise<InsertResult> {
+  const { note = null, actor = null, dry_run: dryRun = false } = manual;
   const pair = [ids.canonicalEntityId(survivorId), ids.canonicalEntityId(absorbedId)] as const;
   [survivorId, absorbedId] = pair;
   if (survivorId === absorbedId) {
     throw new ValidationError(`cannot merge entity ${pyRepr(absorbedId)} into itself`, { field: "absorbed_id" });
   }
+  if (dryRun) runner = edgePreview(runner);
   for (const eid of [...pair].sort(comparePy)) await runner.lockNode(ns, L_ENTITY, eid);
   const found = await ops.nodesById(runner, ns, L_ENTITY, [...pair]);
   for (const eid of pair) if (!found.has(eid)) throw await ops.missingEntity(runner, ns, eid);
@@ -2736,10 +2868,11 @@ export async function mergeEntities(
   if (!compatibleTypes(absorbed.type, schema).has(ops.entityTypeKey(survivor.type))) {
     throw new ValidationError(
       `cannot merge ${absorbed.type} ${pyRepr(absorbedId)} into ${survivor.type} ${pyRepr(survivorId)}: ` +
-        "the types are not compatible",
+        "the types are not compatible; declare one type as a parent or alias of the other in the schema",
       { field: "absorbed_id" },
     );
   }
+  await ops.requireFinished(runner, ns, found, new Map([[absorbedId, ["merge_to", survivorId]]]));
   const edges: EdgeRow[] = [];
   for (const side of ["from_in", "to_in"] as const) {
     const rows = await ops.edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, [absorbedId]);
@@ -2843,6 +2976,7 @@ export async function mergeEntities(
       );
     }),
     extraction_fingerprint: null,
+    exported_at: null,
   };
   const rowsOf = (target: string): Promise<Props[]> => ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [target]);
   const raw = new Map<string, Props[]>();
@@ -2860,8 +2994,9 @@ export async function mergeEntities(
     absorbed_id: absorbedId,
     survivor_id: survivorId,
     candidate,
-    decision: { confidence: decision[0], reason: decision[1] },
+    decision: { confidence: decision[0], reason: decision[1], matched: [] },
     added_aliases: [],
+    replaced_aliases: [],
     added_external_ids: [],
     added_properties: [],
     rewrites: [],
@@ -2892,7 +3027,9 @@ export async function mergeEntities(
     raw.delete(rid);
   }
   merge.rewrites.push(...[...retired, ...stancesRetired].map(([rw]) => rw));
-  const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
+  const leaving = ops.beginMove(found.get(absorbedId)!, "merge_to", survivorId);
+  await runner.upsertNodes(ns, L_ENTITY, [[absorbedId, leaving]]);
+  const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at, note, actor, leaving.move_id);
   const liveIds = new Map([...evidence.keys()].map((rid, i) => [rid, ridOf(rewritten.relations[i]!)] as const));
   const livePids = new Map([...prefs.keys()].sort(comparePy).map((pid, i) => [pid, pidOf(rewritten.preferences[i]!)]));
   await tagEvidence(runner, ns, [...retired, ...stancesRetired], merges[0]!.id);
@@ -2983,7 +3120,7 @@ export async function mergeEntities(
   for (const pref of preferences)
     stored.push(ops.preferenceOf((await ops.preferenceEdges(runner, ns, pref.id)).at(-1)!));
   const decisions: DecisionTrace[] = [];
-  for (const [i, d] of rewritten.decisions.entries()) {
+  for (const [i, d] of dryRun ? [] : rewritten.decisions.entries()) {
     decisions.push(
       await ops.upsertTrace(runner, ns, {
         ...pick(d, ["title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"]),
@@ -2991,12 +3128,13 @@ export async function mergeEntities(
         step_rel_ids: [...d.steps],
         alternative_entities: [...d.alternative_entities],
         status: d.status ?? DEFAULT_STATUS,
-        created_at: at,
+        created_at: traces[i]!.created_at,
+        updated_at: at,
       }),
     );
   }
   await moveEvidence(runner, ns, moved);
-  for (const tid of [...tids].sort(comparePy))
+  for (const tid of dryRun ? [] : [...tids].sort(comparePy))
     if (moved.get(tid) !== tid) await ops.deleteMovedTrace(runner, ns, tid, touching.get(tid));
   for (const pid of oldPids) if (moved.get(pid) !== pid) await runner.deleteEdges(ns, pid);
   for (const rid of left) {
@@ -3024,9 +3162,10 @@ export async function mergeEntities(
     source_diff: null,
     status: "unchanged",
     outcomes: noOutcomes(),
+    usage: null,
   };
   if (contradiction === "warn") await warnConflicts(runner, ns, [result], sourceId, caps);
-  return result;
+  return dryRun ? { ...result, entities: [survivor], relations: [], preferences: [] } : result;
 }
 
 /**
@@ -3520,7 +3659,7 @@ export function foldBridges(result: InsertResult, bridged: readonly InsertResult
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param entityId (string): the surviving entity id.
+ * @param entityId (string): the surviving entity id, or the id of an absorbed entity.
  * @param skip (number): rows to skip.
  * @param limit (number): maximum rows.
  * @return (MergeRecord[]): the records; throws NotFoundError for an unknown entity with no records.
@@ -3533,10 +3672,11 @@ export async function listMerges(
   limit: number,
 ): Promise<MergeRecord[]> {
   const entityId = ids.canonicalEntityId(given);
-  const rows = await runner.matchNodes(ns, L_MERGE, { equals: { survivor_id: entityId }, skip, limit });
-  if (!rows.length && skip === 0 && !(await runner.nodeExists(ns, L_ENTITY, entityId))) {
-    throw await ops.missingEntity(runner, ns, entityId);
-  }
+  const gone = !(await runner.nodeExists(ns, L_ENTITY, entityId));
+  const absorbed = gone ? await runner.matchNodes(ns, L_MERGE, { equals: { absorbed_id: entityId }, limit: 1 }) : [];
+  const side = absorbed.length ? "absorbed_id" : "survivor_id";
+  const rows = await runner.matchNodes(ns, L_MERGE, { equals: { [side]: entityId }, skip, limit });
+  if (gone && !rows.length && skip === 0) throw await ops.missingEntity(runner, ns, entityId);
   return decodeMerges(runner, ns, rows);
 }
 
@@ -3731,7 +3871,7 @@ function explained(
 /**
  * Put a relation that existed before the merge back to the version it had, when only the merge wrote after it.
  *
- * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. A version before them that was already retired stays retired as it was. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
+ * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, with any certification it had, only when nothing wrote after them, nothing certified their newest version, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. A version before them that was already retired stays retired as it was. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -3752,14 +3892,19 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
     .flatMap((m) => m.rewrites)
     .filter((r) => r.kind === rw.kind && r.id === rw.id && r.existed && !r.dropped)
     .map((r) => parseOrThrow(RelationInput, r.rewritten, "relation"));
-  if (before.certifications.length > 0 || newest.certifications.length > 0 || !explained(before, stated, newest)) {
-    return null;
-  }
+  if (newest.certifications.length > 0 || !explained(before, stated, newest)) return null;
   const kept: EdgeWrite[] = edges.slice(0, first - 1).map((e) => [e.type, e.from_id, e.to_id, e.props]);
   const last = edges[first - 1]!;
   const ended = edges[edges.length - 1]!.props;
   const ends = before.invalidated_at ? [] : ENDING_KEYS;
-  const ending = Object.fromEntries(ends.map((key) => [key, ended[key] ?? null]));
+  const ending: Props = Object.fromEntries(ends.map((key) => [key, ended[key] ?? null]));
+  const marks = before.certifications;
+  const mark = marks.at(-1);
+  if (mark?.until && epochMicros(mark.until) === epochMicros(rec.created_at)) {
+    const history = marks.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until), note: c.note }));
+    history.at(-1)!.until = null;
+    Object.assign(ending, { certified_at: toIso(mark.at), certified_by: mark.by, certifications_json: dumps(history) });
+  }
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
@@ -3787,12 +3932,15 @@ export async function reviseRestated(
 ): Promise<Preference[]> {
   if (sourceId !== null) return preferences;
   const revised = new Map<string, Preference>();
-  for (const pref of preferences) {
-    const wrote = toIso(pref.created_at);
-    if (revised.has(pref.id) || pref.revision < 2 || !pref.is_current || wrote === toIso(at)) continue;
+  const wrote = (pref: Preference) => toIso(pref.created_at)!;
+  const kept = preferences.filter((p) => p.revision >= 2 && p.is_current && wrote(p) !== toIso(at));
+  const times = ops.dedupList(kept.map(wrote));
+  const merges = await ops.nodesWhere(runner, ns, L_MERGE, "created_at", times, { reason: "manual" });
+  const merged = new Set(merges.map((row) => row.created_at));
+  for (const pref of kept) {
+    if (revised.has(pref.id) || !merged.has(wrote(pref))) continue;
     const edge = await runner.getCurrentEdge(ns, pref.id);
-    const equals = { created_at: wrote, reason: "manual" };
-    if (edge === null || !(await runner.matchNodes(ns, L_MERGE, { equals, limit: 1 })).length) continue;
+    if (edge === null) continue;
     const props = { ...edge.props, revision: pref.revision + 1, created_at: toIso(at) };
     const ends = { value_entity: edge.to_id, profile_id: edge.from_id, stance: pref.stance };
     revised.set(pref.id, await ops.writePreferenceVersion(runner, ns, ends, props, true));
@@ -4021,7 +4169,7 @@ async function forwardSiblings(
     const rewrites = sib.rewrites.map((rw) => forward(rw, moved, restored, handed));
     if (rewrites.every((rw, i) => rw === sib.rewrites[i])) continue;
     await runner.lockNode(ns, L_MERGE, sib.id);
-    await writeMerges(runner, ns, [{ ...sib, rewrites }], entries);
+    await writeMerges(runner, ns, [{ ...sib, rewrites }], entries, new Map([[sib.id, props.move_id]]));
   }
 }
 
@@ -4100,6 +4248,49 @@ async function staysRetired(runner: Runner, ns: string, latest: Relation): Promi
 }
 
 /**
+ * Plan the survivor's aliases without a merge, and what its other live merges then added and respelled.
+ *
+ * An alias the merge brought goes and one it respelled comes back, unless it was removed since. Where another live merge brought the same alias in any case, the survivor keeps it as that merge spells it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rec (MergeRecord): the merge being undone.
+ * @return ([string[], string[], NodeRow[]]): the aliases to give the survivor, those to take off, and the changed merge rows.
+ */
+async function undoAliases(runner: Runner, ns: string, rec: MergeRecord): Promise<[string[], string[], NodeRow[]]> {
+  const survivor = decodeEntity((await runner.getNode(ns, L_ENTITY, rec.survivor_id))!);
+  const [stored, gone] = [new Set(survivor.aliases), new Set(rec.added_aliases)];
+  const touched = new Set(rec.added_aliases.filter((a) => stored.has(a)).map(casefold));
+  const isTouched = (a: string) => touched.has(casefold(a));
+  let aliases = [...survivor.aliases.filter((a) => !gone.has(a)), ...rec.replaced_aliases.filter(isTouched)];
+  const rows = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", [rec.survivor_id]);
+  const key = (row: Props) => `${row.created_at} ${row.id}`;
+  const changed: NodeRow[] = [];
+  for (const row of rows.sort((a, b) => comparePy(key(a), key(b)))) {
+    if (row.id === rec.id || row.reverted_at != null) continue;
+    const absorbed = loadsStored<{ name?: string; aliases?: string[] }>(row, "absorbed_json", {}, "object");
+    const brought = [absorbed.name ?? "", ...(absorbed.aliases ?? [])].map(ops.cleanText).filter(isTouched);
+    const names = ops.aliasList(survivor.name, [...aliases, ...brought]);
+    const added = names.filter((a) => !aliases.includes(a));
+    const replaced = aliases.filter((a) => !names.includes(a));
+    const list = (column: string) => loadsStored<string[]>(row, column, [], "array");
+    changed.push([
+      row.id as string,
+      {
+        ...row,
+        added_aliases_json: dumps(ops.dedupList([...list("added_aliases_json"), ...added])),
+        replaced_aliases_json: dumps(
+          ops.dedupList([...list("replaced_aliases_json").filter((a) => !gone.has(a)), ...replaced]),
+        ),
+      },
+    ]);
+    aliases = names;
+  }
+  const kept = new Set(aliases);
+  return [aliases.filter((a) => !stored.has(a)), survivor.aliases.filter((a) => !kept.has(a)), changed];
+}
+
+/**
  * Reverse one merge: recreate the absorbed entity, drop what it added to the survivor, and move references back.
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
@@ -4131,7 +4322,13 @@ export async function unmerge(
   requireStr("merge id", mergeId);
   await runner.lockNode(ns, L_MERGE, mergeId);
   const props = await runner.getNode(ns, L_MERGE, mergeId);
-  if (props === null) throw new NotFoundError("EntityMerge", mergeId, undefined, { namespace: ns });
+  if (props === null) {
+    throw new NotFoundError(
+      "EntityMerge",
+      mergeId,
+      `EntityMerge ${pyRepr(mergeId)} does not exist in namespace ${pyRepr(ns)}; unmerge takes a merge id (entitymerge:...), which entities.merges lists`,
+    );
+  }
   const entries = (await loadEntries(runner, ns, [props])).get(mergeId) ?? [];
   const stored = decodeMerge(props, entries);
   if (stored.reverted_at !== null) {
@@ -4423,7 +4620,7 @@ export async function unmerge(
       event_time: kept.event_time,
     };
     const existed = await ops.preferenceExists(runner, ns, pidOf(back));
-    const pref = await ops.upsertPreference(runner, ns, back, null, at, null, false);
+    const pref = (await ops.upsertPreferences(runner, ns, [back], null, at, null, false))[0]!;
     preferences.push(pref);
     moved.push([rw, { ...rw, id: pref.id, rewritten: dumpPreference(back), existed, dropped: false }]);
   }
@@ -4471,7 +4668,7 @@ export async function unmerge(
     let stepsExist = true;
     for (const s of currentSteps) stepsExist = stepsExist && (await ops.relationExists(runner, ns, s));
     if (!stepsExist) continue;
-    const kept = current !== null && !rw.existed ? current : original;
+    const [kept, madeAt] = current !== null && !rw.existed ? [current, current.created_at] : [original, at];
     if (kept === current && backedElsewhere(rw, rec, siblings)) handed.add(JSON.stringify([rw.kind, rw.id]));
     const alternatives: string[] = [];
     for (const [i, o] of original.alternative_entities.entries()) {
@@ -4520,7 +4717,8 @@ export async function unmerge(
       alternative_entities: back.alternative_entities,
       status: back.status ?? DEFAULT_STATUS,
       event_time: back.event_time,
-      created_at: at,
+      created_at: madeAt,
+      updated_at: at,
     });
     decisions.push(trace);
     moved.push([rw, { ...rw, id: trace.id, rewritten: dumpDecision(back), existed, dropped: false }]);
@@ -4548,16 +4746,13 @@ export async function unmerge(
   const recounted = ops.dedupList([absorbedId, rec.survivor_id, ...restored.values(), ...restored.keys()]);
   entity!.source_count = (await ops.recountSources(runner, ns, recounted)).get(absorbedId)!;
   if (moved.length) await forwardSiblings(runner, ns, rec.id, moved, deleted, handed, liveMerges, liveEntries);
-  const survivor = (await exists(rec.survivor_id))
-    ? await ops.updateEntity(
-        runner,
-        ns,
-        rec.survivor_id,
-        { remove_aliases: rec.added_aliases, remove_properties: rec.added_properties },
-        undefined,
-        rec.added_external_ids,
-      )
-    : null;
+  let survivor: Entity | null = null;
+  if (await exists(rec.survivor_id)) {
+    const [aliases, remove_aliases, respelled] = await undoAliases(runner, ns, rec);
+    const fields = { aliases, remove_aliases, remove_properties: rec.added_properties };
+    survivor = await ops.updateEntity(runner, ns, rec.survivor_id, fields, undefined, rec.added_external_ids);
+    await runner.upsertNodes(ns, L_MERGE, respelled);
+  }
   const reverted: MergeRecord = { ...rec, reverted_at: at };
   await writeMerges(runner, ns, [reverted], new Map([[rec.id, entries]]));
   if (plan.some((part) => part.stay.length || part.carried.length)) {

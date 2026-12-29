@@ -119,6 +119,11 @@ def _import_type(data: Mapping[str, Any], where: str, dropped: list[str]) -> dic
     if isinstance(data, str):
         data = {"label": data}
     data = _mapping(data, where)
+    if isinstance(data.get("label"), list | tuple):
+        raise ValidationError(
+            f"{where}.label must be one label, got {data['label']!r}; a node type has one label, "
+            "and multi-label nodes are not supported"
+        )
     label = _text(data.get("label"), f"{where}.label")
     _extra(data, _TYPE_KEYS, f"{label}.", dropped)
     properties = []
@@ -126,8 +131,14 @@ def _import_type(data: Mapping[str, Any], where: str, dropped: list[str]) -> dic
         prop = _mapping(raw, f"{label}.properties[{i}]")
         name = _text(prop.get("name"), f"{label}.properties[{i}].name")
         _extra(prop, _PROPERTY_KEYS, f"{label}.{name}.", dropped)
-        neo_type = prop.get("type", "STRING")
-        mapped = IMPORT_TYPES.get(neo_type) if isinstance(neo_type, str) else None
+        if "required" in prop and not isinstance(prop["required"], bool):
+            raise ValidationError(
+                f"{label}.properties[{i}].required must be true or false, got {prop['required']!r}", field="required"
+            )
+        if prop.get("type") is None:
+            _log.warning("neo4j ontology: %s.%s has no type and is read as STRING", label, name)
+        neo_type = "STRING" if prop.get("type") is None else prop["type"]
+        mapped = IMPORT_TYPES.get(neo_type.upper()) if isinstance(neo_type, str) else None
         if mapped is None:
             _log.warning("neo4j ontology: %s.%s type %s maps to json", label, name, neo_type)
             mapped = "json"

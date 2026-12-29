@@ -5,11 +5,12 @@ import { beforeAll, expect, it, vi } from "vitest";
 import {
   type Extraction,
   ids,
+  KuzuStore,
   type Reranker,
   type RetrievalResult,
   type Schema,
   type SearchResult,
-  type SelfGraph,
+  SelfGraph,
   type SelfGraphOptions,
 } from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
@@ -32,6 +33,29 @@ const descending = (values: number[]) => [...values].sort((a, b) => b - a);
 const pause = () => new Promise((r) => setTimeout(r, 10));
 
 beforeAll(buildCli);
+
+it("retrieve, search and runCypher take a signal and reject with its reason once it fires", async () => {
+  const g = new SelfGraph(new KuzuStore(join(tempDir("sg-signal-"), "g.kuzu")));
+  try {
+    await g.insert.facts({ entities: CODE });
+    const calls = [
+      (signal: AbortSignal) => g.retrieve("charge card", { signal }),
+      (signal: AbortSignal) => g.search("charge card", { signal }),
+      (signal: AbortSignal) => g.runCypher("MATCH (n) RETURN count(n) AS n", null, { signal }),
+    ];
+    for (const call of calls) {
+      await call(new AbortController().signal);
+      await expect(call(AbortSignal.abort(new Error("stopped before")))).rejects.toThrow("stopped before");
+      const abort = new AbortController();
+      const running = call(abort.signal);
+      abort.abort(new Error("stopped while running"));
+      await expect(running).rejects.toThrow("stopped while running");
+    }
+    await expect(g.search("charge", { signal: "stop" } as never)).rejects.toMatchObject({ field: "signal" });
+  } finally {
+    await g.close();
+  }
+});
 
 it("prints the search hits from the CLI", () => {
   const kuzu = ["--store", "kuzu", "--uri", join(tempDir("sg-search-"), "cli.kuzu")];
@@ -58,16 +82,17 @@ it("passes explain from the CLI and MCP", async () => {
   expect(parts(retrieved.seeds)).toBe(true);
   await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-explain-mcp-") });
   try {
-    await callTool("insert_facts", { entities: CODE });
+    expect((await callTool("insert_facts", { facts: { entities: CODE } })).isError).toBe(false);
     const hits = ((await callTool("search", { query: "charge card", explain: true })).result as SearchResult).hits;
     expect(parts(hits)).toBe(true);
     const seeds = async (explain: boolean) =>
       ((await callTool("retrieve", { query: "charge card", explain })).result as RetrievalResult).seeds;
+    expect((await seeds(true)).length).toBeGreaterThan(0);
     expect((await seeds(true)).map((s) => Object.keys(s).sort())).toEqual(
-      (await seeds(false)).map(() => ["id", "parts", "score"]),
+      (await seeds(false)).map(() => ["id", "matched", "parts", "score"]),
     );
     expect((await seeds(false)).map((s) => Object.keys(s).sort())).toEqual(
-      (await seeds(false)).map(() => ["id", "score"]),
+      (await seeds(false)).map(() => ["id", "matched", "score"]),
     );
   } finally {
     await close();
@@ -113,6 +138,32 @@ function suite(spec: StoreSpec): void {
     await g.insert.text("Мой дом.", { source_id: "ru", facts: none });
     expect((await g.search("мой")).hits.map((h) => h.kind)).toEqual(["passage"]);
     expect((await g.search("мои")).hits).toEqual([]);
+  });
+
+  it("search and retrieve find a one-character CJK query", async () => {
+    const g = open();
+    await g.insert.text("猫が好きです。", {
+      source_id: "note",
+      facts: { entities: [{ type: "Person", name: "Taro" }] },
+    });
+    expect((await g.search("猫")).hits.map((h) => [h.kind, h.matched])).toEqual([["passage", ["猫"]]]);
+    expect((await g.retrieve("猫")).context).toContain("猫が好きです。");
+  });
+
+  it("a one-character query counts every use alike", async () => {
+    for (const [query, texts] of [
+      ["猫", ["猫 猫咪", "猫咪 猫咪"]],
+      ["カ", ["カタカナ", "ｶﾀｶﾅ"]],
+      ["人", ["人。人工のもの", "人。大工のもの"]],
+    ] as const) {
+      const g = open();
+      for (const [i, text] of texts.entries()) {
+        await g.insert.text(text, { source_id: `s${i}`, facts: { entities: [], relations: [] } });
+      }
+      const scores = (await g.search(query, { kinds: ["passage"] })).hits.map((h) => h.score);
+      expect([scores.length, scores[0]], query).toEqual([2, scores[1]]);
+      expect(scores[0]).toBeGreaterThan(0);
+    }
   });
 
   it("finds words inside unspaced Thai, Lao, Khmer, and Burmese text", async () => {
@@ -534,6 +585,19 @@ function suite(spec: StoreSpec): void {
     expect(chain.connected).toBe(false);
     expect(chain.hub_only).toEqual([]);
     expect(chain.verdict).toBe("uncertain");
+  });
+
+  it("search keeps only the passages and entities of the given sources", async () => {
+    const g = open();
+    await g.insert.text("Ann moved to Lisbon.", {
+      source_id: "turn-1",
+      facts: { entities: [{ type: "City", name: "Lisbon" }] },
+    });
+    await g.insert.text("Lisbon trams are yellow.", { source_id: "turn-2", facts: { entities: [] } });
+    const ids = (result: SearchResult) => result.hits.map((h) => h.passage?.source_id ?? h.id).sort(comparePy);
+    expect(ids(await g.search("Lisbon", { source_ids: ["turn-2"] }))).toEqual(["turn-2"]);
+    expect(ids(await g.search("Lisbon", { source_ids: ["turn-1"] }))).toEqual(["city:lisbon", "turn-1"]);
+    await expect(g.search("a", { source_ids: [] })).rejects.toThrow("source_ids must name at least one source id");
   });
 
   it("search validates its arguments", async () => {

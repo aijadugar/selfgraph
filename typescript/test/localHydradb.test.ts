@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -16,6 +17,7 @@ import { delimiter, dirname, join } from "node:path";
 import { createServer as createTlsServer } from "node:tls";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../src/client.js";
+import { doctorReport } from "../src/doctor.js";
 import { StoreError, type ValidationError } from "../src/index.js";
 import { pyRepr } from "../src/internal/py.js";
 import {
@@ -188,6 +190,21 @@ it("opens this project's local HydraDB node when no store is set", async () => {
   if (process.platform !== "win32") expect(statSync(join(folder, "auth-token")).mode & 0o777).toBe(0o600);
   expect(readdirSync(folder).sort()).toEqual(["auth-token", "cache", "store"]);
   await store.close();
+});
+
+it.skipIf(openssl === null)("doctor creates nothing in the folder of a running node", async () => {
+  const folder = projectCert(defaultStorePath("hydradb"));
+  for (const name of ["store", "cache"]) rmdirSync(join(folder, name));
+  const before = readdirSync(folder).sort();
+  const { server, seen } = await boltServer(folder, nodePort(folder));
+  try {
+    const report = await doctorReport({ ...DEFAULT_SETTINGS, store: "hydradb" });
+    expect(report.checks.find((row) => row.name === "store")?.status).toBe("fail");
+  } finally {
+    server.close();
+  }
+  expect(seen.length).toBeGreaterThan(1);
+  expect(readdirSync(folder).sort()).toEqual(before);
 });
 
 it("stops the node cleanly before Docker's stop timeout even with a client connected", () => {

@@ -93,6 +93,7 @@ const relation = (id: string, from: string, to: string): Relation => ({
   invalidated_at: null,
   invalidated_by: null,
   invalidated_known_at: null,
+  invalidated_reason: null,
   source_count: 0,
   relevance: null,
   relevance_at: null,
@@ -141,15 +142,106 @@ function suite(spec: StoreSpec): void {
     ]);
     const apart = await g.checkAnswerable("x", { terms: ["zeta", "south wing"] });
     expect(apart.verdict).toBe("uncertain");
-    expect(apart.missing_information).toEqual([{ reason: "not_connected", terms: ["zeta", "south wing"] }]);
+    expect(apart.missing_information).toEqual([
+      { reason: "not_connected", terms: ["zeta", "south wing"], suggestion: null },
+    ]);
     const report = await g.checkAnswerable("x", { terms: ["Ann", "Invoice", "churn"] });
     expect(report.missing_information).toEqual([
-      { reason: "schema_only", terms: ["Invoice"] },
-      { reason: "not_stored", terms: ["churn"] },
+      { reason: "schema_only", terms: ["Invoice"], suggestion: null },
+      { reason: "not_stored", terms: ["churn"], suggestion: null },
     ]);
     expect(report.ambiguities.map((a) => [a.term, a.count, a.entities.map((e) => e.name)])).toEqual([
       ["Ann", 2, ["Ann Lee", "Ann Wu"]],
     ]);
+  });
+
+  const berlin = async () => {
+    const g = open();
+    await g.insert.facts(
+      {
+        entities: [
+          { name: "Ann", type: "Person" },
+          { name: "Bob", type: "Person", aliases: ["Robert"] },
+          { name: "Acme", type: "Company" },
+          { name: "Berlin", type: "City" },
+          { name: "Still", type: "Band" },
+        ],
+        relations: [
+          { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" },
+          { from_entity: "person:bob", type: "WORKS_AT", to_entity: "company:acme" },
+          { from_entity: "person:bob", type: "LIVES_IN", to_entity: "city:berlin" },
+        ],
+      },
+      { schema_mode: "off" },
+    );
+    return g;
+  };
+
+  it("drops function words that spell no stored name", async () => {
+    const g = await berlin();
+    for (const [question, missing] of [
+      ["Which people work at Acme?", []],
+      ["Did Ann ever work at Acme?", []],
+      ["Does each person work at Acme?", []],
+      ["Does Ann not work at Acme, or else Bob, and is she still there now, only then or before?", []],
+      ["Wer ist bei Acme?", []],
+      ["Où travaille Ann ?", ["travaille"]],
+      ["Did May join Acme?", ["may", "join"]],
+      ["Could May work at Acme, or may Ann?", ["may"]],
+    ] as Array<[string, string[]]>) {
+      expect((await g.checkAnswerable(question)).missing, question).toEqual(missing);
+    }
+    expect((await g.checkAnswerable("who is still")).terms.map((t) => [t.term, t.status])).toEqual([
+      ["still", "entity"],
+    ]);
+  });
+
+  it("reports hops, what matched, and a close name", async () => {
+    const g = await berlin();
+    const direct = await g.checkAnswerable("Does Ann work at Acme?");
+    const chain = await g.checkAnswerable("Does Ann live in Berlin?");
+    expect([direct.verdict, direct.hops, chain.verdict, chain.hops]).toEqual(["answerable", 1, "answerable", 3]);
+    expect((await g.checkAnswerable("Where does Ann work?")).hops).toBeNull();
+    const report = await g.checkAnswerable("Where does Robert work with Ann?");
+    expect(report.terms.map((t) => [t.term, t.matched])).toEqual([
+      ["robert", "alias"],
+      ["work", null],
+      ["ann", "name"],
+    ]);
+    expect((await g.checkAnswerable("Where does Annn work?")).missing_information).toEqual([
+      { reason: "not_stored", terms: ["annn"], suggestion: "Ann" },
+    ]);
+    expect((await g.checkAnswerable("Where does Ann sleep?")).missing_information).toEqual([
+      { reason: "not_stored", terms: ["sleep"], suggestion: null },
+    ]);
+  });
+
+  it("suggests a close name in another alphabet", async () => {
+    const g = open();
+    const [maria, ivan] = ["\u039c\u03b1\u03c1\u03b9\u03b1", "\u0418\u0432\u0430\u043d"];
+    for (const name of [maria!, ivan!, "Bob"]) await g.entities.create(name, "Person");
+    const asked = ["\u03bc\u03b1\u03c1\u03b1", "\u0438\u0432\u043e\u043d", "Bobb", "BOBB"];
+    const report = await g.checkAnswerable("x", { terms: asked });
+    expect(report.missing_information.map((m) => [m.terms, m.suggestion])).toEqual([
+      [[asked[0]], maria],
+      [[asked[1]], ivan],
+      [["Bobb"], "Bob"],
+      [["BOBB"], "Bob"],
+    ]);
+  });
+
+  it("matches people as written and as person", async () => {
+    const verdicts: string[][] = [];
+    for (const [name, synonyms] of [
+      ["Employee", ["people"]],
+      ["People", []],
+      ["Person", []],
+    ] as [string, string[]][]) {
+      const g = open({ schema: { entities: [{ name, synonyms }] } });
+      await g.entities.create("Ann", name);
+      verdicts.push([name, (await g.checkAnswerable("Which people?")).verdict]);
+    }
+    expect(verdicts).toEqual(["Employee", "People", "Person"].map((name) => [name, "answerable"]));
   });
 
   it("keeps a number with a decimal or group separator whole", async () => {
@@ -697,6 +789,13 @@ function suite(spec: StoreSpec): void {
     });
     await g.relations.create("thing:bob", "KNOWS", "thing:cy");
     expect((await g.readiness()).lint.map((i) => i.code)).toContain("unsupported_fact");
+  });
+
+  it("reports the tiers of the graph", async () => {
+    const plain = open();
+    expect((await plain.readiness()).tiers).toEqual(plain.tiers);
+    expect(plain.tiers.extraction).toBe("regex");
+    expect((await open({ llm: judge }).readiness()).tiers.extraction).toBe("llm");
   });
 
   it("lints stored facts that break a schema added later", async () => {
@@ -1406,6 +1505,7 @@ describe("readiness of an unreachable store", () => {
     expect([report.ready, report.reachable, report.store]).toEqual([false, false, "Neo4jStore"]);
     expect([report.error_code, report.counts]).toEqual(["store_unreachable", null]);
     expect(report.error).toContain("127.0.0.1:1");
+    expect(report.tiers).toEqual(g.tiers);
     await g.close();
   });
 });
@@ -1451,6 +1551,7 @@ describe("agent trust over the CLI and MCP", () => {
     expect(
       (cli(["check-answerable", "x", "--term", "Ann", "--term", "churn"]).out as { missing: string[] }).missing,
     ).toEqual(["churn"]);
+    expect((cli(["check-answerable", "--term", "Ann"]).out as { verdict: string }).verdict).toBe("answerable");
     expect((cli(["relation", "certify", rel.id, "--by", "hr"]).out as { certified_by: string }).certified_by).toBe(
       "hr",
     );

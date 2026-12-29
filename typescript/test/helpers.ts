@@ -474,6 +474,51 @@ export async function countStoreWrites(g: SelfGraph, cut: number | null, body: (
 }
 
 /**
+ * Run some work and record each store method it calls, but the lock of one node, which embedded stores skip.
+ *
+ * @param g (SelfGraph): the graph.
+ * @param work (() => Promise<unknown>): the work.
+ * @return (Promise<Array<[string, unknown]>>): the method and result of each call, on the store and its transactions.
+ */
+export async function storeCalls(g: SelfGraph, work: () => Promise<unknown>): Promise<Array<[string, unknown]>> {
+  const calls: Array<[string, unknown]> = [];
+  const names = [...STORE_METHODS, "edgeVersions", "nodesExist", "lockNodes"].filter(
+    (name) => !["initialize", "transaction", "lockNode"].includes(name),
+  );
+  const undo: Array<() => void> = [];
+  const patched = new Set<object>();
+  const patch = (target: object) => {
+    if (patched.has(target)) return;
+    patched.add(target);
+    const methods = target as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    for (const name of names.filter((n) => typeof methods[n] === "function")) {
+      const original = methods[name]!.bind(target);
+      methods[name] = async (...args) => {
+        const result = await original(...args);
+        calls.push([name, result]);
+        return result;
+      };
+      undo.push(() => void delete methods[name]);
+    }
+  };
+  const begin = g.store.transaction.bind(g.store);
+  const opened = vi.spyOn(g.store, "transaction").mockImplementation((body) =>
+    begin((tx) => {
+      patch(tx);
+      return body(tx);
+    }),
+  );
+  patch(g.store);
+  try {
+    await work();
+  } finally {
+    opened.mockRestore();
+    for (const restore of undo) restore();
+  }
+  return calls;
+}
+
+/**
  * Build a WORKS_AT relation input, dated to January 1 of a year when one is given.
  *
  * @param from (string): the person id.

@@ -1,0 +1,5 @@
+[package]
+name = "cli"
+
+[dependencies]
+core-lib = { path = "../core-lib" }

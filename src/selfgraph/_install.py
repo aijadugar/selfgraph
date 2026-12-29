@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from ._human import write_stderr
+from .code._languages import LANGUAGES
+from .code._parse import available
 from .errors import ValidationError, install_command, mask_uri, on_path, pip_command
 from .runtime import (
     _FILE_STORES,
@@ -37,6 +39,8 @@ __all__ = [
     "Change",
     "apply_changes",
     "apply_hooks",
+    "change_states",
+    "entry_states",
     "hook_line",
     "merge_hook",
     "plan_hooks",
@@ -50,6 +54,8 @@ __all__ = [
 
 _SERVER = "selfgraph"
 _SKILL = ".claude/skills/selfgraph/SKILL.md"
+_SESSION = ".claude/settings.json"
+_SESSION_TAG = "# selfgraph session hook"
 _MEMORY = "references/memory.md"
 _READ_ONLY_MEMORY = "references/memory-read-only.md"
 _WRITE_MEMORY = "references/memory-write.md"
@@ -84,6 +90,8 @@ _PROJECT_ENV = frozenset(
         "LLM_TIMEOUT",
         "LLM_CONCURRENCY",
         "LLM_MAX_TOKENS",
+        "LLM_MAX_RETRIES",
+        "LLM_REQUESTS_PER_MINUTE",
         "SQLITE_BUSY_TIMEOUT",
         "OUTPUT",
         "MAINTENANCE_EVERY",
@@ -227,6 +235,19 @@ def missing_server_packages(stores: Sequence[str]) -> str | None:
     )
 
 
+def missing_code_grammar() -> str | None:
+    """Say what to install when this interpreter, which the session hook runs, has no grammar to index code with.
+
+    @return (str | None): the error message, or None when at least one grammar is installed.
+    """
+    if any(available(language) for language in LANGUAGES):
+        return None
+    return (
+        "--session-hook runs code index, and the Python that runs it has no code grammar installed; "
+        f"run {install_command('code')}, then run install again"
+    )
+
+
 _TOML_ITEM = re.compile(r"\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*'")
 _TOML_STRING = re.compile(rf"[ \t]*=[ \t]*({_TOML_ITEM.pattern})")
 _TOML_GAP = re.compile(r"(?:[ \t\r\n]|#[^\n]*)*")
@@ -335,6 +356,9 @@ def _entry_store(text: str, key: str | None) -> str:
 
 
 _ARG_SETTINGS = ("store", "uri", "database", "tenant", "sub_tenant", "namespace", "namespace_from")
+
+
+_SESSION_SETTINGS = (*_ARG_SETTINGS, "start_local")
 
 
 def _opens_local_node(text: str, key: str | None) -> bool:
@@ -685,13 +709,98 @@ def _readiness_script(text: str, server: Mapping[str, str]) -> str:
     @return (str): the script; a value with a ${VAR} reference, which only the agent expands, or a credential is
         left out.
     """
-    exports = "".join(
-        f"export SELFGRAPH_{key.upper()}={shlex.quote(server[key])}\n"
-        for key in _ARG_SETTINGS
-        if server.get(key) and "${" not in server[key] and _secret({key: server[key]}) is None
-    )
+    exports = "".join(f"export {pair}\n" for pair in _store_vars(server, _ARG_SETTINGS))
     head, _, rest = text.partition("\n")
     return f"{head}\n{exports}{rest}"
+
+
+def _store_vars(server: Mapping[str, str], keys: Sequence[str]) -> list[str]:
+    """The server entry's store settings as shell assignments, leaving out a ${VAR} reference or a credential.
+
+    @param server (Mapping[str, str]): the settings the server entry starts with.
+    @param keys (Sequence[str]): the settings to assign, such as store.
+    @return (list[str]): one SELFGRAPH_*=value assignment per setting, the value quoted for sh.
+    """
+    return [
+        f"SELFGRAPH_{key.upper()}={shlex.quote(server[key])}"
+        for key in keys
+        if server.get(key) and "${" not in server[key] and _secret({key: server[key]}) is None
+    ]
+
+
+def _session_line(cli: Sequence[str], server: Mapping[str, str]) -> str:
+    """The command a Claude Code SessionStart hook runs to index the project again in the background, never failing,
+    with its output in ~/.selfgraph/session-hook.log.
+
+    @param cli (Sequence[str]): the command that runs the CLI.
+    @param server (Mapping[str, str]): the settings the server entry starts with, so the index opens the same store.
+    @return (str): the command, ending in the tag that marks it as this install's.
+    """
+    assigned = _store_vars(server, _SESSION_SETTINGS)
+    run = " ".join([*assigned, *(shlex.quote(part) for part in [*cli, "code", "index", "."])])
+    log = "mkdir -p ~/.selfgraph; exec >~/.selfgraph/session-hook.log 2>&1"
+    return f'({log}; cd "${{CLAUDE_PROJECT_DIR:-.}}" && {run}) </dev/null >/dev/null 2>&1 & {_SESSION_TAG}'
+
+
+def _session_env(server: Mapping[str, str]) -> list[str]:
+    """Name the variables the session hook needs from its environment and does not find there now.
+
+    @param server (Mapping[str, str]): the settings the server entry starts with.
+    @return (list[str]): the variable of each setting the hook cannot hold, a credential or a ${VAR} reference.
+    """
+    embedded = store_kind(GraphSettings(store=server.get("store") or None)) in _FILE_STORES
+    keys = [key for key in (*_SESSION_SETTINGS, "auth") if server.get(key) and not (embedded and key == "auth")]
+    names = [f"SELFGRAPH_{key.upper()}" for key in keys if not _store_vars(server, [key])]
+    return [name for name in names if not os.environ.get(name)]
+
+
+def _merge_session(text: str | None, line: str | None, shown: str, drop: bool) -> str | None:
+    """Set or remove this install's SessionStart hook in a Claude Code settings file, keeping every other setting.
+
+    @param text (str | None): the file's text, or None when it does not exist.
+    @param line (str | None): the hook's command, or None to remove it.
+    @param shown (str): the file as shown to the user.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
+    """
+    try:
+        data = _json_object(text, shown)
+        hooks = data.get("hooks", {})
+        if not isinstance(hooks, dict):
+            raise ValidationError(f"cannot update {shown!r}: hooks is not an object")
+        groups = hooks.get("SessionStart", [])
+        if not isinstance(groups, list):
+            raise ValidationError(f"cannot update {shown!r}: hooks.SessionStart is not a list")
+    except ValidationError:
+        if line is None:
+            return text
+        raise
+    placed = line is None
+    kept = []
+    for group in groups:
+        inner = group.get("hooks") if isinstance(group, dict) else None
+        if not isinstance(inner, list):
+            kept.append(group)
+            continue
+        rest = []
+        for hook in inner:
+            command = hook.get("command") if isinstance(hook, dict) else None
+            if not isinstance(command, str) or not command.endswith(_SESSION_TAG):
+                rest.append(hook)
+            elif not placed:
+                rest.append({**hook, "command": line})
+                placed = True
+        if rest or not inner:
+            kept.append({**group, "hooks": rest})
+    if not placed:
+        kept.append({"hooks": [{"type": "command", "command": line}]})
+    if kept == groups:
+        return text
+    hooks = {**hooks, "SessionStart": kept} if kept else {k: v for k, v in hooks.items() if k != "SessionStart"}
+    new = {**data, "hooks": hooks} if hooks else {k: v for k, v in data.items() if k != "hooks"}
+    if drop and not new:
+        return None
+    return json.dumps(new, indent=2, ensure_ascii=False) + "\n"
 
 
 def _absolute_uri(settings: Mapping[str, str], cwd: Path) -> dict[str, str]:
@@ -874,6 +983,24 @@ def _dropped(old: str, new: str, key: str | None, shown: str, project: bool | No
     return [f"install drops {item} from the selfgraph entry in {shown!r}" for item in dict.fromkeys(items)]
 
 
+def _json_object(text: str | None, shown: str) -> dict[str, Any]:
+    """Parse a JSON config that must hold an object.
+
+    @param text (str | None): the file's text, or None when it does not exist.
+    @param shown (str): the file as shown to the user.
+    @return (dict[str, Any]): the object, empty when the file is missing or blank.
+    """
+    if not text or not text.strip():
+        return {}
+    try:
+        data = parse_json(text)
+    except ValidationError:
+        raise ValidationError(f"cannot update {shown!r}: not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ValidationError(f"cannot update {shown!r}: not a JSON object")
+    return data
+
+
 def _merge(
     text: str | None,
     key: str,
@@ -892,14 +1019,7 @@ def _merge(
     @param project (bool | None): a project config, which keeps only enabled and the variables _kept_env allows.
     @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
-    data: Any = {}
-    if text and text.strip():
-        try:
-            data = parse_json(text)
-        except ValidationError:
-            raise ValidationError(f"cannot update {shown!r}: not valid JSON") from None
-        if not isinstance(data, dict):
-            raise ValidationError(f"cannot update {shown!r}: not a JSON object")
+    data = _json_object(text, shown)
     servers = data.get(key)
     if servers is not None and not isinstance(servers, dict):
         raise ValidationError(f"cannot update {shown!r}: {key} is not an object")
@@ -1324,6 +1444,59 @@ def _agents(names: Sequence[str], user: bool, roots: Mapping[str, Path]) -> list
     return agents
 
 
+def _shared_graph(server: Mapping[str, str]) -> bool:
+    """Whether a user-level server opens one graph from every project, so indexing one project retires another's code.
+
+    @param server (Mapping[str, str]): the settings the server entry starts with.
+    @return (bool): False when each project has its own store file or local node, or its own namespace.
+    """
+    if server.get("namespace_from") == "worktree":
+        return False
+    kind = store_kind(GraphSettings(store=server.get("store") or None))
+    if server.get("uri") or os.environ.get("SELFGRAPH_URI") or kind not in ("hydradb", *_FILE_STORES):
+        return True
+    return kind == "kuzu" and os.path.exists(os.path.expanduser("~/.selfgraph/default.kuzu"))
+
+
+def _session_change(
+    name: str, root: Path, scope: str, cli: Sequence[str], server: Mapping[str, str], remove: bool, session_hook: bool
+) -> list[Change]:
+    """Plan the Claude Code settings file that holds the SessionStart hook, when --session-hook or --remove asks.
+
+    @param name (str): the agent.
+    @param root (Path): the folder of the scope install writes.
+    @param scope (str): project or user.
+    @param cli (Sequence[str]): the command that runs the CLI.
+    @param server (Mapping[str, str]): the settings the server entry starts with.
+    @param remove (bool): take the hook out instead of adding it.
+    @param session_hook (bool): whether --session-hook was passed.
+    @return (list[Change]): the change, or none when the agent or the flags leave the file alone.
+    """
+    if session_hook and name != "claude":
+        raise ValidationError(f"{name} has no session start hook; --session-hook works only for claude", field="agents")
+    if name != "claude" or not (session_hook or remove):
+        return []
+    if scope == "user" and not remove and _shared_graph(server):
+        raise ValidationError(
+            "--session-hook with --global would index every project into one graph, since the server opens the same "
+            "store everywhere; use a store that keeps one graph per project, such as sqlite without a uri, pass "
+            "--namespace-from worktree, or run install without --global",
+            field="session_hook",
+        )
+    if not remove and (names := _session_env(server)):
+        raise ValidationError(
+            f"the session hook cannot read {', '.join(names)}, which only the server entry sets, so it would not index "
+            "the server's graph; set the same in the environment Claude Code starts in, then run install there, or "
+            "leave out --session-hook",
+            field="session_hook",
+        )
+    path = root / _SESSION
+    shown = _SESSION if scope == "project" else f"~/{_SESSION}"
+    old = _read(path, shown)
+    new = _merge_session(old, None if remove else _session_line(cli, server), shown, not path.is_symlink())
+    return [Change(name, path, shown, new, new != old)] if new != old or session_hook else []
+
+
 def plan_install(
     names: Sequence[str],
     *,
@@ -1338,6 +1511,8 @@ def plan_install(
     tools: str | None = None,
     read_only: bool = False,
     force: bool = False,
+    session_hook: bool = False,
+    check: bool = False,
 ) -> list[Change]:
     """Work out every file install would write or remove, reading them all before anything is written.
 
@@ -1353,6 +1528,8 @@ def plan_install(
     @param tools (str | None): the tool profile to serve, or None to keep the entry's.
     @param read_only (bool): serve read-only; a user entry that already is stays read-only.
     @param force (bool): overwrite skill files edited since install wrote them.
+    @param session_hook (bool): also add a Claude Code SessionStart hook that indexes the project's code.
+    @param check (bool): only compare: keep the tool profile, keys, and env of a project entry too, and warn of nothing.
     @return (list[Change]): one change per file, in output order.
     """
     settings = _absolute_uri(settings, cwd) if user else settings
@@ -1367,6 +1544,7 @@ def plan_install(
             raise ValidationError(f"{name} has no user-level config; run install {name} without --global")
         scope = "project" if not user and "project" in agent.files else "user"
         project = scope == "project"
+        strict = project and not check
         if existing_only:
             old = _read(roots[scope] / agent.files[scope], agent.files[scope])
             if agent.key:
@@ -1406,7 +1584,7 @@ def plan_install(
             where = None
             kept: tuple[str, ...] = ()
             trust = None
-            mode: bool | None = None if project and not _trusted(path, old, agent.key) else project
+            mode: bool | None = None if strict and not _trusted(path, old, agent.key) else strict
             if rel == notes:
                 block = None if remove else f"{_NOTES_START}\n{_installed_skill(memory)[_MEMORY]}{_NOTES_END}\n"
                 head = _MDC_HEAD if rel.endswith(".mdc") else ""
@@ -1414,7 +1592,7 @@ def plan_install(
             elif rel != _SKILL:
                 if entry is not None:
                     previous = _previous_args(old, agent.key, shown)
-                    entry["args"] = [*args, *_profile_flags([] if project else previous, tools, read_only)]
+                    entry["args"] = [*args, *_profile_flags([] if strict else previous, tools, read_only)]
                 new = _merge_entry(old, agent.key, entry, shown, drop, mode)
                 moved = (
                     new is not None
@@ -1465,9 +1643,10 @@ def plan_install(
                         name, path, shown, new, changed, files, store, private, holds_secret, server, where, kept, trust
                     )
                 )
-    for warning in dropped:
+        changes += _session_change(name, roots[scope], scope, [command, *args[:-1]], started, remove, session_hook)
+    for warning in () if check else dropped:
         write_stderr(f"warning: {warning}")
-    if sqlite:
+    if sqlite and not check:
         write_stderr(f"note: {NO_NODE_LAUNCHER}")
     return changes
 
@@ -1483,6 +1662,72 @@ def installed_settings(changes: Sequence[Change]) -> list[tuple[dict[str, str], 
         cwd = entry_value(text, key, "cwd")
         found.append((entry_settings(text, key), cwd if isinstance(cwd, str) and cwd else None))
     return found
+
+
+def change_states(changes: Sequence[Change]) -> list[tuple[Change, str, str | None]]:
+    """Say how each file of a check compares with what install would write.
+
+    @param changes (Sequence[Change]): the changes plan_install worked out with check.
+    @return (list[tuple[Change, str, str | None]]): each change, its state (current, edited, outdated, or missing), and
+        for the last two the install command that previews the update.
+    """
+    rows = []
+    flags: list[str] = []
+    hooked = {c.agent for c in changes if c.shown.removeprefix("~/") == _SESSION}
+    for c in changes:
+        key = _AGENTS[c.agent].key
+        old = _read(c.path, c.shown) or ""
+        present = bool(old.strip())
+        if c.store is not None:
+            present = present and entry_value(old, key, "command") is not None
+            flags = _profile_flags(_previous_args(old, key, c.shown), None, False) if present else []
+        elif c.files is None:
+            present = (_SESSION_TAG if c.shown.removeprefix("~/") == _SESSION else _NOTES_START) in old
+        same = c.store is not None and key is not None and present and json.loads(old) == json.loads(c.text or "{}")
+        changed = c.changed and not same
+        state = ("outdated" if present else "missing") if changed else "edited" if c.kept else "current"
+        scope = ["--global"] if c.shown.startswith("~/") else []
+        hook = ["--session-hook"] if c.agent in hooked else []
+        fix = " ".join(["selfgraph install", c.agent, *scope, *map(shlex.quote, flags), *hook, "--dry-run"])
+        rows.append((c, state, fix if changed else None))
+    return rows
+
+
+def entry_states(project: Path, home: Path, command: str, args: Sequence[str]) -> list[tuple[str, str, str | None]]:
+    """Check each agent config that has a selfgraph entry, the project's and the user's, as rows of selfgraph doctor.
+
+    @param project (Path): the project folder.
+    @param home (Path): the user's home folder.
+    @param command (str): the command install would write.
+    @param args (Sequence[str]): its arguments.
+    @return (list[tuple[str, str, str | None]]): each row's status, its agent with the state of each file, and the fix,
+        the command that previews an update, or None when the files are current.
+    """
+    rows = []
+    for name, agent in _AGENTS.items():
+        for scope, root in (("project", project), ("user", home)):
+            file = agent.files.get(scope)
+            if file is None or (scope == "user" and home == project and file == agent.files.get("project")):
+                continue
+            shown, text = file if scope == "project" else f"~/{file}", None
+            try:
+                text = _read(root / file, shown)
+                if not text or not text.strip() or _merge_entry(text, agent.key, None, shown, True, False) == text:
+                    continue
+                plan = {"user": scope == "user", "remove": False, "command": command, "args": args, "settings": {}}
+                states = change_states(plan_install([name], **plan, cwd=project, home=home, check=True))
+                fix = next((fix for *_, fix in states if fix), None)
+                if not isinstance(entry_value(text, agent.key, "command"), str):
+                    if not any(key.lower().endswith("url") for key in _entry_names(text, agent.key)[0]):
+                        rows.append(("fail", f"{name}: the selfgraph entry in {shown!r} has no command", fix))
+                    continue
+            except ValidationError as exc:
+                status = "fail" if text is None or "selfgraph" in text else "warn"
+                rows.append((status, f"{name}: {exc}", f"correct {shown}, then run selfgraph doctor again"))
+                continue
+            files = ", ".join(f"{c.shown} {state}" for c, state, _ in states)
+            rows.append(("warn" if fix else "ok", f"{name}: {files}", fix))
+    return rows
 
 
 def _diff(change: Change) -> list[str]:
@@ -1696,11 +1941,12 @@ def _write_skill(folder: Path, files: Mapping[str, str], writes: Mapping[str, st
         (folder / _RECORD).write_bytes(record)
 
 
-def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
+def apply_changes(changes: Sequence[Change], *, dry_run: bool, diffs: bool | None = None) -> list[str]:
     """Write changed files, or print redacted unified diffs for a dry run.
 
     @param changes (Sequence[Change]): the planned changes.
     @param dry_run (bool): describe the changes without writing anything.
+    @param diffs (bool | None): print the diffs of the changed files, or None to print them only for a dry run.
     @return (list[str]): the output lines.
     """
     _check_writable(changes)
@@ -1714,7 +1960,7 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
         targets = [replace(c, path=c.path.parent / rel, shown=base + rel, text=text) for rel, text in writes.items()]
         for t in targets or ([] if c.kept else [c]):
             lines.append(f"{c.agent}: {verb} {t.shown}")
-            if dry_run and c.changed:
+            if (dry_run if diffs is None else diffs) and c.changed:
                 lines.extend(_diff(t))
         keep = "would keep" if dry_run else "kept"
         hint = "edited since install; pass --force to overwrite it"

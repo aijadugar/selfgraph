@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { copyGraph } from "../src/cli.js";
+import { copyGraph } from "../src/copyGraph.js";
 import { SelfGraph, SQLiteStore } from "../src/index.js";
 import { ImportReceipt, migrationReceipt, restoreRows, snapshotRows } from "../src/snapshot.js";
 import { tempDir } from "./helpers.js";

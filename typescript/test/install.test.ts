@@ -174,6 +174,130 @@ it("installs, repairs, and removes the skill directory", () => {
   expect(existsSync(target)).toBe(false);
 });
 
+it("adds the session hook in the background, keeps it on a rerun, and removes it alone", () => {
+  const where = dirs();
+  const path = join(where.project, ".claude/settings.json");
+  const other = { matcher: "startup", hooks: [{ type: "command", command: "echo hi" }] };
+  mkdirSync(dirname(path));
+  writeFileSync(path, JSON.stringify({ model: "x", hooks: { SessionStart: [other], Stop: [] } }));
+  const refused = install(where, ["cursor", "--session-hook"]);
+  expect(refused.code).toBe(2);
+  expect(refused.err.join("\n")).toContain("cursor has no session start hook");
+  const before = readFileSync(path, "utf8");
+  const preview = install(where, ["claude", "--session-hook", "--dry-run"]);
+  expect(preview.code).toBe(0);
+  expect(readFileSync(path, "utf8")).toBe(before);
+  expect(preview.out).toContain("+++ b/.claude/settings.json");
+  expect(install(where, ["claude", "--session-hook"]).code).toBe(0);
+  const data = json(path) as { model: string; hooks: { SessionStart: Array<{ hooks: Array<{ command: string }> }> } };
+  expect(data.model).toBe("x");
+  expect(Object.keys(data.hooks)).toEqual(["SessionStart", "Stop"]);
+  expect(data.hooks.SessionStart[0]).toEqual(other);
+  const command = data.hooks.SessionStart[1]!.hooks[0]!.command;
+  expect(command).toContain(' 2>&1; cd "${CLAUDE_PROJECT_DIR:-.}" && ');
+  expect(command).toContain(" SELFGRAPH_START_LOCAL=1 ");
+  expect(command.endsWith(" code index .) </dev/null >/dev/null 2>&1 & # selfgraph session hook")).toBe(true);
+  if (process.platform !== "win32") {
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: join(where.project, "missing") };
+    expect(spawnSync("sh", ["-c", command], { env, timeout: 10_000 }).status).toBe(0);
+  }
+  expect(install(where, ["claude", "--session-hook"]).out).toContain("claude: unchanged .claude/settings.json");
+  const current = install(where, ["claude", "--session-hook", "--check"]);
+  expect(current.code).toBe(0);
+  expect(current.out).toContain("claude: current .claude/settings.json");
+  const installed = readFileSync(path, "utf8");
+  for (const [text, state] of [
+    [installed.replace("code index .", "code index old ."), "outdated"],
+    ["{}", "missing"],
+  ] as const) {
+    writeFileSync(path, text);
+    const stale = install(where, ["claude", "--session-hook", "--check"]);
+    expect(stale.code).toBe(1);
+    expect(stale.out).toContain(`claude: ${state} .claude/settings.json`);
+    expect(stale.out).toContain("next: selfgraph install claude --session-hook --dry-run");
+    expect(readFileSync(path, "utf8")).toBe(text);
+  }
+  writeFileSync(path, installed);
+  expect(install(where, ["claude", "--remove"]).code).toBe(0);
+  expect(json(path)).toEqual({ model: "x", hooks: { SessionStart: [other], Stop: [] } });
+});
+
+it.skipIf(process.platform === "win32" || process.getBuiltinModule?.("node:sqlite") === undefined)(
+  "the session hook indexes the project, and hooks whose command is no text stay",
+  async () => {
+    const where = dirs();
+    const path = join(where.project, ".claude/settings.json");
+    writeFileSync(join(where.project, "app.py"), "def ship():\n    pass\n");
+    mkdirSync(dirname(path));
+    const odd = { hooks: [{ type: "command", command: ["x", "# selfgraph session hook"] }] };
+    writeFileSync(path, JSON.stringify({ hooks: { SessionStart: [odd] } }));
+    expect(install(where, ["claude", "--store", "sqlite", "--session-hook"]).code).toBe(0);
+    const [first, added] = (json(path) as { hooks: { SessionStart: Array<{ hooks: Array<{ command: string }> }> } })
+      .hooks.SessionStart;
+    expect(first).toEqual(odd);
+    const env = { ...process.env, ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home };
+    const ran = spawnSync("sh", ["-c", added!.hooks[0]!.command], {
+      env: { ...env, CLAUDE_PROJECT_DIR: where.project },
+      timeout: 10_000,
+    });
+    expect(ran.status).toBe(0);
+    await vi.waitFor(
+      () => {
+        const listed = cli(where, ["--store", "sqlite", "entity", "list", "--type", "Function"]);
+        expect((listed.out as { items: Array<{ id: string }> }).items.map((e) => e.id)).toEqual([
+          "function:app.py:ship",
+        ]);
+      },
+      { timeout: 60_000, interval: 300 },
+    );
+    const missing = added!.hooks[0]!.command.replace(" code index .", " code index nowhere");
+    expect(spawnSync("sh", ["-c", missing], { env: { ...env, CLAUDE_PROJECT_DIR: where.project } }).status).toBe(0);
+    const log = join(where.home, ".selfgraph/session-hook.log");
+    await vi.waitFor(() => expect(readFileSync(log, "utf8")).toContain("nowhere"), { timeout: 20_000, interval: 200 });
+  },
+  90_000,
+);
+
+it("refuses a session hook for a login only the server entry holds", () => {
+  const where = dirs();
+  const path = join(where.home, ".claude/settings.json");
+  const uri = (address: string) => ["--store", "neo4j", "--uri", address, "--namespace-from", "worktree"];
+  const hook = (args: string[], env: Record<string, string> = {}) => {
+    const res = cli(where, ["install", "claude", "--global", "--session-hook", ...args], env);
+    expect([existsSync(path), res.err.includes("private-pw")]).toEqual([res.code === 0, false]);
+    return res.code ? / cannot read (.*?), which only/.exec(res.err)?.[1] : "";
+  };
+  const login = ["--auth", "neo4j:private-pw"];
+  expect(hook([...uri("bolt://db:7687"), ...login])).toBe("SELFGRAPH_AUTH");
+  expect(hook(uri("bolt://u:private-pw@db:7687"))).toBe("SELFGRAPH_URI");
+  expect(hook(["--store", "sqlite", "--namespace", "${TEAM}"])).toBe("SELFGRAPH_NAMESPACE");
+  expect(install(where, ["claude", "--global", ...uri("bolt://db:7687"), ...login]).code).toBe(0);
+  expect(hook([])).toBe("SELFGRAPH_AUTH");
+  expect(hook([], { SELFGRAPH_AUTH: "neo4j:private-pw" })).toBe("");
+  const text = readFileSync(path, "utf8");
+  expect([text.includes("private-pw"), text.includes("SELFGRAPH_STORE=neo4j")]).toEqual([false, true]);
+});
+
+it("refuses a global session hook for a graph every project shares", () => {
+  const where = dirs();
+  const path = join(where.home, ".claude/settings.json");
+  const run = (...args: string[]) => {
+    const res = install(where, ["claude", "--global", "--session-hook", ...args]);
+    expect(existsSync(path)).toBe(res.code === 0);
+    if (res.code) expect(res.err[0]).toContain("would index every project into one graph");
+    else expect(install(where, ["claude", "--global", "--remove"]).code).toBe(0);
+    return res.code;
+  };
+  expect(run("--store", "sqlite", "--uri", "g.sqlite")).toBe(2);
+  expect(run("--store", "neo4j", "--uri", "bolt://db:7687")).toBe(2);
+  expect(run("--store", "neo4j", "--uri", "bolt://db:7687", "--namespace-from", "worktree")).toBe(0);
+  expect(run("--store", "sqlite")).toBe(0);
+  expect(run("--store", "kuzu")).toBe(0);
+  mkdirSync(join(where.home, ".selfgraph"), { recursive: true });
+  writeFileSync(join(where.home, ".selfgraph/default.kuzu"), "");
+  expect(run("--store", "kuzu")).toBe(2);
+});
+
 it("keeps skill files edited since install unless forced", () => {
   const where = dirs();
   const rel = ".claude/skills/selfgraph/references/memory.md";
@@ -334,6 +458,8 @@ it("enables the LLM with a key reference and preserves it on rerun", () => {
   const result = runCli(argv, { cwd: where.project, env });
   expect(result.code).toBe(0);
   expect(result.out).toContain("+++ b/.cursor/mcp.json");
+  expect(result.out).toContain("cursor: wrote .cursor/mcp.json");
+  expect(result.out).not.toContain("would");
   expect(result.out).not.toContain("private-key");
   const saved = JSON.parse(readFileSync(join(where.project, ".cursor/mcp.json"), "utf8")).mcpServers.selfgraph;
   expect(saved.env).toEqual({
@@ -639,6 +765,100 @@ function snapshot(...roots: string[]): Record<string, string> {
 const json = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 
 beforeAll(buildCli);
+
+it("reports each file with --check and writes nothing", () => {
+  const where = dirs();
+  const missing = install(where, ["claude", "--check"]);
+  expect([missing.code, missing.out[0]]).toEqual([1, "claude: missing .mcp.json"]);
+  expect(existsSync(join(where.project, ".mcp.json"))).toBe(false);
+  expect(install(where, ["claude", "--store", "sqlite", "--tools", "write"]).code).toBe(0);
+  const path = join(where.project, ".mcp.json");
+  const data = JSON.parse(readFileSync(path, "utf8"));
+  data.mcpServers.selfgraph.env.MY_KEY = "kept";
+  writeFileSync(path, JSON.stringify(data));
+  const current = install(where, ["claude", "--check"]);
+  expect([current.code, current.err]).toEqual([0, [""]]);
+  expect(current.out.every((line) => line.startsWith("claude: current "))).toBe(true);
+  data.mcpServers.selfgraph.command = "old-selfgraph";
+  writeFileSync(path, JSON.stringify(data));
+  const before = snapshot(where.project, where.home);
+  const old = install(where, ["claude", "--check"]);
+  expect([old.code, old.out[0]]).toEqual([1, "claude: outdated .mcp.json"]);
+  expect(old.out.at(-1)).toBe("next: selfgraph install claude --tools write --dry-run");
+  expect(snapshot(where.project, where.home)).toEqual(before);
+  unlinkSync(join(serverFolder(where.home), "node_modules", "@modelcontextprotocol/sdk", "package.json"));
+  data.mcpServers.selfgraph.command = where.server.command;
+  writeFileSync(path, JSON.stringify(data));
+  const packages = install(where, ["claude", "--check"]).out;
+  expect(packages).toContain("claude: missing ~/.selfgraph/mcp packages");
+  expect(packages.at(-1)).toMatch(/^next: npm install --prefix .*@modelcontextprotocol\/sdk/);
+  expect(install(where, ["claude", "--check", "--remove"]).code).toBe(2);
+});
+
+/** Run doctor in a project folder. @return (object): the exit code, the rows, and the last row of each name. */
+function doctorIn(where: Where, args: string[]) {
+  const env = { ...NO_SETTINGS, HOME: where.home, USERPROFILE: where.home };
+  const res = runCli(["doctor", ...args], { cwd: where.project, env });
+  const rows = (res.out as { checks: Array<Record<"name" | "status" | "detail", string>> }).checks;
+  return { code: res.code, rows, checks: Object.fromEntries(rows.map((row) => [row.name, row])) };
+}
+
+const SQLITE = process.getBuiltinModule?.("node:sqlite");
+
+it.skipIf(SQLITE)("fails doctor when this Node cannot open the store and the file does not exist", () => {
+  const { code, checks } = doctorIn(dirs(), ["--store", "sqlite", "--uri", "g.sqlite"]);
+  expect(code).toBe(1);
+  expect(checks.store).toMatchObject({ status: "fail", detail: expect.stringContaining("missing_package") });
+});
+
+it.skipIf(!SQLITE)("checks the settings, store, and agent entries with doctor and writes nothing", () => {
+  const where = dirs();
+  const doctor = (args: string[]) => doctorIn(where, args);
+  const store = ["--store", "sqlite", "--uri", "g.sqlite"];
+  const fresh = doctor(store);
+  expect([fresh.code, fresh.checks.store!.status]).toEqual([0, "warn"]);
+  expect(doctor([]).checks.store).toMatchObject({ status: "warn", detail: expect.stringContaining("not set up yet") });
+  expect(doctor(["--no-start-local"]).checks.store!.status).toBe("fail");
+  expect(snapshot(where.project, where.home)).toEqual({});
+  expect(existsSync(join(where.home, ".selfgraph", "projects"))).toBe(false);
+  runCli(["init", ...store], { cwd: where.project, env: { ...NO_SETTINGS, HOME: where.home } });
+  expect(install(where, ["claude", ...store]).code).toBe(0);
+  const ready = doctor(store);
+  expect(ready.code).toBe(0);
+  for (const name of ["settings", "store", "writable", "agents"]) expect(ready.checks[name]!.status).toBe("ok");
+  unlinkSync(join(where.project, "CLAUDE.md"));
+  writeFileSync(join(where.project, "bad.sqlite"), "not a database, only text that is long enough to be read as one");
+  const bad = doctor(["--store", "sqlite", "--uri", "bad.sqlite"]);
+  expect([bad.code, bad.checks.store!.status]).toEqual([1, "fail"]);
+  expect(bad.checks.agents).toMatchObject({ status: "warn", fix: "selfgraph install claude --dry-run" });
+  const invalid = doctor([...store, "--llm-timeout", "never"]);
+  expect([invalid.code, invalid.checks.settings!.status, invalid.checks.store]).toEqual([1, "fail", undefined]);
+});
+
+it("names a config that does not parse or has no command, and an unreadable store folder, with doctor", () => {
+  const where = dirs();
+  writeFileSync(join(where.project, ".mcp.json"), '{"mcpServers": {"selfgraph": {"command": oops}}}');
+  for (const folder of [".codex", ".cursor"]) mkdirSync(join(where.home, folder));
+  writeFileSync(join(where.home, ".codex/config.toml"), '[mcp_servers.selfgraph]\nargs = ["mcp"]\n');
+  writeFileSync(join(where.home, ".cursor/mcp.json"), '{"mcpServers": {"selfgraph": {"url": "http://h/mcp"}}}');
+  mkdirSync(join(where.project, "shut"), { mode: 0o000 });
+  const { rows } = doctorIn(where, ["--store", "sqlite", "--uri", "shut/g.sqlite"]);
+  chmodSync(join(where.project, "shut"), 0o700);
+  expect(rows.filter((row) => row.status === "fail").map((row) => row.detail)).toEqual([
+    expect.stringContaining("cannot read"),
+    "claude: cannot update '.mcp.json': not valid JSON",
+    "codex: the selfgraph entry in '~/.codex/config.toml' has no command",
+  ]);
+});
+
+it("only warns about a config with comments and no selfgraph entry, with doctor", () => {
+  const where = dirs();
+  mkdirSync(join(where.project, ".vscode"));
+  writeFileSync(join(where.project, ".vscode/mcp.json"), '{\n  // our servers\n  "servers": {}\n}\n');
+  const { code, rows } = doctorIn(where, ["--store", "kuzu", "--uri", "g.kuzu"]);
+  const found = rows.filter((row) => row.detail.includes("vscode")).map((row) => [row.status, row.detail]);
+  expect([code, found]).toEqual([0, [["warn", "vscode: cannot update '.vscode/mcp.json': not valid JSON"]]]);
+});
 
 it("warns for HydraDB without a token", () => {
   const where = dirs();
@@ -1396,6 +1616,17 @@ describe("selfgraph install", () => {
       expect(readFileSync(path, "utf8")).toBe(`${mine}\nMore rules.\n`);
     });
   }
+
+  it("tells the agent to check the extraction tier before the first save", () => {
+    for (const tools of ["core", "write"]) {
+      const where = dirs();
+      expect(install(where, ["codex", "--tools", tools]).code).toBe(0);
+      const block = readFileSync(join(where.project, "AGENTS.md"), "utf8");
+      expect(block).toContain("Call `check_readiness` at the start of a task");
+      expect(block).toContain("on every save, from the first one");
+      expect(block).not.toContain("When a reply's");
+    }
+  });
 
   it("puts the Claude Code memory block in CLAUDE.md", () => {
     const where = dirs();

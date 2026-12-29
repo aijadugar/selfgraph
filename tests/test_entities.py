@@ -385,6 +385,13 @@ def test_aliases_are_trimmed_and_an_alias_equal_to_the_name_is_dropped():
     assert run(g.entities.update(ent.id, aliases=[" More "], remove_aliases=[" Other "])).aliases == ["Annié", "More"]
 
 
+def test_aliases_that_differ_only_in_case_are_kept_once_preferring_a_capital():
+    g = fresh_graph("ent")
+    assert run(g.entities.create("Bob", "Person", aliases=["ZZ", "zz", "Zz"])).aliases == ["ZZ"]
+    assert run(g.entities.create("Ann", "Person", aliases=["zz", "Zz", "ZZ", "yy"])).aliases == ["Zz", "yy"]
+    assert run(g.entities.update("person:ann", aliases=["YY"])).aliases == ["Zz", "YY"]
+
+
 @pytest.mark.parametrize("kind", ["entities", "relations", "preferences", "decisions"])
 def test_iterate_survives_deletes_between_pages(kind):
     g = fresh_graph("ent")

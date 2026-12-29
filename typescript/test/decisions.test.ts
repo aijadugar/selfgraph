@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { ids, NotFoundError, ValidationError } from "../src/index.js";
 import { L_ENTITY, L_STEP, L_TRACE } from "../src/labels.js";
-import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "step-ids");
@@ -239,6 +239,22 @@ function suite(spec: StoreSpec): void {
     const want = Array.from({ length: 400 }, (_, k) => k);
     expect(traces.map((t) => t.steps.map((s) => s.order))).toEqual([want, want, want]);
   });
+  it("writes a decision in as many store calls with many steps", async () => {
+    const counts: number[] = [];
+    for (const size of [4, 16]) {
+      const g = open();
+      await g.entities.create("Ann", "Person");
+      await g.entities.create("Bob", "Person");
+      const steps = Array.from({ length: size }, (_, i) => `relation:l${size - i}`);
+      const ends = { from_entity: "person:ann", type: "KNOWS", to_entity: "person:bob" };
+      await g.insert.facts({ relations: steps.map((id) => ({ id, ...ends })) });
+      const decisions = [{ id: "decision:d", title: "D", steps }];
+      counts.push((await storeCalls(g, () => g.insert.facts({ decisions }))).length);
+      expect((await g.decisions.get("decision:d"))!.steps.map((step) => step.relation_id)).toEqual(steps);
+    }
+    expect(counts[0]).toBe(counts[1]);
+  });
+
   it.each(["relation", "preference", "decision", "profile"] as const)(
     "addresses an inserted %s using id helpers with noncanonical references",
     async (kind) => {
@@ -300,6 +316,7 @@ function suite(spec: StoreSpec): void {
     });
   }
 }
+
 await forEachStore("decision step ids", suite);
 
 it("round trips internal step ids", () => {

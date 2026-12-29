@@ -41,8 +41,10 @@ export const OPERATIONS = new Set([
   "check_citations",
   "code.change_impact",
   "code.commits",
+  "code.endpoints",
   "code.impact",
   "code.index",
+  "code.unused",
   "decisions.correct",
   "decisions.create",
   "decisions.delete",
@@ -51,12 +53,14 @@ export const OPERATIONS = new Set([
   "decisions.update",
   "diff",
   "drop_namespace",
+  "entities.count",
   "entities.create",
   "entities.delete",
   "entities.delete_many",
   "entities.evidence",
   "entities.find",
   "entities.get",
+  "entities.get_many",
   "entities.list",
   "entities.merge",
   "entities.merges",
@@ -92,6 +96,7 @@ export const OPERATIONS = new Set([
   "readiness",
   "relations.certify",
   "relations.correct",
+  "relations.count",
   "relations.create",
   "relations.delete",
   "relations.delete_many",
@@ -571,4 +576,4 @@ export function usageReporter(
   return destination === null ? null : new UsageReporter(destination);
 }
 
-export const telemetryOwners = new WeakMap<object, { telemetry: UsageReporter | null; finishes_incomplete: boolean }>();
+export const telemetryOwners = new WeakMap<object, { telemetry: UsageReporter | null; adds_only: boolean }>();

@@ -327,6 +327,20 @@ def test_format_characters_inside_a_name_do_not_split_it():
     assert ids.entity_id("Comp\u200bany\u3164", "Acme Inc") == "company:acme"
 
 
+def test_a_tatweel_does_not_split_a_name():
+    assert ids.entity_id("Person", "محـمد") == ids.entity_id("Person", "محمد") == "person:محمد"
+    assert ids.entity_id("Person", "\u0640") == "person:\u0640"
+
+
+def test_a_space_between_han_or_kana_does_not_split_a_name():
+    assert {ids.entity_id("Person", name) for name in ("山田太郎", "山田 太郎", "山田\u3000太郎")} == {
+        "person:山田太郎"
+    }
+    assert ids.entity_id("Person", "ﾔﾏﾀﾞ ﾀﾛｳ") == "person:ヤマダタロウ"
+    assert ids.entity_id("Person", "김 철수") == "person:김-철수"
+    assert ids.entity_id("Person", "Li 山田") == "person:li-山田"
+
+
 def test_a_name_made_only_of_format_characters_is_empty():
     for name in ("\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b", "\u3164"):
         with pytest.raises(ValidationError, match="entity name cannot be empty"):

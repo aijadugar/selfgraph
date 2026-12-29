@@ -21,13 +21,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { peerDependencies } from "../package.json";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
 import { moduleUrl } from "./internal/optional.js";
-import { isPlainObject, pyRepr, shellQuote } from "./internal/py.js";
+import { isPlainObject, pyJsonDumps, pyRepr, shellQuote } from "./internal/py.js";
 import { type LLMArg, llmConfig, llmPackages } from "./llm/index.js";
 import { checkLlmTasks } from "./llm/tasks.js";
 import {
@@ -49,12 +51,15 @@ import { canStartNode } from "./stores/localHydradb.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
+const SESSION = ".claude/settings.json";
+const SESSION_TAG = "# selfgraph session hook";
 const MEMORY = "references/memory.md";
 const READ_ONLY_MEMORY = "references/memory-read-only.md";
 const WRITE_MEMORY = "references/memory-write.md";
 const RECORD = ".selfgraph-install.json";
 const READINESS = "scripts/readiness.sh";
 export const ENTRY_SETTINGS = ["store", "uri", "database", "tenant", "sub_tenant", "namespace", "namespace_from"];
+const SESSION_SETTINGS = [...ENTRY_SETTINGS, "start_local"];
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
 export const NO_NODE_LAUNCHER =
@@ -87,6 +92,8 @@ const PROJECT_ENV = new Set(
     "LLM_TIMEOUT",
     "LLM_CONCURRENCY",
     "LLM_MAX_TOKENS",
+    "LLM_MAX_RETRIES",
+    "LLM_REQUESTS_PER_MINUTE",
     "SQLITE_BUSY_TIMEOUT",
     "OUTPUT",
     "MAINTENANCE_EVERY",
@@ -164,6 +171,9 @@ export const HYDRADB_INSTALL_WARNING =
 const NPX = "npx";
 const MCP_PACKAGE = "@modelcontextprotocol/sdk";
 const PLATFORM_PACKAGES = ["darwin", "win32"].includes(process.platform) ? ["koffi"] : [];
+export const MISSING_CODE_GRAMMAR =
+  "--session-hook runs code index, and the CLI that runs it has no code grammar installed; " +
+  "npm install web-tree-sitter and the grammar packages of your languages beside it, then run install again";
 export const SERVER_PACKAGES = [
   `${PACKAGE}@${version}`,
   `${MCP_PACKAGE}@${peerDependencies[MCP_PACKAGE].match(/\d+/)![0]}`,
@@ -354,13 +364,166 @@ function installedSkill(memory: string = MEMORY, server: Record<string, string> 
  *   left out.
  */
 function readinessScript(text: string, server: Record<string, string>): string {
-  const exports = ENTRY_SETTINGS.filter(
-    (key) => server[key] && !server[key].includes("${") && secretOf({ [key]: server[key] }) === undefined,
-  )
-    .map((key) => `export SELFGRAPH_${key.toUpperCase()}=${shellQuote(server[key]!)}\n`)
+  const exports = storeVars(server, ENTRY_SETTINGS)
+    .map((pair) => `export ${pair}\n`)
     .join("");
   const end = text.indexOf("\n");
   return end < 0 ? `${text}\n${exports}` : `${text.slice(0, end + 1)}${exports}${text.slice(end + 1)}`;
+}
+
+/**
+ * The server entry's store settings as shell assignments, leaving out a ${VAR} reference or a credential.
+ *
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @param keys (string[]): the settings to assign, such as store.
+ * @return (string[]): one SELFGRAPH_*=value assignment per setting, the value quoted for sh.
+ */
+function storeVars(server: Record<string, string>, keys: string[]): string[] {
+  return keys
+    .filter((key) => server[key] && !server[key].includes("${") && secretOf({ [key]: server[key] }) === undefined)
+    .map((key) => `SELFGRAPH_${key.toUpperCase()}=${shellQuote(server[key]!)}`);
+}
+
+/**
+ * The command a Claude Code SessionStart hook runs to index the project again in the background, never failing, with
+ * its output in ~/.selfgraph/session-hook.log.
+ *
+ * @param cli (string[]): the command that runs the CLI.
+ * @param server (Record<string, string>): the settings the server entry starts with, so the index opens the same store.
+ * @return (string): the command, ending in the tag that marks it as this install's.
+ */
+function sessionLine(cli: string[], server: Record<string, string>): string {
+  const run = [...storeVars(server, SESSION_SETTINGS), ...[...cli, "code", "index", "."].map(shellQuote)].join(" ");
+  const log = "mkdir -p ~/.selfgraph; exec >~/.selfgraph/session-hook.log 2>&1";
+  return `(${log}; cd "\${CLAUDE_PROJECT_DIR:-.}" && ${run}) </dev/null >/dev/null 2>&1 & ${SESSION_TAG}`;
+}
+
+/**
+ * Name the variables the session hook needs from its environment and does not find there now.
+ *
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @return (string[]): the variable of each setting the hook cannot hold, a credential or a ${VAR} reference.
+ */
+function sessionEnv(server: Record<string, string>): string[] {
+  const embedded = FILE_STORES.includes((server.store || "hydradb").toLowerCase());
+  return [...SESSION_SETTINGS, "auth"]
+    .filter((key) => server[key] && !(embedded && key === "auth") && !storeVars(server, [key]).length)
+    .map((key) => `SELFGRAPH_${key.toUpperCase()}`)
+    .filter((name) => !process.env[name]);
+}
+
+/**
+ * Set or remove this install's SessionStart hook in a Claude Code settings file, keeping every other setting.
+ *
+ * @param text (string | null): the file's text, or null when it does not exist.
+ * @param line (string | null): the hook's command, or null to remove it.
+ * @param shown (string): the file as shown to the user.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
+ */
+function mergeSession(text: string | null, line: string | null, shown: string, drop: boolean): string | null {
+  let data: Record<string, unknown>;
+  let hooks: Record<string, unknown>;
+  let groups: unknown[];
+  try {
+    data = jsonObject(text, shown);
+    const found = Object.hasOwn(data, "hooks") ? data.hooks : {};
+    if (!isPlainObject(found)) throw new ValidationError(`cannot update ${pyRepr(shown)}: hooks is not an object`);
+    const listed = Object.hasOwn(found, "SessionStart") ? found.SessionStart : [];
+    if (!Array.isArray(listed))
+      throw new ValidationError(`cannot update ${pyRepr(shown)}: hooks.SessionStart is not a list`);
+    [hooks, groups] = [found, listed];
+  } catch (error) {
+    if (line === null && error instanceof ValidationError) return text;
+    throw error;
+  }
+  let placed = line === null;
+  const kept: unknown[] = [];
+  for (const group of groups) {
+    const inner = isPlainObject(group) ? group.hooks : undefined;
+    if (!isPlainObject(group) || !Array.isArray(inner)) {
+      kept.push(group);
+      continue;
+    }
+    const rest: unknown[] = [];
+    for (const hook of inner) {
+      const command = isPlainObject(hook) ? hook.command : undefined;
+      if (!isPlainObject(hook) || typeof command !== "string" || !command.endsWith(SESSION_TAG)) rest.push(hook);
+      else if (!placed) {
+        rest.push({ ...hook, command: line });
+        placed = true;
+      }
+    }
+    if (rest.length || !inner.length) kept.push({ ...group, hooks: rest });
+  }
+  if (!placed) kept.push({ hooks: [{ type: "command", command: line }] });
+  if (isDeepStrictEqual(kept, groups)) return text;
+  const { SessionStart: _, ...others } = hooks;
+  const after = kept.length ? { ...hooks, SessionStart: kept } : others;
+  const { hooks: __, ...rest } = data;
+  const updated = Object.keys(after).length ? { ...data, hooks: after } : rest;
+  if (drop && !Object.keys(updated).length) return null;
+  return `${JSON.stringify(updated, null, 2)}\n`;
+}
+
+/**
+ * Whether a user-level server opens one graph from every project, so indexing one project retires another's code.
+ *
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @return (boolean): false when each project has its own store file or local node, or its own namespace.
+ */
+function sharedGraph(server: Record<string, string>): boolean {
+  if (server.namespace_from === "worktree") return false;
+  const kind = (server.store || "hydradb").toLowerCase();
+  if (server.uri || process.env.SELFGRAPH_URI || !["hydradb", ...FILE_STORES].includes(kind)) return true;
+  return kind === "kuzu" && existsSync(join(homedir(), ".selfgraph", "default.kuzu"));
+}
+
+/**
+ * Plan the Claude Code settings file that holds the SessionStart hook, when --session-hook or --remove asks.
+ *
+ * @param name (string): the agent.
+ * @param root (string): the folder of the scope install writes.
+ * @param scope (Scope): project or user.
+ * @param cli (string[] | null | undefined): the command that runs the CLI, or nothing when --session-hook was not passed.
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @param remove (boolean): take the hook out instead of adding it.
+ * @return (Change[]): the change, or none when the agent or the flags leave the file alone.
+ */
+function sessionChange(
+  name: string,
+  root: string,
+  scope: Scope,
+  cli: string[] | null | undefined,
+  server: Record<string, string>,
+  remove: boolean,
+): Change[] {
+  if (cli && name !== "claude")
+    throw new ValidationError(`${name} has no session start hook; --session-hook works only for claude`, {
+      field: "agents",
+    });
+  if (name !== "claude" || !(cli || remove)) return [];
+  if (scope === "user" && !remove && sharedGraph(server))
+    throw new ValidationError(
+      "--session-hook with --global would index every project into one graph, since the server opens the same " +
+        "store everywhere; use a store that keeps one graph per project, such as sqlite without a uri, pass " +
+        "--namespace-from worktree, or run install without --global",
+      { field: "session_hook" },
+    );
+  const names = remove ? [] : sessionEnv(server);
+  if (names.length)
+    throw new ValidationError(
+      `the session hook cannot read ${names.join(", ")}, which only the server entry sets, so it would not index ` +
+        "the server's graph; set the same in the environment Claude Code starts in, then run install there, or " +
+        "leave out --session-hook",
+      { field: "session_hook" },
+    );
+  const path = join(root, SESSION);
+  const shown = scope === "project" ? SESSION : `~/${SESSION}`;
+  const old = read(path, shown);
+  const drop = !lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink();
+  const text = mergeSession(old, cli && !remove ? sessionLine(cli, server) : null, shown, drop);
+  return text !== old || cli ? [{ agent: name, path, shown, text, changed: text !== old }] : [];
 }
 
 /**
@@ -718,6 +881,25 @@ function dropped(old: string, text: string, key: string | null, shown: string, p
 }
 
 /**
+ * Parse a JSON config that must hold an object.
+ *
+ * @param text (string | null): the file's text, or null when it does not exist.
+ * @param shown (string): the file as shown to the user.
+ * @return (Record<string, unknown>): the object, empty when the file is missing or blank.
+ */
+function jsonObject(text: string | null, shown: string): Record<string, unknown> {
+  if (!text?.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = parseJson(text, "");
+  } catch {
+    throw new ValidationError(`cannot update ${pyRepr(shown)}: not valid JSON`);
+  }
+  if (!isPlainObject(parsed)) throw new ValidationError(`cannot update ${pyRepr(shown)}: not a JSON object`);
+  return parsed;
+}
+
+/**
  * Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
  *
  * @param text (string | null): the file's text, or null when it does not exist.
@@ -736,17 +918,7 @@ function merge(
   drop = true,
   project: boolean | null = false,
 ): string | null {
-  let data: Record<string, unknown> = {};
-  if (text?.trim()) {
-    let parsed: unknown;
-    try {
-      parsed = parseJson(text, "");
-    } catch {
-      throw new ValidationError(`cannot update ${pyRepr(shown)}: not valid JSON`);
-    }
-    if (!isPlainObject(parsed)) throw new ValidationError(`cannot update ${pyRepr(shown)}: not a JSON object`);
-    data = parsed;
-  }
+  const data = jsonObject(text, shown);
   const servers = data[key] ?? null;
   if (servers !== null && !isPlainObject(servers))
     throw new ValidationError(`cannot update ${pyRepr(shown)}: ${key} is not an object`);
@@ -1151,10 +1323,24 @@ function pickAgents(names: string[], user: boolean, roots: Record<Scope, string>
 }
 
 /**
+ * Whether install would change a file, or any skill file it does not keep.
+ *
+ * @param c (Change): the change, whose changed is not worked out yet.
+ * @param old (string | null): the file's text, or null when it does not exist.
+ * @return (boolean): true when it would.
+ */
+function wouldChange(c: Omit<Change, "changed">, old: string | null): boolean {
+  if (!c.files || !Object.keys(c.files).length) return c.text !== old;
+  return Object.entries(c.files).some(
+    ([rel, value]) => !c.kept?.includes(rel) && differs(join(dirname(c.path), rel), value, c.shown),
+  );
+}
+
+/**
  * Work out every file install would write or remove, reading them all before anything is written.
  *
  * @param names (string[]): the agents named on the command line; none means every detected one.
- * @param options ({ user: boolean; remove: boolean; command: string; args: string[]; settings: Record<string, string>; cwd: string; home: string; force?: boolean }): the scope, whether to remove, the server command, the settings given as flags (written to the env as SELFGRAPH_*), the project and home folders, and whether to overwrite skill files edited since install wrote them.
+ * @param options ({ user: boolean; remove: boolean; command: string; args: string[]; settings: Record<string, string>; cwd: string; home: string; force?: boolean; sessionHook?: string[] | null; check?: boolean }): the scope, whether to remove, the server command, the settings given as flags (written to the env as SELFGRAPH_*), the project and home folders, whether to overwrite skill files edited since install wrote them, and the command the Claude Code session hook indexes the project with, when asked for, and whether to only compare, which keeps the tool profile, keys, and env of a project entry too and warns of nothing.
  * @return (Change[]): one change per file, in output order.
  */
 export function planInstall(
@@ -1171,6 +1357,8 @@ export function planInstall(
     tools?: string | null;
     readOnly?: boolean;
     force?: boolean;
+    sessionHook?: string[] | null;
+    check?: boolean;
   },
 ): Change[] {
   const given = absoluteUri(options.settings, options.cwd, options.user);
@@ -1186,6 +1374,7 @@ export function planInstall(
       throw new ValidationError(`${name} has no user-level config; run install ${name} without --global`);
     const scope: Scope = !options.user && agent.files.project ? "project" : "user";
     const project = scope === "project";
+    const strict = project && !options.check;
     if (options.existingOnly) {
       const old = read(join(roots[scope], agent.files[scope]!), agent.files[scope]!);
       let present: boolean;
@@ -1231,7 +1420,7 @@ export function planInstall(
       let packages: string[] | undefined;
       let trust: Change["trust"];
       const trustFile = join(options.home, ...TRUST);
-      const mode = entryMode(project, trustFile, path, old, agent.key);
+      const mode = entryMode(strict, trustFile, path, old, agent.key);
       if (rel === notes) {
         const block = options.remove ? null : `${NOTES_START}\n${installedSkill(memory)[MEMORY]}${NOTES_END}\n`;
         const head = rel.endsWith(".mdc") ? MDC_HEAD : "";
@@ -1245,7 +1434,7 @@ export function planInstall(
         if (entry)
           entry.args = [
             ...options.args,
-            ...profileFlags(project ? [] : previous, options.tools ?? null, options.readOnly === true),
+            ...profileFlags(strict ? [] : previous, options.tools ?? null, options.readOnly === true),
           ];
         text = write(entry);
         if (entry && text !== null)
@@ -1255,7 +1444,7 @@ export function planInstall(
         if (entry && text !== null) {
           packages = entryPackages(entryEnv(text, agent.key), entryCli(text, agent.key));
           memory = entryMemory(text, agent.key);
-          started = entrySettings(text, agent.key);
+          started = { ...envSettings(text, agent.key), ...entrySettings(text, agent.key) };
         }
       } else if (options.remove) {
         text = lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink() ? old : null;
@@ -1266,27 +1455,23 @@ export function planInstall(
         kept = editedSkill(dirname(path), shown, files, options.force === true);
       }
       const isPrivate = scope === "user" && rel === agent.files[scope];
-      if (old !== null || text !== null)
-        changes.push({
-          agent: name,
-          path,
-          shown,
-          text,
-          files,
-          packages,
-          private: isPrivate,
-          secret: isPrivate && !options.remove && text !== null && holdsSecret(text, agent.key),
-          kept,
-          trust,
-          changed:
-            files && Object.keys(files).length
-              ? Object.entries(files).some(
-                  ([rel, value]) => !kept.includes(rel) && differs(join(dirname(path), rel), value, shown),
-                )
-              : text !== old,
-        });
+      const change = {
+        agent: name,
+        path,
+        shown,
+        text,
+        files,
+        packages,
+        private: isPrivate,
+        secret: isPrivate && !options.remove && text !== null && holdsSecret(text, agent.key),
+        kept,
+        trust,
+      };
+      if (old !== null || text !== null) changes.push({ ...change, changed: wouldChange(change, old) });
     }
+    changes.push(...sessionChange(name, roots[scope], scope, options.sessionHook, started, options.remove));
   }
+  if (options.check) return changes;
   process.stderr.write(
     [...warnings.map((warning) => `warning: ${warning}\n`), ...[...printed].map((note) => `note: ${note}\n`)].join(""),
   );
@@ -1320,6 +1505,83 @@ export function installedSettings(changes: Change[]): Array<[Record<string, stri
     const cwd = isPlainObject(entry) && typeof entry.cwd === "string" && entry.cwd ? entry.cwd : null;
     return [[{ ...envSettings(c.text, key), ...entrySettings(c.text, key) }, cwd]];
   });
+}
+
+/** One file of an install check: its agent, the file as shown, its state, and the command that updates it. */
+export type FileState = { agent: string; shown: string; state: string; fix: string | null };
+
+/**
+ * Say how each file of a check compares with what install would write, and whether the server's packages are there.
+ *
+ * @param changes (Change[]): the changes planInstall worked out with check.
+ * @param home (string): the user's home folder.
+ * @return (FileState[]): each file with its state (current, edited, outdated, or missing), and for the last two the install command that previews the update, or that installs the packages.
+ */
+export function changeStates(changes: Change[], home: string): FileState[] {
+  const rows: FileState[] = [];
+  let flags: string[] = [];
+  const isHook = (c: Change): boolean => c.shown.replace(/^~[/]/, "") === SESSION;
+  const hooked = new Set(changes.filter(isHook).map((c) => c.agent));
+  for (const c of changes) {
+    const key = AGENT_SPECS[c.agent]!.key;
+    const old = read(c.path, c.shown) ?? "";
+    let present = old.trim() !== "";
+    if (c.packages) {
+      present &&= entryCommand(old, key) !== null;
+      flags = present ? profileFlags(previousArgs(old, key, c.shown), null, false) : [];
+    } else if (!c.files) present = old.includes(isHook(c) ? SESSION_TAG : NOTES_START);
+    const sorted = (text: string) => pyJsonDumps(JSON.parse(text), { sortKeys: true });
+    const changed = c.changed && !(c.packages && key !== null && present && sorted(old) === sorted(c.text!));
+    const state = changed ? (present ? "outdated" : "missing") : c.kept?.length ? "edited" : "current";
+    const scope = c.shown.startsWith("~/") ? ["--global"] : [];
+    const hook = hooked.has(c.agent) ? ["--session-hook"] : [];
+    const fix = ["selfgraph install", c.agent, ...scope, ...flags.map(shellQuote), ...hook].join(" ");
+    rows.push({ agent: c.agent, shown: c.shown, state, fix: changed ? `${fix} --dry-run` : null });
+    const missing = c.packages ? missingPackages(home, c.packages) : [];
+    const npm = ["npm", "install", "--prefix", serverFolder(home), ...missing].map(shellQuote).join(" ");
+    if (missing.length)
+      rows.push({ agent: c.agent, shown: "~/.selfgraph/mcp packages", state: "missing", fix: changed ? null : npm });
+  }
+  return rows;
+}
+
+/**
+ * Check each agent config that has a selfgraph entry, the project's and the user's, as rows of selfgraph doctor.
+ *
+ * @param project (string): the project folder.
+ * @param home (string): the user's home folder.
+ * @return (Array<[status: string, detail: string, fix: string | null]>): each row's status, its agent with the state of each file, and the fix, the command that previews an update, or null when the files are current.
+ */
+export function entryStates(project: string, home: string): Array<[string, string, string | null]> {
+  const rows: Array<[string, string, string | null]> = [];
+  for (const [name, agent] of Object.entries(AGENT_SPECS)) {
+    for (const scope of ["project", "user"] as const) {
+      const file = agent.files[scope];
+      if (file === undefined || (scope === "user" && home === project && file === agent.files.project)) continue;
+      const shown = scope === "project" ? file : `~/${file}`;
+      let text: string | null = null;
+      try {
+        text = read(join(scope === "project" ? project : home, file), shown);
+        const rest = agent.key === null ? mergeToml(text, null, shown) : merge(text, agent.key, null, shown);
+        if (!text?.trim() || rest === text) continue;
+        const plan = { user: scope === "user", remove: false, ...serverCommand(home), settings: {} };
+        const states = changeStates(planInstall([name], { ...plan, cwd: project, home, check: true }), home);
+        const fix = states.find((row) => row.fix !== null)?.fix ?? null;
+        if (entryCommand(text, agent.key) === null) {
+          if (!entryNames(text, agent.key)[0].some((key) => key.toLowerCase().endsWith("url")))
+            rows.push(["fail", `${name}: the selfgraph entry in ${pyRepr(shown)} has no command`, fix]);
+          continue;
+        }
+        const files = states.map((row) => `${row.shown} ${row.state}`).join(", ");
+        rows.push([fix ? "warn" : "ok", `${name}: ${files}`, fix]);
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        const status = text === null || text.includes("selfgraph") ? "fail" : "warn";
+        rows.push([status, `${name}: ${exc.message}`, `correct ${shown}, then run selfgraph doctor again`]);
+      }
+    }
+  }
+  return rows;
 }
 
 /** Diff a planned file. @param change (Change): plan. @return (string[]): redacted unified diff. */
@@ -1493,7 +1755,7 @@ function skillWrites(c: Change): Array<[string, string]> {
  * @param remove (boolean): the file is removed rather than written.
  * @return (boolean): true when the write or removal would be allowed.
  */
-function writable(path: string, remove: boolean): boolean {
+export function writable(path: string, remove: boolean): boolean {
   let target = path;
   if (remove || !existsSync(path)) {
     target = dirname(path);
@@ -1570,9 +1832,10 @@ function writeSkill(folder: string, files: Record<string, string>, writes: Array
  *
  * @param changes (Change[]): the planned changes.
  * @param dryRun (boolean): describe the changes without writing anything.
+ * @param diffs (boolean): print the diffs of the changed files, by default only for a dry run.
  * @return (string[]): the output lines.
  */
-export function applyChanges(changes: Change[], dryRun: boolean): string[] {
+export function applyChanges(changes: Change[], dryRun: boolean, diffs = dryRun): string[] {
   checkWritable(changes);
   const lines: string[] = [];
   for (const c of changes) {
@@ -1584,7 +1847,7 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
     const targets = writes.map(([rel, text]) => ({ ...c, path: join(dirname(c.path), rel), shown: base + rel, text }));
     for (const t of targets.length || kept.length ? targets : [c]) {
       lines.push(`${c.agent}: ${verb} ${t.shown}`);
-      if (dryRun && c.changed) lines.push(...diff(t));
+      if (diffs && c.changed) lines.push(...diff(t));
     }
     const keep = dryRun ? "would keep" : "kept";
     for (const rel of kept)
@@ -2375,6 +2638,17 @@ function writeManifest(path: string): void {
 }
 
 /**
+ * List the packages the MCP server runs from that the server folder lacks.
+ *
+ * @param home (string): the user's home folder.
+ * @param packages (string[]): the optional packages the entries need, such as kuzu.
+ * @return (string[]): the missing package specs.
+ */
+function missingPackages(home: string, packages: string[]): string[] {
+  return [...new Set([...SERVER_PACKAGES, ...packages])].filter((spec) => !hasPackage(serverFolder(home), spec));
+}
+
+/**
  * Put the packages the MCP server runs from in the server folder, installing only those it lacks.
  *
  * @param home (string): the user's home folder.
@@ -2388,7 +2662,7 @@ export function installServer(
   run: (folder: string, args: string[]) => unknown = runNpm,
 ): void {
   const folder = serverFolder(home);
-  const missing = [...new Set([...SERVER_PACKAGES, ...packages])].filter((spec) => !hasPackage(folder, spec));
+  const missing = missingPackages(home, packages);
   if (!missing.length) return;
   const args = ["install", "--prefix", folder, "--no-audit", "--no-fund", ...missing];
   try {

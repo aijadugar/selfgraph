@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 
 import { ConflictError, preferenceId, type SelfGraph, ValidationError } from "../src/index.js";
-import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+import { forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
 const codes = (pref: { warnings: { code: string }[] }) => pref.warnings.map((w) => w.code);
 
@@ -615,6 +615,52 @@ function suite(spec: StoreSpec) {
       message: expect.stringContaining("needs event_time"),
       field: "event_time",
     });
+  });
+
+  it("writes many preferences together as it writes them one at a time", async () => {
+    const wants = (i: number, key: string, value: number, fields: object = {}) => {
+      const ends = { subject_entity: `person:p${i}`, key, value_entity: `person:p${value}` };
+      return { ...ends, stance: "preference" as "preference" | "disinterest", ...fields };
+    };
+    const range = (size: number) => Array.from({ length: size }, (_, i) => i);
+    const graph = async (size: number) => {
+      const g = open();
+      await g.insert.facts({ entities: range(size + 6).map((i) => ({ type: "Person", name: `P${i}` })) });
+      const against = [1, 3].map((i) => wants(i, "peer", 5, { stance: "disinterest", event_time: `202${i}-01-01` }));
+      await g.insert.facts({ preferences: [...range(size).map((i) => wants(i, "lead", i + 1)), ...against] });
+      return g;
+    };
+    const batch = (size: number) => [
+      ...range(size).map((i) => wants(i, "lead", i + 1, { strength: 0.5 })),
+      ...range(size).map((i) => wants(i, "lead", i + 2, { about_entity: "person:p0" })),
+      ...range(size).map((i) => wants(i, `topic${i}`, i + 3, { properties: { i } })),
+    ];
+    const peers = [1, 3].flatMap((i) => [4, 5].map((value) => wants(i, "peer", value, { event_time: "2022-01-01" })));
+    const facts = [...batch(6), ...peers];
+    const written = async (parts: (typeof facts)[]) => {
+      const g = await graph(6);
+      const warnings: string[] = [];
+      for (const preferences of parts) {
+        warnings.push(...(await g.insert.facts({ preferences })).warnings.map((w) => `${w.code} ${w.message}`));
+      }
+      const versions = [];
+      for (const p of facts) {
+        for (const v of await g.preferences.versions(preferenceId(p.subject_entity, p.stance, p.key, p.value_entity))) {
+          const { id, revision, is_current, strength, about_entity, properties, invalidated_by } = v;
+          versions.push({ id, revision, is_current, strength, about_entity, properties, invalidated_by });
+        }
+      }
+      return { versions, warnings };
+    };
+    const together = await written([facts]);
+    expect(together).toEqual(await written(facts.map((fact) => [fact])));
+    expect(together.warnings.filter((w) => w.startsWith("preference_superseded"))).toHaveLength(2);
+    const counts: number[] = [];
+    for (const size of [8, 24]) {
+      const g = await graph(size);
+      counts.push((await storeCalls(g, () => g.insert.facts({ preferences: batch(size) }))).length);
+    }
+    expect(counts[0]).toBe(counts[1]);
   });
 
   it.each([1, 2])(

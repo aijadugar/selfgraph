@@ -84,6 +84,7 @@ unchanged.
 | `neighbors_mermaid(result)`, `neighbors_dot(result)` | `neighborsMermaid(result)`, `neighborsDot(result)` |
 | `graph.code.impact(id, direction="out", max_depth=3)` | `graph.code.impact(id, { direction: "out", max_depth: 3 })` |
 | `graph.code.change_impact(diff, max_depth=3)` | `graph.code.changeImpact(diff, { max_depth: 3 })` |
+| `graph.code.unused(skip_tests=True)` | `graph.code.unused({ skip_tests: true })` |
 | `graph.code.commits(roots, revisions="main..HEAD")` | `graph.code.commits(roots, { revisions: "main..HEAD" })` |
 | `async for e in graph.entities.iterate()` | `for await (const e of graph.entities.iterate())` |
 | `async with SelfGraph(...) as graph` | `await using graph = new SelfGraph(...)` |
@@ -102,7 +103,11 @@ to 22, call `await graph.close()` in a `finally` block.
 **Values.** Timestamps are `Date` objects. Inputs also accept ISO text. A `null`
 inside `properties` removes that key. The `steps`, `alternative_entities`, and
 `remove_properties` options take arrays; a `Set` or generator raises
-`ValidationError`, as a non-list does in Python.
+`ValidationError`, as a non-list does in Python. Some options read `null` as
+left out where Python raises `invalid_argument` for `None`, such as `limit` on
+`entities.list`, `depth` and `direction` on `neighbors`, and `replace_source`,
+`chunking`, and `force` on `insert.text`. The number options of `retrieve`
+refuse `null` in both.
 
 **Updates.** An omitted field keeps its value. `null` behaves as `None` does in
 Python:
@@ -147,6 +152,8 @@ Python:
 
 - There is no `SyncSelfGraph`. `new SelfGraph(...)`, `SelfGraph.connect(...)`,
   and `SelfGraph.fromEnv()` are synchronous. The first call connects.
+- `retrieve`, `search` and `runCypher` take `signal`, an `AbortSignal`. When it
+  fires, the call rejects with the signal's reason. Python cancels the task instead.
 - An unclosed graph on a server store (Neo4j, Memgraph, HydraDB, FalkorDB) keeps
   the Node process alive through its open connections. An unclosed Kuzu graph
   does not.

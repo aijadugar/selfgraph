@@ -3,7 +3,7 @@ import { pyRepr } from "./internal/py.js";
 
 export const LEVELS = ["light", "balanced", "max"] as const;
 export type Level = (typeof LEVELS)[number];
-const EXTRACTION_TIERS = ["off", "regex", "spacy", "llm"] as const;
+export const EXTRACTION_TIERS = ["off", "regex", "spacy", "llm"] as const;
 export type ExtractionTier = (typeof EXTRACTION_TIERS)[number];
 export const SEED_TIERS = ["bm25", "synonyms", "embeddings"] as const;
 export type SeedTier = (typeof SEED_TIERS)[number];
@@ -102,7 +102,8 @@ export function requireTier(
 ): asserts tier is string {
   const ladder = LADDERS[capability];
   if (!(ladder as readonly unknown[]).includes(tier)) {
-    throw new ValidationError(`${field || capability} must be one of ${ladder.join(", ")}, got ${pyRepr(tier)}`);
+    const named = field || capability;
+    throw new ValidationError(`${named} must be one of ${ladder.join(", ")}, got ${pyRepr(tier)}`, { field: named });
   }
 }
 

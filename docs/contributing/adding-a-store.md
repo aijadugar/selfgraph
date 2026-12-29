@@ -19,6 +19,9 @@ versioning, ids, and validation, so a store holds no business logic
   writes as they come, like Kuzu and HydraDB.
 - Raise failures as `StoreError` with a code, and never put a password or token
   in a message.
+- After `close()`, every call raises `StoreError` with code `store_closed`, not a
+  driver error. A store in this repository reuses `STORE_CLOSED_MESSAGE` from `errors.py` and `errors.ts` for the
+  message; the tests compare it word for word. A second `close()` does nothing.
 
 `tests/test_store_protocol.py` checks that every built-in store has each method
 and that both SDKs require the same ones.

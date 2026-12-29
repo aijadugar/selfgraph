@@ -6,10 +6,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
 from helpers import mcp_session, run
+from packaging.requirements import Requirement
 
 from selfgraph import SelfGraph, _install
 from selfgraph.cli import check_server_store, main
@@ -102,6 +104,7 @@ def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeyp
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert "+++ b/.cursor/mcp.json" in out and "private-key" not in out and calls == [True]
+    assert "cursor: wrote .cursor/mcp.json" in out and "would" not in out
     env = json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"]
     assert env == {
         "SELFGRAPH_STORE": "kuzu",
@@ -113,6 +116,16 @@ def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeyp
     }
     assert install(capsys, "cursor")[0] == 0
     assert json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+
+
+def test_llm_enable_refuses_the_provider_model_placeholder(capsys, dirs):
+    project, _ = dirs
+    assert install(capsys, "cursor", "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0
+    before = snapshot(project)
+    assert main(["llm", "enable", "provider/model", "cursor"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error[invalid_setting]: unknown LLM provider 'provider': use a supported provider")
+    assert "field: llm_provider" in err and snapshot(project) == before
 
 
 def test_llm_enable_without_a_key_variable_leaves_the_providers_own(capsys, dirs, monkeypatch):
@@ -323,6 +336,18 @@ def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     assert calls == [["uv", "--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="reading pyproject.toml needs tomllib")
+def test_every_extra_with_litellm_excludes_the_compromised_releases():
+    import tomllib
+
+    pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
+    extras = pyproject["project"]["optional-dependencies"]
+    pins = {name: req for name, reqs in extras.items() for req in map(Requirement, reqs) if req.name == "litellm"}
+    assert pins.keys() == {"llm", "all"}
+    for pin in pins.values():
+        assert list(pin.specifier.filter(["1.82.7", "1.82.8", "1.107.0", "1.108.1", "1.108.2"])) == ["1.108.1"]
+
+
 def test_llm_install_skips_relative_path_entries(monkeypatch, tmp_path):
     name = "uv.exe" if os.name == "nt" else "uv"
     for folder in (tmp_path, tmp_path / "relative"):
@@ -453,6 +478,126 @@ def test_skill_directory_is_installed_repaired_and_removed(capsys, dirs):
     assert not target.exists()
 
 
+def test_session_hook_is_added_in_the_background_kept_on_rerun_and_removed_alone(capsys, dirs):
+    project, _ = dirs
+    path = project / ".claude/settings.json"
+    other = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+    path.parent.mkdir()
+    path.write_text(json.dumps({"model": "x", "hooks": {"SessionStart": [other], "Stop": []}}))
+    code, _, err = install(capsys, "cursor", "--session-hook")
+    assert code == 2 and "cursor has no session start hook" in "\n".join(err)
+    before = path.read_text()
+    code, out, _ = install(capsys, "claude", "--session-hook", "--dry-run")
+    assert code == 0 and path.read_text() == before and "+++ b/.claude/settings.json" in out
+    assert install(capsys, "claude", "--session-hook")[0] == 0
+    data = json.loads(path.read_text())
+    assert data["model"] == "x" and list(data["hooks"]) == ["SessionStart", "Stop"]
+    assert data["hooks"]["SessionStart"][0] == other
+    command = data["hooks"]["SessionStart"][1]["hooks"][0]["command"]
+    assert ' 2>&1; cd "${CLAUDE_PROJECT_DIR:-.}" && ' in command
+    assert command.endswith(" code index .) </dev/null >/dev/null 2>&1 & # selfgraph session hook")
+    if os.name != "nt":
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project / "missing")}
+        assert subprocess.run(["sh", "-c", command], env=env, timeout=10).returncode == 0
+    assert "claude: unchanged .claude/settings.json" in install(capsys, "claude", "--session-hook")[1]
+    code, out, err = install(capsys, "claude", "--session-hook", "--check")
+    assert (code, err) == (0, []) and "claude: current .claude/settings.json" in out
+    installed = path.read_text()
+    for stale, state in (("code index old .", "outdated"), ("", "missing")):
+        path.write_text(installed.replace("code index .", stale) if stale else "{}")
+        before = path.read_text()
+        code, out, _ = install(capsys, "claude", "--session-hook", "--check")
+        assert code == 1 and f"claude: {state} .claude/settings.json" in out and path.read_text() == before
+        assert out[-1] == "next: selfgraph install claude --session-hook --dry-run"
+    path.write_text(installed)
+    assert install(capsys, "claude", "--remove")[0] == 0
+    assert json.loads(path.read_text()) == {"model": "x", "hooks": {"SessionStart": [other], "Stop": []}}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the hook is a POSIX shell command")
+def test_session_hook_indexes_the_project_and_keeps_hooks_whose_command_is_no_text(capsys, dirs, monkeypatch):
+    pytest.importorskip("tree_sitter_python")
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.server_command", lambda: (sys.executable, ["-m", "selfgraph", "mcp"]))
+    monkeypatch.setenv("PYTHONPATH", str(Path(_install.__file__).parents[1]))
+    (project / "app.py").write_text("def ship():\n    pass\n")
+    path = project / ".claude/settings.json"
+    path.parent.mkdir()
+    odd = {"hooks": [{"type": "command", "command": ["x", "# selfgraph session hook"]}]}
+    path.write_text(json.dumps({"hooks": {"SessionStart": [odd]}}))
+    assert install(capsys, "claude", "--store", "sqlite", "--session-hook")[0] == 0
+    first, added = json.loads(path.read_text())["hooks"]["SessionStart"]
+    assert first == odd
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project)}
+    subprocess.run(["sh", "-c", added["hooks"][0]["command"]], env=env, check=True, timeout=10)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        assert main(["--store", "sqlite", "entity", "list", "--type", "Function"]) == 0
+        if [e["id"] for e in json.loads(capsys.readouterr().out)["items"]] == ["function:app.py:ship"]:
+            break
+        time.sleep(0.2)
+    else:
+        pytest.fail("the hook indexed nothing")
+    log = home / ".selfgraph/session-hook.log"
+    while "function:app.py:ship" not in log.read_text() and '"files"' not in log.read_text():
+        assert time.monotonic() < deadline
+        time.sleep(0.2)
+    subprocess.run(["sh", "-c", added["hooks"][0]["command"].replace(" code index .", " code index nowhere")], env=env)
+    while "nowhere" not in log.read_text():
+        assert time.monotonic() < deadline
+        time.sleep(0.2)
+
+
+def test_global_session_hook_refuses_a_graph_every_project_shares(capsys, dirs):
+    _, home = dirs
+    path = home / ".claude/settings.json"
+
+    def run(*argv):
+        code, _, err = install(capsys, "claude", "--global", "--session-hook", *argv)
+        assert path.exists() == (code == 0)
+        assert code == 0 or "would index every project into one graph" in err[0]
+        if code == 0:
+            assert install(capsys, "claude", "--global", "--remove")[0] == 0
+        return code
+
+    assert run("--store", "sqlite", "--uri", "g.sqlite") == 2
+    assert run("--store", "neo4j", "--uri", "bolt://db:7687") == 2
+    assert run("--store", "neo4j", "--uri", "bolt://db:7687", "--namespace-from", "worktree") == 0
+    assert run("--store", "sqlite") == 0
+    assert run("--store", "kuzu") == 0
+    (home / ".selfgraph").mkdir(exist_ok=True)
+    (home / ".selfgraph/default.kuzu").touch()
+    assert run("--store", "kuzu") == 2
+
+
+def test_session_hook_refuses_a_login_only_the_server_entry_holds(capsys, dirs, monkeypatch):
+    _, home = dirs
+    neo4j = ["--store", "neo4j", "--uri", "bolt://db:7687", "--namespace-from", "worktree"]
+    path = home / ".claude/settings.json"
+
+    def hook(*argv):
+        code, _, err = install(capsys, "claude", "--global", "--session-hook", *argv)
+        assert path.exists() == (code == 0) and "private-pw" not in "\n".join(err)
+        return err[0].partition(" cannot read ")[2].partition(", which only")[0] if code else ""
+
+    assert hook(*neo4j, "--auth", "neo4j:private-pw") == "SELFGRAPH_AUTH"
+    assert hook(*neo4j[:2], "--uri", "bolt://u:private-pw@db:7687", *neo4j[4:]) == "SELFGRAPH_URI"
+    assert hook("--store", "sqlite", "--namespace", "${TEAM}") == "SELFGRAPH_NAMESPACE"
+    assert install(capsys, "claude", "--global", *neo4j, "--auth", "neo4j:private-pw")[0] == 0
+    assert hook() == "SELFGRAPH_AUTH"
+    monkeypatch.setenv("SELFGRAPH_AUTH", "neo4j:private-pw")
+    assert hook() == ""
+    assert "private-pw" not in path.read_text() and "SELFGRAPH_STORE=neo4j" in path.read_text()
+
+
+def test_session_hook_needs_a_code_grammar(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr(_install, "available", lambda language: False)
+    code, _, err = install(capsys, "claude", "--session-hook")
+    assert code == 1 and err[0].startswith("error[missing_package]: --session-hook runs code index")
+    assert not (project / ".mcp.json").exists()
+
+
 def test_rerun_keeps_edited_skill_files_unless_forced(capsys, dirs):
     project, _ = dirs
     rel = ".claude/skills/selfgraph/references/memory.md"
@@ -547,6 +692,22 @@ def test_memory_without_an_llm_saves_decisions_and_preferences_from_its_example(
             run(server.insert_facts(facts, source_id="note:billing-facts")),
         ):
             assert [saved["counts"]["preferences"], saved["counts"]["decisions"]] == [2, 1]
+
+
+@pytest.mark.parametrize("profile", ["core", "write"])
+def test_memory_checks_the_extraction_tier_before_the_first_save(capsys, dirs, profile):
+    project, _ = dirs
+    assert install(capsys, "codex", "--tools", profile)[0] == 0
+    block = (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Call `check_readiness` at the start of a task" in block
+    assert "on every save, from the first one" in block and "When a reply's" not in block
+    [example] = re.findall(r"`(\{.*?\})`", block)
+    facts = json.loads(example)
+    with mcp_session("memory-first-save", tools=profile) as server:
+        assert run(server.check_readiness())["tiers"]["extraction"] != "llm"
+        run(server.insert_text("Ana's correction: billing uses Postgres.", source_id="note:billing", facts=facts))
+        stored = [e["id"] for e in run(server.list_entities())["items"]]
+    assert sorted(stored) == sorted(e["id"] for e in facts["entities"])
 
 
 def test_project_install_takes_tools_and_read_only_only_when_given(capsys, dirs):
@@ -761,6 +922,100 @@ def install(capsys, *argv):
 
 def snapshot(*roots):
     return {str(p): p.read_bytes() for root in roots for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_check_reports_each_file_and_writes_nothing(capsys, dirs):
+    project, home = dirs
+    before = snapshot(project, home)
+    code, out, _ = install(capsys, "claude", "--check")
+    assert code == 1 and out[0] == "claude: missing .mcp.json" and snapshot(project, home) == before
+    assert install(capsys, "claude", "--store", "sqlite", "--tools", "write")[0] == 0
+    path = project / ".mcp.json"
+    data = json.loads(path.read_text())
+    data["mcpServers"]["selfgraph"]["env"]["MY_KEY"] = "kept"
+    path.write_text(json.dumps(data))
+    code, out, err = install(capsys, "claude", "--check")
+    assert (code, err) == (0, []) and all(line.startswith("claude: current ") for line in out)
+    data["mcpServers"]["selfgraph"]["command"] = "old-selfgraph"
+    path.write_text(json.dumps(data))
+    before = snapshot(project, home)
+    code, out, err = install(capsys, "claude", "--check")
+    assert (code, err) == (1, []) and out[0] == "claude: outdated .mcp.json"
+    assert out[-1] == "next: selfgraph install claude --tools write --dry-run"
+    assert snapshot(project, home) == before
+    assert install(capsys, "claude", "--check", "--remove")[0] == 2
+
+
+def _doctor(capsys, *argv):
+    code = main(["doctor", *argv])
+    report = json.loads(capsys.readouterr().out)
+    return code, {check["name"]: check for check in report["checks"]}
+
+
+def test_doctor_checks_the_settings_store_and_agent_entries_and_writes_nothing(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph._doctor.server_command", lambda: ("selfgraph", ["mcp"]))
+    store = ("--store", "sqlite", "--uri", "g.sqlite")
+    code, checks = _doctor(capsys, *store)
+    assert code == 0 and checks["store"]["status"] == "warn" and "does not exist yet" in checks["store"]["detail"]
+    assert snapshot(project, home) == {}
+    assert main(["init", *store]) == 0 and install(capsys, "claude", *store)[0] == 0
+    code, checks = _doctor(capsys, *store)
+    assert code == 0 and {checks[name]["status"] for name in ("settings", "store", "writable", "agents")} == {"ok"}
+    (project / "CLAUDE.md").unlink()
+    (project / "bad.sqlite").write_text("not a database, only text that is long enough to be read as one")
+    monkeypatch.setenv("SELFGRAPH_NAMESPCE", "x")
+    code, checks = _doctor(capsys, "--store", "sqlite", "--uri", "bad.sqlite")
+    assert code == 1 and checks["store"]["status"] == "fail" and checks["store"]["fix"]
+    assert checks["agents"]["status"] == "warn" and "CLAUDE.md missing" in checks["agents"]["detail"]
+    assert checks["agents"]["fix"] == "selfgraph install claude --dry-run"
+    code, checks = _doctor(capsys, *store, "--llm-timeout", "never")
+    assert code == 1 and checks["settings"]["status"] == "fail" and "store" not in checks
+
+
+def test_doctor_fails_when_the_store_package_is_missing_and_the_file_does_not_exist(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setitem(sys.modules, "ladybug", None)
+    code, checks = _doctor(capsys, "--store", "ladybug", "--uri", "g.lbug")
+    assert code == 1 and checks["store"]["status"] == "fail"
+    assert "needs the ladybug package" in checks["store"]["detail"]
+    assert snapshot(project, home) == {}
+
+
+def test_doctor_does_not_start_the_local_node(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph._doctor._can_start_node", lambda: True)
+    code, checks = _doctor(capsys)
+    assert code == 0 and checks["store"]["status"] == "warn" and "not set up yet" in checks["store"]["detail"]
+    code, checks = _doctor(capsys, "--no-start-local")
+    assert code == 1 and checks["store"]["status"] == "fail" and snapshot(project, home) == {}
+
+
+def test_doctor_names_a_config_it_cannot_use_and_check_needs_no_package(capsys, dirs, monkeypatch):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: "no mcp package")
+    assert install(capsys, "claude", "--check")[1][0] == "claude: missing .mcp.json"
+    (project / ".mcp.json").write_text('{"mcpServers": {"selfgraph": {"command": oops}}}')
+    (home / ".codex").mkdir()
+    (home / ".codex/config.toml").write_text('[mcp_servers.selfgraph]\nargs = ["mcp"]\n')
+    (home / ".claude.json").write_text('{"mcpServers": {"selfgraph": {"url": "http://h/mcp"}}}')
+    (project / "shut").mkdir(mode=0o000)
+    assert main(["doctor", "--store", "sqlite", "--uri", "shut/g.sqlite"]) == 1
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert [row["detail"] for row in checks if row["status"] == "fail"] == [
+        f"cannot read {str(project / 'shut/g.sqlite')!r}",
+        "claude: cannot update '.mcp.json': not valid JSON",
+        "codex: the selfgraph entry in '~/.codex/config.toml' has no command",
+    ]
+
+
+def test_doctor_only_warns_about_a_config_with_comments_and_no_selfgraph_entry(capsys, dirs):
+    project, _ = dirs
+    (project / ".vscode").mkdir()
+    (project / ".vscode/mcp.json").write_text('{\n  // our servers\n  "servers": {}\n}\n')
+    assert main(["doctor", "--store", "sqlite", "--uri", "g.sqlite"]) == 0
+    [row] = [row for row in json.loads(capsys.readouterr().out)["checks"] if "vscode" in row["detail"]]
+    assert (row["status"], row["detail"]) == ("warn", "vscode: cannot update '.vscode/mcp.json': not valid JSON")
 
 
 def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
@@ -1609,7 +1864,10 @@ def test_global_closes_a_config_a_kept_credential_is_rewritten_into(capsys, dirs
     reopened([*every, "--store", "kuzu", "--uri", "graph.kuzu"], 0o644)
     reopened([*every, *NEO4J, "--auth", "neo4j:secret"], 0o600)
     reopened([*every, *NEO4J, "--namespace", "x"], 0o600)
-    reopened(["llm", "enable", "local/model", agent, "--global", "--api-key-env", "MY_KEY"], 0o600)
+    path.chmod(0o644)
+    assert main(["llm", "enable", "local/model", agent, "--global"]) == 2
+    assert path.stat().st_mode & 0o777 == 0o644
+    reopened(["llm", "enable", "openai/gpt-4o-mini", agent, "--global", "--api-key-env", "MY_KEY"], 0o600)
     assert "neo4j:secret" in path.read_text()
 
 

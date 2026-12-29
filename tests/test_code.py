@@ -252,6 +252,64 @@ def test_evidence_quotes_the_lines_it_cites():
     assert call.from_entity == "function:app/unicode.py:after" and call.properties["lines"] == [7]
 
 
+CHAINS = {
+    "web.js": 'fetch("/users", /* all */ { cache: "no-store" }).then((r) => r.json())\n'
+    "fetch(url) // why\n  .then(done).catch(log)\nplain.go(1)\n",
+    "A.java": "class A { void f() { a.b(1)/* c */.c(2).d(); new B(3).e(); } }",
+    "a.rb": "user.name.upcase\nitems.map { |x| x + 1 }.join(',')\n",
+}
+CHAIN_IDS = [
+    "callsite:a.java:a.b",
+    "callsite:a.java:a.b().c",
+    "callsite:a.java:a.b().c().d",
+    "callsite:a.java:b",
+    "callsite:a.java:new-b().e",
+    "callsite:a.rb:items.map",
+    "callsite:a.rb:items.map().join",
+    "callsite:a.rb:user.name",
+    "callsite:a.rb:user.name.upcase",
+    "callsite:web.js:fetch",
+    "callsite:web.js:fetch().then",
+    "callsite:web.js:fetch().then#2",
+    "callsite:web.js:fetch().then().catch",
+    "callsite:web.js:plain.go",
+    "callsite:web.js:r.json",
+]
+
+
+@needs("javascript", "java", "ruby")
+def test_a_chained_call_is_named_without_the_arguments_and_comments_of_the_inner_calls(tmp_path):
+    for name, text in CHAINS.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    g = fresh_graph("code-chains")
+    run(g.code.index(str(tmp_path)))
+    sites = {e.id: e.name for e in run(g.entities.list(type="CallSite", limit=50)).items}
+    assert sorted(sites) == CHAIN_IDS
+    assert sites["callsite:web.js:fetch().then#2"] == "fetch().then"
+    (tmp_path / "web.js").write_text(CHAINS["web.js"].replace("no-store", "reload").replace("all", "some"), "utf-8")
+    run(g.code.index(str(tmp_path)))
+    assert sorted(e.id for e in run(g.entities.list(type="CallSite", limit=50)).items) == CHAIN_IDS
+
+
+@needs("javascript", "ruby")
+def test_an_edit_to_an_argument_or_comment_moves_no_chained_call_to_another_id(tmp_path):
+    texts = {"a.js": "fetch(1).then(a);\nfetch(2).then(b);\n", "a.rb": "user.name.upcase\nuser.name.upcase\n"}
+    edits = {"a.js": "fetch(1).then(a);\nfetch(1).then(b);\n", "a.rb": "user. # who\n  name.upcase\nuser.name.upcase\n"}
+    g = fresh_graph("code-chain-edit")
+    for files, ruby in ((texts, [1, 2]), (edits, [1, 3])):
+        for name, text in files.items():
+            (tmp_path / name).write_text(text, "utf-8")
+        run(g.code.index(str(tmp_path)))
+        lines = {r.to_entity: r.properties["lines"] for r in relations(g, type="CALL_SITE")}
+        assert lines == {
+            "callsite:a.js:fetch": [1, 2],
+            "callsite:a.js:fetch().then": [1],
+            "callsite:a.js:fetch().then#2": [2],
+            "callsite:a.rb:user.name": ruby,
+            "callsite:a.rb:user.name.upcase": ruby,
+        }
+
+
 @needs("python", "javascript")
 def test_bad_files_are_skipped_or_noticed_with_reasons():
     g = fresh_graph("code-notices")

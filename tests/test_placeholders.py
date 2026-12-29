@@ -53,7 +53,7 @@ def test_cli_and_mcp_take_the_flag(capsys, tmp_path):
     assert len(cli(g, ["entity", "list"], capsys)["items"]) == 2
 
     with mcp_session("ph_mcp") as srv:
-        with pytest.raises(ValidationError, match="relation endpoint not found"):
+        with pytest.raises(ValidationError, match="unknown references"):
             run(srv.insert_facts(FACTS))
         out = run(srv.insert_facts(FACTS, placeholders=True))
         assert [w["code"] for w in out["warnings"]] == ["placeholder_created"]
@@ -64,7 +64,7 @@ def test_cli_and_mcp_take_the_flag(capsys, tmp_path):
 
 def test_placeholder_takes_type_and_name_from_the_id_and_is_reported():
     g = fresh_graph("ph_create")
-    with pytest.raises(ValidationError, match="relation endpoint not found"):
+    with pytest.raises(ValidationError, match="unknown references"):
         run(g.insert.facts(FACTS))
     assert run(g.entities.get("person:jane-doe")) is None
     result = run(g.insert.facts(FACTS, placeholders=True, source_id="memo"))

@@ -54,7 +54,7 @@ def test_cli_read_only_flag_and_bad_variable(capsys, monkeypatch):
 @needs_mcp
 def test_read_only_server_lists_only_reads_and_refuses_writes():
     with mcp_session(prefix="ro"):
-        assert len(run(srv.build_server().list_tools())) == 63
+        assert len(run(srv.build_server().list_tools())) == 69
         assert not run(srv.build_server().call_tool("check_readiness", {})).is_error
         assert srv.build_server().instructions == srv.INSTRUCTIONS
     try:
@@ -62,7 +62,7 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
             server = srv.build_server()
             listed = run(server.list_tools())
             names = {t.name for t in listed}
-            assert len(names) == 30 and {"list_namespaces", "retrieve", "check_citations"} <= names
+            assert len(names) == 32 and {"list_namespaces", "retrieve", "check_citations"} <= names
             assert not names & {
                 "insert_facts",
                 "create_entity",
@@ -76,7 +76,8 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
                 t.annotations.model_dump(by_alias=True)["readOnlyHint"] or t.name == "use_namespace" for t in listed
             )
             assert server.instructions == srv.READ_ONLY_INSTRUCTIONS != srv.INSTRUCTIONS
-            assert server.instructions.startswith(srv.INSTRUCTIONS) and "read-only" in server.instructions
+            assert "check_answerable" in server.instructions and "read-only" in server.instructions
+            assert "insert_text" in srv.INSTRUCTIONS and "insert_text" not in server.instructions
             for name in ("insert_facts", "delete_entity", "maintenance_prune"):
                 result = run(server.call_tool(name, {}))
                 assert result.is_error

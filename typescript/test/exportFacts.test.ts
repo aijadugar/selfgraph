@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
-import { beforeAll, expect, it } from "vitest";
-
+import { beforeAll, expect, it, vi } from "vitest";
+import { profileId } from "../src/ids.js";
 import { decisionId, type Extraction, relationId, type SelfGraph, ValidationError } from "../src/index.js";
 import { jsonIso } from "../src/internal/time.js";
 import { FACTS_SCHEMA } from "../src/mcp.js";
@@ -118,8 +118,106 @@ function suite(spec: StoreSpec) {
     ]);
     const empty = employer();
     await empty.insert.facts(out, { placeholders: true });
-    expect(dumps(await empty.exportFacts())).toBe(dumps(out));
+    const again = await empty.exportFacts();
+    expect(String(again.exported_at) > String(out.exported_at)).toBe(true);
+    expect(dumps({ ...again, exported_at: null })).toBe(dumps({ ...out, exported_at: null }));
   });
+
+  it("does not undo what was written since when an old export is inserted", async () => {
+    const g = open();
+    const pref = { subject_entity: "person:ann", key: "db", value_entity: "tool:pg" };
+    const liked = { ...pref, key: "editor", strength: 0.2 };
+    const decision = { title: "Pick a database", actor_entity: "person:ann", outcome_entity: "tool:pg" };
+    const uses = ends("person:ann", "USES", "tool:pg");
+    const knows = ends("person:ann", "KNOWS", "tool:pg");
+    const likes = ends("person:ann", "LIKES", "tool:pg");
+    const entity = (type: string, name: string) => ({ type, name, properties: { note: "old" } });
+    await g.insert.facts({
+      entities: [entity("Person", "Ann"), entity("Tool", "PG"), entity("Tool", "My")],
+      relations: [...[uses, likes].map((r) => ({ ...r, properties: { plan: "old" } })), knows],
+      preferences: [pref, liked],
+      decisions: [{ ...decision, status: "active" }],
+    });
+    const old = await g.exportFacts();
+    expect((await g.insert.facts(old)).status).toBe("unchanged");
+    await g.insert.facts({
+      entities: [{ ...entity("Person", "Ann"), properties: { note: "new" } }],
+      relations: [
+        { ...uses, properties: { plan: "new" }, event_time: "2024-01-01" },
+        { ...likes, properties: { plan: "new" } },
+      ],
+      preferences: [
+        { ...pref, stance: "disinterest" },
+        { ...liked, strength: 0.9 },
+      ],
+      decisions: [{ ...decision, status: "reversed", outcome_entity: "tool:my" }],
+    });
+    await g.relations.end(relationId("person:ann", "KNOWS", "tool:pg"));
+    const before = await g.exportFacts();
+
+    const late = await g.insert.facts(old);
+    const exported = "after these facts were exported, so it";
+    const [db, editor] = ["db", "editor"].map((key) => old.preferences!.find((p) => p.key === key)!.id);
+    expect(late.warnings.every((w) => w.code === "stored_kept")).toBe(true);
+    expect(late.warnings.map((w) => w.message).sort()).toEqual(
+      [
+        `entity person:ann was written ${exported} keeps its stored properties`,
+        `relation ${relationId("person:ann", "USES", "tool:pg")} was written ${exported} keeps its stored properties`,
+        `relation ${relationId("person:ann", "LIKES", "tool:pg")} was written ${exported} keeps its stored properties`,
+        `relation ${relationId("person:ann", "KNOWS", "tool:pg")} was retired ${exported} stays retired`,
+        `preference ${db} was retired ${exported} stays retired`,
+        `preference ${editor} was written ${exported} keeps its stored strength`,
+        `decision ${late.decisions[0]!.id} was written ${exported} keeps its stored outcome_entity, status`,
+      ].sort(),
+    );
+    expect(late.status).toBe("unchanged");
+    const twice = { ...old, decisions: [...old.decisions!, ...old.decisions!] };
+    expect((await g.insert.facts(twice, { event_time: "2022-01-01" })).status).toBe("unchanged");
+    expect({ ...(await g.exportFacts()), exported_at: null }).toEqual({ ...before, exported_at: null });
+    await g.insert.facts({ ...old, exported_at: null });
+    expect((await g.decisions.get(late.decisions[0]!.id))!.status).toBe("active");
+  });
+
+  it.skipIf(!["sqlite", "kuzu"].includes(spec.name))(
+    "keeps what a writer that an old export waited for wrote",
+    async () => {
+      const g = open({
+        schema: { relations: [{ type: "LEADS", to: { max_count: 1 } }] },
+        contradiction: "supersede",
+      });
+      const done = await g.insert.facts({
+        entities: [
+          { type: "Person", name: "Ann" },
+          { type: "Person", name: "Bob" },
+          { type: "Company", name: "Acme" },
+        ],
+        relations: [ends("person:ann", "LEADS", "company:acme")],
+        preferences: [{ subject_entity: "person:ann", key: "editor", value_entity: "company:acme", strength: 0.2 }],
+        decisions: [{ title: "Pick Acme", actor_entity: "person:ann", status: "active" }],
+      });
+      const old = { ...(await g.exportFacts()), entities: [] };
+      const [liked, picked] = [done.preferences[0]!.id, done.decisions[0]!.id];
+      const writes = new Map<string, () => Promise<unknown>>([
+        ["company:acme", () => g.relations.create("person:bob", "LEADS", "company:acme")],
+        [profileId("person:ann"), () => g.preferences.update(liked, { strength: 0.9 })],
+        [picked, () => g.decisions.update(picked, { status: "completed" })],
+      ]);
+      const real = g.store.lockNode.bind(g.store);
+      const spy = vi.spyOn(g.store, "lockNode").mockImplementation(async (ns, label, id) => {
+        await real(ns, label, id);
+        const write = writes.get(id);
+        writes.delete(id);
+        await write?.();
+      });
+      const late = await g.insert.facts(old);
+      spy.mockRestore();
+      expect(writes.size).toBe(0);
+      expect(late.warnings.filter((w) => w.code === "stored_kept")).toHaveLength(3);
+      expect((await g.relations.list()).items.map((r) => r.from_entity)).toEqual(["person:bob"]);
+      expect((await g.preferences.get(liked))!.strength).toBe(0.9);
+      expect((await g.decisions.get(picked))!.status).toBe("completed");
+    },
+  );
 
   it("exports facts that match the schema the MCP insert tools advertise", async () => {
     const valid = new AjvJsonSchemaValidator().getValidator(FACTS_SCHEMA as object);
@@ -188,9 +286,12 @@ it("exports to stdout or a file that insert facts reads back", () => {
   const file = join(dir, "facts.json");
   const counts = { entities: 4, relations: 5, preferences: 1, decisions: 1 };
   expect(cli("source", ["export", "facts", file]).out).toEqual({ file, ...counts });
-  expect(readFileSync(file, "utf8")).toBe(`${dumps(out)}\n`);
+  const text = readFileSync(file, "utf8");
+  expect(text).toBe(`${dumps({ ...out, exported_at: JSON.parse(text).exported_at })}\n`);
   expect(cli("copy", ["insert", "facts", file, "--placeholders"]).code).toBe(0);
-  expect(cli("copy", ["export", "facts"]).out).toEqual(out);
+  const copied = cli("copy", ["export", "facts"]).out as Extraction;
+  expect(String(copied.exported_at) > String(out.exported_at)).toBe(true);
+  expect({ ...copied, exported_at: null }).toEqual({ ...out, exported_at: null });
   const bad = cli("source", ["export", "facts", dir]);
   expect([bad.code, bad.err]).toEqual([
     2,

@@ -1,13 +1,19 @@
-import { loads } from "./internal/json.js";
-import { comparePy } from "./internal/py.js";
+import { loads, loadsStored } from "./internal/json.js";
+import { comparePy, deepEqual } from "./internal/py.js";
 import { epochMicros, fromIso, parseIso, toIso } from "./internal/time.js";
 import { L_ENTITY, L_MERGE, L_PROFILE, L_SOURCE_VERSION, L_TOMBSTONE, L_TRACE } from "./labels.js";
 import {
   type Certification,
   type DecisionTrace,
+  type Entity,
+  type EntityUpdate,
   type GraphDiff,
+  type JsonObject,
   type Preference,
+  type PropertyChange,
   type Relation,
+  type RevisedPreference,
+  type RevisedRelation,
   TIMELINE_CHANGES,
   type TimelineChange,
   type TimelineEvent,
@@ -40,6 +46,67 @@ const ownCertifications = (relation: Relation): Certification[] =>
  */
 function nodes(runner: GraphPrimitives, ns: string, label: string): AsyncGenerator<Props[]> {
   return scanNodes(runner, ns, label);
+}
+
+/**
+ * The property keys whose values differ between two sets of properties, with the old and new value of each.
+ *
+ * @param old (JsonObject): the properties before.
+ * @param next (JsonObject): the properties after.
+ * @return (Record<string, PropertyChange>): the changed keys in sorted order.
+ */
+export function propertyChanges(old: JsonObject, next: JsonObject): Record<string, PropertyChange> {
+  const keys = [...new Set([...Object.keys(old), ...Object.keys(next)])].sort(comparePy);
+  const changes: Record<string, PropertyChange> = {};
+  for (const k of keys) {
+    const [had, has] = [Object.hasOwn(old, k), Object.hasOwn(next, k)];
+    if (!had || !has || !deepEqual(old[k], next[k])) {
+      changes[k] = { old: had ? old[k]! : null, new: has ? next[k]! : null };
+    }
+  }
+  return changes;
+}
+
+/**
+ * Set each revised version's changes from the properties of its previous revision, null when it is not stored.
+ *
+ * @param versions (Array<RevisedRelation | RevisedPreference>): the revised relation or preference versions.
+ * @param properties (Map<string, JsonObject>): the properties of every version read, by id and revision.
+ * @return (void): nothing.
+ */
+function setChanges(versions: Array<RevisedRelation | RevisedPreference>, properties: Map<string, JsonObject>): void {
+  for (const version of versions) {
+    const before = properties.get(JSON.stringify([version.id, version.revision - 1]));
+    version.changes = before === undefined ? null : propertyChanges(before, version.properties);
+  }
+}
+
+/**
+ * The property edits of one entity written in the window, read from its stored property history.
+ *
+ * @param entity (Entity): the entity as stored now.
+ * @param row (Props): its stored node properties.
+ * @param within ((stamp: Date | null) => boolean): whether a known time falls in the window.
+ * @return (EntityUpdate[]): one update per edit in the window, oldest first.
+ */
+function entityUpdates(entity: Entity, row: Props, within: (stamp: Date | null) => boolean): EntityUpdate[] {
+  const history = loadsStored<unknown[]>(row, "history_json", [], "array").filter(
+    (h): h is { properties?: JsonObject; until?: string } => h !== null && typeof h === "object" && !Array.isArray(h),
+  );
+  const states = [...history.map((h) => h.properties ?? {}), entity.properties];
+  return history.flatMap((h, i) => {
+    const at = fromIso(h.until ?? null);
+    if (!within(at)) return [];
+    return [
+      {
+        id: entity.id,
+        type: entity.type,
+        name: entity.name,
+        at: at!,
+        changes: propertyChanges(states[i]!, states[i + 1]!),
+      },
+    ];
+  });
 }
 
 /**
@@ -91,7 +158,8 @@ function addRelation(
   retired: Map<string, Relation>,
 ): void {
   if (within(relation.created_at)) {
-    (relation.revision === 1 ? result.relations_added : result.relations_revised).push(relation);
+    if (relation.revision === 1) result.relations_added.push(relation);
+    else result.relations_revised.push({ ...relation, changes: null });
   }
   retire(retired, relation, within);
   const own = ownCertifications(relation);
@@ -119,19 +187,23 @@ async function relations(
 ): Promise<void> {
   const retired = new Map<string, Relation>();
   const written = new Map<string, number>();
+  const stored = new Map<string, JsonObject>();
   for await (const page of nodes(runner, ns, L_ENTITY)) {
     for (const row of page) {
       const entity = decodeEntity(row);
       written.set(entity.id, epochMicros(entity.created_at));
       if (within(entity.created_at)) result.entities_created.push(entity);
+      result.entities_updated.push(...entityUpdates(entity, row, within));
     }
     const from = page.map((row) => row.id as string);
     for (const row of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "from_in", from)) {
       const relation = relationOf(row);
+      stored.set(JSON.stringify([relation.id, relation.revision]), relation.properties);
       written.set(relation.id, Math.min(written.get(relation.id) ?? Infinity, epochMicros(relation.created_at)));
       addRelation(relation, within, result, retired);
     }
   }
+  setChanges(result.relations_revised, stored);
   for await (const page of nodes(runner, ns, L_TOMBSTONE)) {
     for (const row of page) {
       const tombstone = decodeTombstone(row);
@@ -140,14 +212,19 @@ async function relations(
       if (within(tombstone.deleted_at)) {
         (tombstone.kind === "entity" ? result.entities_deleted : result.relations_deleted).push(tombstone);
       }
+      const first = result.relations_revised.length;
+      const deleted = new Map<string, JsonObject>();
       for (const props of loads<Props[]>(row.versions_json, [])) {
         const ends = {
           from_entity: row.from_entity as string,
           to_entity: row.to_entity as string,
           type: tombstone.type,
         };
-        addRelation(decodeRelation(props, ends), within, result, retired);
+        const relation = decodeRelation(props, ends);
+        deleted.set(JSON.stringify([relation.id, relation.revision]), relation.properties);
+        addRelation(relation, within, result, retired);
       }
+      setChanges(result.relations_revised.slice(first), deleted);
     }
   }
   result.relations_retired = byRetirement(retired);
@@ -170,6 +247,7 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     relations_retired: [],
     relations_revised: [],
     entities_created: [],
+    entities_updated: [],
     relations_certified: [],
     relations_uncertified: [],
     preferences_added: [],
@@ -182,7 +260,10 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     source_versions_added: [],
     entities_deleted: [],
     relations_deleted: [],
-    limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
+    limitations: [
+      "Entity edits other than property changes are not visible.",
+      "Event time corrections are not visible.",
+    ],
     limitation_codes: ["entity_edits_not_visible", "event_time_corrections_not_visible"],
     next_cursor: null,
   };
@@ -190,17 +271,21 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     stamp !== null && epochMicros(since) < epochMicros(stamp) && epochMicros(stamp) <= epochMicros(until);
   await relations(runner, ns, within, result);
   const retired = new Map<string, Preference>();
+  const properties = new Map<string, JsonObject>();
   for await (const page of nodes(runner, ns, L_PROFILE)) {
     const from = page.map((row) => row.id as string);
     for (const row of await edgesAt(runner, ns, { from_label: L_PROFILE, to_label: L_ENTITY }, "from_in", from)) {
       const preference = preferenceOf(row);
+      properties.set(JSON.stringify([preference.id, preference.revision]), preference.properties);
       if (within(preference.created_at)) {
-        (preference.revision === 1 ? result.preferences_added : result.preferences_revised).push(preference);
+        if (preference.revision === 1) result.preferences_added.push(preference);
+        else result.preferences_revised.push({ ...preference, changes: null });
       }
       retire(retired, preference, within);
     }
   }
   result.preferences_retired = byRetirement(retired);
+  setChanges(result.preferences_revised, properties);
   for await (const page of nodes(runner, ns, L_TRACE)) {
     const rows = page.filter((row) => within(fromIso(row.created_at)) || within(fromIso(row.updated_at)));
     for (const trace of await decodeTraces(runner, ns, rows)) {
@@ -231,6 +316,7 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     versions.sort(order);
   }
   result.entities_created.sort((a, b) => comparePy(a.id, b.id));
+  result.entities_updated.sort((a, b) => comparePy(a.id, b.id) || epochMicros(a.at) - epochMicros(b.at));
   for (const tombstones of [result.entities_deleted, result.relations_deleted]) {
     tombstones.sort((a, b) => comparePy(a.id, b.id) || epochMicros(a.deleted_at) - epochMicros(b.deleted_at));
   }
@@ -253,7 +339,7 @@ function decisionEntities(trace: DecisionTrace): Set<string | null> {
  *
  * @param result (GraphDiff): the diff of the whole namespace, filtered in place.
  * @param entityId (string): the canonical entity id.
- * @return (GraphDiff): the same diff, holding only the entity's own creation and delete and the relations, preferences, decisions, and merges that name it.
+ * @return (GraphDiff): the same diff, holding only the entity's own creation, edits, and delete and the relations, preferences, decisions, and merges that name it.
  */
 export function aboutEntity(result: GraphDiff, entityId: string): GraphDiff {
   const relation = (r: Relation) => r.from_entity === entityId || r.to_entity === entityId;
@@ -261,6 +347,7 @@ export function aboutEntity(result: GraphDiff, entityId: string): GraphDiff {
     [p.subject_entity, p.value_entity, p.about_entity].includes(entityId);
   const merge = (m: GraphDiff["entities_merged"][number]) => m.survivor_id === entityId || m.absorbed_id === entityId;
   result.entities_created = result.entities_created.filter((e) => e.id === entityId);
+  result.entities_updated = result.entities_updated.filter((u) => u.id === entityId);
   result.entities_deleted = result.entities_deleted.filter((t) => t.id === entityId);
   result.relations_deleted = result.relations_deleted.filter(
     (t) => t.from_entity === entityId || t.to_entity === entityId,
@@ -296,6 +383,7 @@ export function diffTimeline(diff: GraphDiff): TimelineEvent[] {
     records.map((record) => ({ at: at(record)!, record }));
   const when: Record<TimelineChange, Array<Omit<TimelineEvent, "change">>> = {
     entity_created: timed(diff.entities_created, (e) => e.created_at),
+    entity_updated: timed(diff.entities_updated, (u) => u.at),
     relation_added: timed(diff.relations_added, (r) => r.created_at),
     relation_revised: timed(diff.relations_revised, (r) => r.created_at),
     relation_retired: timed(diff.relations_retired, (r) => r.invalidated_known_at),
@@ -362,7 +450,7 @@ function compareEvents(a: Position, b: Position): number {
  * @param change (TimelineChange): the change kind.
  * @return (ChangeList): the list's field name.
  */
-function field(change: TimelineChange): ChangeList {
+export function field(change: TimelineChange): ChangeList {
   const cut = change.lastIndexOf("_");
   const noun = change.slice(0, cut);
   return `${noun.endsWith("y") ? `${noun.slice(0, -1)}ies` : `${noun}s`}${change.slice(cut)}` as ChangeList;

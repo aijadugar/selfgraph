@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { type SelfGraph, ValidationError } from "../src/index.js";
 import { relevanceScore } from "../src/maintenance.js";
 import { NO_DELETES } from "../src/ops.js";
+import { summary, toJsonable } from "../src/output.js";
 import {
   ANN_AT_ACME,
   captureLog,
@@ -312,6 +313,34 @@ function suite(spec: StoreSpec) {
     const state = await cascadeState(one);
     expect(await cascadeState(batched)).toEqual(state);
     expect(state).toEqual([["person:keep"], [], ["decision:keep"], ["person:keep"], [null, 2]]);
+  });
+
+  it("names each item in decay and prune plans and prints them as short text", async () => {
+    const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    const [acme, globex] = [
+      await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2000-01-01" }),
+      await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2001-01-01" }),
+    ];
+    const decay = await g.maintenance.decay();
+    expect(decay.entity_details["person:ann"]).toEqual({ type: "Person", name: "Ann" });
+    const ends = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
+    expect(decay.relation_details).toEqual({ [globex!.id]: ends });
+    let lines = summary(toJsonable(decay))!.split("\n");
+    expect(lines[0]!.endsWith("half life 30 days: 3 entities, 1 relation scored")).toBe(true);
+    expect(lines.at(-1)!.endsWith(`  ${globex!.id}  person:ann -[WORKS_AT]-> company:globex`)).toBe(true);
+    const retired = await g.maintenance.prune({ retired_before: new Date() });
+    expect(retired.relation_details[acme!.id]!.matched).toEqual(["retired_before"]);
+    const plan = await g.maintenance.prune({ older_than: new Date() });
+    expect(Object.fromEntries(Object.entries(plan.entity_details).map(([k, v]) => [k, v.matched]))).toEqual(
+      Object.fromEntries(plan.entity_ids.map((id) => [id, ["older_than"]])),
+    );
+    expect(plan.entity_details["company:acme"]!.name).toBe("Acme");
+    expect(plan.relation_details[globex!.id]).toEqual({ ...ends, matched: ["endpoint"] });
+    lines = summary(toJsonable(plan))!.split("\n");
+    expect(lines[0]).toBe("prune would remove 3 entities, 2 relations");
+    expect(lines).toContain("- company:acme  Acme  (Company)  [older_than]");
+    expect(lines).toContain(`- ${globex!.id}  person:ann -[WORKS_AT]-> company:globex  [endpoint]`);
   });
 
   it("skips relations a contradiction invalidated", async () => {

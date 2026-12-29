@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from .._glob import ANY, DIRS, NAME_STAR, PATH_STAR, Glob, Token, char_class, literal
 
-__all__ = ["Rule", "parse_rules", "ignored"]
+__all__ = ["Rule", "parse_rules", "ignored", "translate"]
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ def _class(body: str, i: int) -> tuple[Token, int] | None:
     return None
 
 
-def _translate(body: str) -> list[Token]:
+def translate(body: str) -> list[Token]:
     """Translate the body of an ignore pattern into matcher tokens over a slash-separated path.
 
     @param body (str): the pattern without its negation, leading slash, or trailing slash.
@@ -149,7 +149,7 @@ def parse_rules(text: str, base: str) -> list[Rule]:
         if not line:
             continue
         try:
-            pattern = Glob([*(() if anchored else DIRS), *_translate(line)])
+            pattern = Glob([*(() if anchored else DIRS), *translate(line)])
         except ValueError:
             continue
         rules.append(Rule(base=base, pattern=pattern, negate=negate, dir_only=dir_only))

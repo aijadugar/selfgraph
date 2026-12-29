@@ -124,6 +124,7 @@ export async function judgeContradictions(
       ns,
       retirements.map(([edge, by, when]) => [edge, by, when ?? at] as const),
       at,
+      true,
     );
     return [
       ...kept,

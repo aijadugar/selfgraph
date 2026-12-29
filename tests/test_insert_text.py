@@ -1,6 +1,7 @@
 import logging
 import random
 import sys
+import types
 import unicodedata
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,7 @@ from selfgraph import (
     SelfGraph,
     SQLiteStore,
     ValidationError,
+    _ops,
 )
 from selfgraph import ids as _ids
 from selfgraph.extraction import basic
@@ -155,6 +157,45 @@ def test_retry_of_a_failed_entities_pass_retires_the_thing_relation_it_left(repl
     second = run(g.insert.text("Ann works at Acme.", source_id="doc", replace_source=replace_source))
     assert [w.code for w in second.warnings] == ["fact_retired_by_source"]
     assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == [("person:ann", "company:acme")]
+    assert sorted(e.id for e in run(g.entities.list()).items) == ["company:acme", "person:ann"]
+
+
+def test_retry_of_a_failed_entities_pass_keeps_a_thing_another_source_states():
+    llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
+    entities = llm.responses["_EntitiesOut"]
+    llm.responses["_EntitiesOut"] = RuntimeError("entities pass down")
+    g = fresh_graph("retry-thing-shared", llm=llm)
+    run(g.insert.text("Ann works at Acme.", source_id="doc"))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "Ann"}]}, source_id="other"))
+    llm.responses["_EntitiesOut"] = entities
+    run(g.insert.text("Ann works at Acme.", source_id="doc"))
+    assert sorted(e.id for e in run(g.entities.list()).items) == ["company:acme", "person:ann", "thing:ann"]
+
+
+def test_retry_of_a_failed_entities_pass_keeps_a_thing_edited_or_considered_since(monkeypatch):
+    llm = extracting_llm(
+        [("Person", "Ann"), ("Company", "Acme"), ("Person", "Bo")],
+        [("Ann", "WORKS_AT", "Acme"), ("Ann", "KNOWS", "Bo")],
+    )
+    entities = llm.responses["_EntitiesOut"]
+    llm.responses["_EntitiesOut"] = RuntimeError("entities pass down")
+    g = fresh_graph("retry-thing-edited", llm=llm)
+    run(g.insert.text("Ann works at Acme and knows Bo.", source_id="doc"))
+    run(g.entities.update("thing:ann", properties={"team": "Core"}))
+    run(g.entities.create("Zed", "Team"))
+    run(g.decisions.create("Pick a vendor", outcome_entity="team:zed", alternative_entities=["thing:acme"]))
+    llm.responses["_EntitiesOut"] = entities
+    looked = []
+    touching = _ops._traces_touching_entities
+
+    async def counted(runner, ns, eids):
+        looked.append(eids)
+        return await touching(runner, ns, eids)
+
+    monkeypatch.setattr(_ops, "_traces_touching_entities", counted)
+    run(g.insert.text("Ann works at Acme and knows Bo.", source_id="doc"))
+    assert sorted(e.id for e in run(g.entities.list(type="Thing")).items) == ["thing:acme", "thing:ann"]
+    assert looked[0] == ["thing:acme", "thing:bo"]
 
 
 def test_retry_of_a_failed_entities_pass_keeps_what_another_version_of_the_source_states():
@@ -442,7 +483,7 @@ def test_insert_text_without_llm_uses_ner_extractor(caplog):
     ],
 )
 def test_spacy_model_hint_names_the_running_python(monkeypatch, platform, python, hint):
-    monkeypatch.setattr(basic, "_SPACY", basic._SpacyCache(nlp=None, ready=True, has_lib=True))
+    monkeypatch.setattr(basic, "_SPACY", basic._SpacyCache({"en_core_web_sm": None}, has_lib=True))
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "executable", python)
     extractor = basic.NERExtractor("spacy")
@@ -464,7 +505,7 @@ def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(ca
     [
         ("# Acme Handbook\n\nAcme was founded in 2019 by Jane Doe.", ["Acme Handbook", "Acme", "Jane Doe"]),
         ("Company Handbook\nAnn works at Acme.", ["Company Handbook", "Ann", "Acme"]),
-        ("Attendees:\nAnn Smith\nBob Lee", ["Attendees", "Ann Smith", "Bob Lee"]),
+        ("Attendees:\nAnn Smith\nBob Lee", ["Ann Smith", "Bob Lee"]),
         ("Acme Report\r\nAnn works at Acme.", ["Acme Report", "Ann", "Acme"]),
         ("Ann\tSmith works at Acme.", ["Ann Smith", "Acme"]),
         ("Acme Report\fAnn works at Acme.", ["Acme Report", "Ann", "Acme"]),
@@ -551,7 +592,7 @@ def test_regex_extraction_resolves_a_possessive_name_to_the_plain_name():
             ["thing:sam-altman", "thing:altman", "thing:globex"],
         ),
         ("OpenAI's 2023 plan named OpenAI 2023. It's late.", ["thing:openai-2023"]),
-        ("Sam Altman's Board met James' team.", ["thing:sam-altman-s-board", "thing:james"]),
+        ("Sam Altman's Board met James' team.", ["thing:sam-altmans-board", "thing:james"]),
     ]:
         assert [e.id for e in run(g.insert.text(text)).entities] == ids, text
 
@@ -565,6 +606,11 @@ _OPENER_CASES = [
     ("Today, Grace Chen works at Hooli.", ["Grace Chen", "Hooli"]),
     ("Monday: Kim Novak met Leo Silva.", ["Kim Novak", "Leo Silva"]),
     ("Then June Carter joined NOW. In 2008 Obama won.", ["June Carter", "NOW", "Obama"]),
+    ("Met with Bob Stone. Attendees: Carol", ["Bob Stone", "Carol"]),
+    (
+        "Each of Ana's notes. Summary of Acme. One of Dana's runs the March of Dimes.",
+        ["Ana", "Acme", "Dana", "March of Dimes"],
+    ),
 ]
 
 
@@ -576,6 +622,46 @@ def test_regex_extraction_drops_sentence_openers_and_keeps_the_name_after_them()
     assert [r.from_entity for r in run(g.insert.text("Then Grace Chen used Postgres.")).relations] == [
         "thing:grace-chen"
     ]
+
+
+def test_regex_extraction_joins_names_by_of_and_drops_an_article_the_text_also_drops():
+    g = fresh_graph("of-article", extraction="regex")
+    for text, names in [
+        ("Ana studied at the University of Paris.", ["Ana", "University of Paris"]),
+        ("The Stripe team met Ana. Ana likes Stripe.", ["Stripe", "Ana"]),
+        ("La Marta vive en Madrid. Marta trabaja en Acme.", ["Marta", "Madrid", "Acme"]),
+        ("We flew from The Hague to Los Angeles.", ["The Hague", "Los Angeles"]),
+    ]:
+        assert [e.name for e in run(g.insert.text(text)).entities] == names, text
+
+
+def test_regex_extraction_links_no_names_across_list_items_rows_or_fields():
+    g = fresh_graph("lines", extraction="regex")
+    for text, pairs in [
+        ("- Alice likes tea\n- Bob likes coffee\n\nCarol approved the budget", set()),
+        ("name,city\nAlice,Paris\nBob,Berlin", {("thing:alice", "thing:paris"), ("thing:bob", "thing:berlin")}),
+        ("---\ntitle: Trip\nauthor: Dana\n---\nHello Erin", set()),
+        ("engineer,Alice\ndesigner,Bob\nAnn Lee,data analyst\nBo Ray,designer", set()),
+        ("engineer\tAlice\ndesigner\tBob", set()),
+        ("Alice | designer\nBob | writer", set()),
+        ("---\nauthor: Dana Smith, writer\n---\nhello Erin", set()),
+        ("Alice talked to Bob\nabout Acme", {("thing:alice", "thing:bob"), ("thing:bob", "thing:acme")}),
+    ]:
+        assert {(r.from_entity, r.to_entity) for r in run(g.insert.text(text)).relations} == pairs, text
+
+
+def test_insert_text_and_sync_take_an_extraction_tier_per_call():
+    llm = extracting_llm([("Person", "Ann")])
+    g = fresh_graph("call-extraction", llm=llm)
+    assert run(g.insert.text("Ann met Bob.", extraction="regex")).tiers["extraction"] == "regex"
+    run(g.insert.sync({"call-extraction": "Ann met Bob."}, extraction="regex"))
+    assert llm.calls == []
+    with pytest.raises(ValidationError) as caught:
+        run(fresh_graph("call-extraction-llm", extraction="regex").insert.text("Ann met Bob.", extraction="llm"))
+    assert caught.value.code == "llm_required"
+    with pytest.raises(ValidationError, match="extraction must be one of off, regex, spacy, llm") as wrong:
+        run(g.insert.text("Ann met Bob.", extraction="ner"))
+    assert wrong.value.field == "extraction"
 
 
 @pytest.mark.parametrize(
@@ -599,6 +685,66 @@ def test_regex_extraction_warns_that_it_skipped_text_without_capitals(text, name
     assert any(r.getMessage() == f"caseless_script: {message}" for r in caplog.records)
     for cased in ("Hawai\u02bbi joined Acme.", "Ἀθῆναι met Zoë.", "Acme acquired Globex."):
         assert [w.code for w in run(g.insert.text(cased)).warnings] == ["basic_extraction"], cased
+
+
+def test_spacy_tier_loads_the_model_selfgraph_spacy_model_names_and_hints_by_script(monkeypatch):
+    from selfgraph.extraction.basic import _SpacyCache
+
+    asked = []
+
+    def load(name):
+        asked.append(name)
+        raise OSError(name)
+
+    monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=load))
+    monkeypatch.setattr("selfgraph.extraction.basic._SPACY", _SpacyCache())
+    monkeypatch.delenv("SELFGRAPH_SPACY_MODEL", raising=False)
+    g = fresh_graph("spacy-model", extraction="spacy")
+
+    def hint(text):
+        return next(w.message for w in run(g.insert.text(text)).warnings if w.code == "basic_extraction")
+
+    assert "-m spacy download en_core_web_sm' for spaCy NER" in hint("Ann met Bob.")
+    japanese = hint("トヨタは愛知県に本社がある。")
+    assert "en_core_web_sm" not in japanese
+    assert "set SELFGRAPH_SPACY_MODEL to a spaCy model for the text's language" in japanese
+    monkeypatch.setenv("SELFGRAPH_SPACY_MODEL", "ja_core_news_sm")
+    assert "-m spacy download ja_core_news_sm' for spaCy NER" in hint("トヨタは名古屋にある。")
+    assert asked == ["en_core_web_sm", "ja_core_news_sm"]
+
+
+def test_a_new_spacy_model_extracts_unchanged_text_again_and_names_itself(monkeypatch):
+    from selfgraph.extraction.basic import _SpacyCache
+
+    def load(name):
+        def nlp(text):
+            bob = types.SimpleNamespace(label_="PER", text="Bob", start=2, end=3)
+            ann = types.SimpleNamespace(label_="PERSON", text="Ann", start=0, end=1)
+            tokens = [types.SimpleNamespace(i=i, pos_="X", dep_="", subtree=[], children=[]) for i in range(3)]
+            tokens[0].dep_, tokens[2].dep_ = "nsubj", "dobj"
+            tokens[0].subtree, tokens[2].subtree = [tokens[0]], [tokens[2]]
+            vars(tokens[1]).update(pos_="VERB", lemma_="", text="met", children=[tokens[0], tokens[2]])
+            return type("Doc", (list,), {"ents": [ann, bob]})(tokens)
+
+        return nlp
+
+    monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=load))
+    monkeypatch.setattr("selfgraph.extraction.basic._SPACY", _SpacyCache())
+    monkeypatch.delenv("SELFGRAPH_SPACY_MODEL", raising=False)
+    g = fresh_graph("spacy-switch", extraction="spacy")
+    res = run(g.insert.text("Ann met Bob.", source_id="a"))
+    assert [(e.type, e.name) for e in res.entities] == [("Person", "Ann"), ("Person", "Bob")]
+    assert [r.type for r in res.relations] == ["MET"]
+    assert run(g.insert.text("Ann met Bob.", source_id="a")).entities == []
+    monkeypatch.setenv("SELFGRAPH_SPACY_MODEL", "xx_test")
+    assert [e.name for e in run(g.insert.text("Ann met Bob.", source_id="a")).entities] == ["Ann", "Bob"]
+    assert run(g.insert.sync({"a": "Ann met Bob."})).sources[0].status == "unchanged"
+    monkeypatch.setenv("SELFGRAPH_SPACY_MODEL", "yy_test")
+    synced = run(g.insert.sync({"a": "Ann met Bob."}))
+    assert synced.sources[0].status == "updated"
+    message = next(w.message for w in synced.warnings if w.code == "extraction_settings_changed")
+    assert "with other chunking, spaCy model, or LLM settings and" in message
+    assert "this sync runs tier 'spacy' with model 'yy_test';" in message
 
 
 def test_extracted_relation_with_an_invalid_endpoint_is_dropped_with_a_warning():
@@ -1310,6 +1456,16 @@ def test_issue_342_dropped_preference_does_not_block_the_one_a_relation_states()
     assert result.warnings[0].message.startswith("dropped an extracted preference: ")
 
 
+@pytest.mark.parametrize(("sent", "read"), [('"0.8"', 0.8), ("true", 1.0)])
+def test_preference_strength_sent_as_text_or_boolean_passes_a_strict_parse(sent, read):
+    from selfgraph.extraction.extractor import _PreferencesOut
+
+    reply = (
+        f'{{"preferences": [{{"subject_entity": "Ann", "key": "food", "value_entity": "Soup", "strength": {sent}}}]}}'
+    )
+    assert _PreferencesOut.model_validate_json(reply, strict=True).preferences[0].strength == read
+
+
 class _RotatingLLM:
     def __init__(self):
         self.calls = 0
@@ -1418,3 +1574,23 @@ def test_text_without_source_id_is_kept_as_a_source_under_its_digest():
     assert run(g.retrieve("who leads payments")).context.splitlines()[0] == f"SOURCE | {text}"
     again = run(g.insert.text(text))
     assert (again.source_id, again.source_version, again.status) == (first.source_id, first.source_version, "unchanged")
+
+
+def test_first_spacy_load_runs_off_the_event_loop(monkeypatch):
+    import sys
+    import threading
+    import types
+
+    from selfgraph.extraction import basic
+
+    threads = []
+
+    def load(name):
+        """Note the thread that loads the model, then report it missing. @return (Any): never returns."""
+        threads.append(threading.current_thread())
+        raise OSError(name)
+
+    monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=load))
+    monkeypatch.setattr(basic, "_SPACY", basic._SpacyCache())
+    run(fresh_graph("spacy-thread", extraction="spacy").insert.text("Ann works at Acme."))
+    assert threads and threads[0] is not threading.main_thread()

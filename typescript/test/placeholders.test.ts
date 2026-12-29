@@ -65,7 +65,7 @@ function suite(spec: StoreSpec) {
 
   it("stores a placeholder typed and named from the id and reports it, and fails without the option", async () => {
     const g = open();
-    await expect(g.insert.facts(FACTS)).rejects.toThrow("relation endpoint not found");
+    await expect(g.insert.facts(FACTS)).rejects.toThrow("unknown references");
     expect(await g.entities.get("person:jane-doe")).toBeNull();
     const result = await g.insert.facts(FACTS, { placeholders: true, source_id: "memo" });
     expect(result.warnings.map((w) => [w.code, w.message])).toEqual([

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,34 @@ def test_a_second_run_over_unchanged_files_writes_nothing():
         [],
         [],
     )
+
+
+def test_a_go_interface_link_follows_the_methods_in_other_files(tmp_path):
+    pytest.importorskip("tree_sitter_go")
+    saved = "package p\n\nfunc (d *Disk) Save() error { return nil }\n"
+    types = "package p\n\ntype Store interface{ Save() error }\n\ntype Disk struct{}\n"
+    root = tree(tmp_path, {"a.go": types, "b.go": saved})
+    g = fresh_graph("code-go-methods-edit")
+    run(g.code.index(str(root)))
+    link = ("struct:a.go:disk", "interface:a.go:store")
+    [rel] = run(g.relations.list(type="IMPLEMENTS")).items
+    [evidence] = run(g.relations.evidence(rel.id)).items
+    assert (rel.from_entity, rel.to_entity, rel.properties) == (*link, {"lines": [5], "resolution": "methods"})
+    assert (evidence.source_id, evidence.quote) == ("a.go", "Disk struct{}")
+    assert types[evidence.start_offset : evidence.end_offset] == evidence.quote
+    assert statuses(run(g.code.index(str(root)))) == {}
+    before = datetime.now(timezone.utc).isoformat()
+    (root / "b.go").write_text(saved.replace("Save()", "Save(all bool)"), encoding="utf-8")
+    edited = run(g.code.index(str(root)))
+    assert statuses(edited) == {"a.go": "updated", "b.go": "updated"} and current(g, "IMPLEMENTS") == []
+    then = run(g.relations.list(type="IMPLEMENTS", as_of=before)).items
+    assert [(r.from_entity, r.to_entity) for r in then] == [link]
+    (root / "b.go").write_text(saved, encoding="utf-8")
+    run(g.code.index(str(root)))
+    assert current(g, "IMPLEMENTS") == [link]
+    (root / "b.go").unlink()
+    run(g.code.index(str(root)))
+    assert current(g, "IMPLEMENTS") == []
 
 
 def test_edit_rename_and_delete_retire_what_the_files_no_longer_contain(tmp_path):
