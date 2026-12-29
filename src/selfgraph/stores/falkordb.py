@@ -237,25 +237,45 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             await asyncio.sleep(0.02)
         state = {"until": sent + _WRITE_LEASE_MS / 1000}
         held = _HELD.set((self, state))
-        renew = asyncio.create_task(self._renew_lease(key, token, state))
+        done = asyncio.Event()
+        renew = asyncio.create_task(self._renew_lease(key, token, state, done))
         try:
             yield
         finally:
-            renew.cancel()
+            done.set()
             _HELD.reset(held)
             with suppress(Exception):
-                await self._redis("EVAL", _RELEASE, 1, key, token)
+                await asyncio.wait_for(self._release_writers(key, token, renew), _WRITE_LEASE_MS / 1000)
 
-    async def _renew_lease(self, key: str, token: str, state: dict[str, float]) -> None:
+    async def _release_writers(self, key: str, token: str, renew: asyncio.Task[None]) -> None:
+        """Wait for the last renewal and free the lease; the caller gives up after a lease term, when it is dead anyway.
+
+        Cancelling the renewal would drop the reply to a renewal already sent, leaving that request to reach the server
+        after the release, so the renewal is told to stop instead and its last request is drained first.
+
+        @param key (str): the lease key.
+        @param token (str): this write's token.
+        @param renew (asyncio.Task[None]): the renewal task, told to stop.
+        @return (None): nothing.
+        """
+        with suppress(Exception):
+            await renew
+        with suppress(Exception):
+            await self._redis("EVAL", _RELEASE, 1, key, token)
+
+    async def _renew_lease(self, key: str, token: str, state: dict[str, float], done: asyncio.Event) -> None:
         """Extend the write lease while this store still holds it, moving its expiry only when the server renewed it.
 
         @param key (str): the lease key.
         @param token (str): this write's token.
         @param state (dict[str, float]): the confirmed expiry, on the monotonic clock; 0 once the lease is lost.
-        @return (None): nothing; runs until cancelled or the lease is lost.
+        @param done (asyncio.Event): set when the write finishes.
+        @return (None): nothing; returns once done is set, or once the lease is lost.
         """
         while state["until"]:
-            await asyncio.sleep(_WRITE_LEASE_MS / 3000)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(done.wait(), _WRITE_LEASE_MS / 3000)
+                return
             sent = time.monotonic()
             try:
                 renewed = await self._redis("EVAL", _RENEW, 1, key, token, _WRITE_LEASE_MS)
