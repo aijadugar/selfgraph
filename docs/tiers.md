@@ -20,6 +20,20 @@ await graph.insert.text(text, resolver="fuzzy")               # one call
 print(graph.tiers)
 ```
 
+```typescript
+import { type LLMConfig, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
+
+const store = new SQLiteStore("graph.sqlite");
+const llm: LLMConfig = { provider: "anthropic", model: "claude-sonnet-5-5" };
+const text = "Jane Doe works at Acme.";
+let graph = new SelfGraph(store); // level: "balanced"
+graph = new SelfGraph(store, { level: "light" });
+graph = new SelfGraph(store, { llm, level: "max" });
+graph = new SelfGraph(store, { llm, contradiction: "llm" }); // one capability
+await graph.insert.text(text, { resolver: "fuzzy" }); // one call
+console.log(graph.tiers);
+```
+
 ## Ladders
 
 Cheapest tier first.
@@ -82,6 +96,10 @@ rejected.
 
 ```python
 graph = SelfGraph(store=store, llm=llm, level="max", max_tier="balanced")
+```
+
+```typescript
+const capped = new SelfGraph(store, { llm, level: "max", max_tier: "balanced" });
 ```
 
 | `max_tier` | Extraction | Resolution | Contradictions | Seeds | Reranking |
@@ -148,7 +166,7 @@ balanced ceiling, even when a per-call option asks for its model-backed tier.
 | `resolution` | At most three per candidate by default, only for unresolved matches in the similarity band. An explicit resolver can set `max_questions`. |
 | `contradiction` | At most one per new or changed relation with eligible rivals, and zero for unchanged relations. |
 | `seeds` | One query embedding plus batches of up to 64 entity texts with no stored vector for the current text and model per scanned page. |
-| `rerank` | One query embedding plus batches of up to 64 candidate context records whenever embedding reranking runs. |
+| `rerank` | One query embedding plus batches of up to 64 texts, the candidate passages (up to about 100) and the graph records, whenever embedding reranking runs. |
 
 These counts apply per SDK attempt. An LLM call that gets a 408, 409, 429 or
 5xx response is retried up to `max_retries` times, and the underlying libraries
@@ -167,6 +185,13 @@ result = await graph.insert.text("Ann works at Acme.")
 result.tiers   # {"extraction": "regex", "resolution": "default", "contradiction": "warn"}
 found = await graph.retrieve("Ann")
 found.tiers    # {"seeds": "bm25", "traversal": "bfs", "rerank": "off"}
+```
+
+```typescript
+const result = await graph.insert.text("Ann works at Acme.");
+result.tiers; // {"extraction": "regex", "resolution": "default", "contradiction": "warn"}
+const found = await graph.retrieve("Ann");
+found.tiers; // {"seeds": "bm25", "traversal": "bfs", "rerank": "off"}
 ```
 
 `extraction` reports the engine that ran, so it is `regex` when spaCy is not

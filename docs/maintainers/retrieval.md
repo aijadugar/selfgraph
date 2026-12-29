@@ -16,7 +16,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    accents but keeps such runs whole, and entity resolution and `entities.find`
    keep accents.
    Every entity is scored with BM25 plus a grep boost: a term that is a substring of the entity's text adds to its score.
-   BM25 uses `k1=0.5` and `b=0.65`, rounds every score to nine decimal places so
+   BM25 uses `k1=0.5` and `b=0.65` for entities, and `k1=1.6` and `b=0.8` for
+   passages, where a word that comes back says more about the topic. It rounds
+   every score to nine decimal places so
    Python and TypeScript select and report identical values, and ignores a plain
    plural ending, the same way `check_answerable` does, so
    `engineers` seeds an `Engineer` and `payments` seeds `Payment API`. A final
@@ -48,11 +50,13 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
 3. **Assemble.** Passages, relations, preferences, decisions, and entities are
    written nearest or highest-ranked first. A decision is as near as the
    nearest of its actor, outcome, alternatives, and step endpoints, ties going
-   to those not reversed, then to the lower id. Passages are scored across every
-   source behind the collected entities: a chunk ranks by BM25 over its text
-   and section, ignoring a plain plural ending and splitting code words, then
-   by the nearest entity that cites its
-   source and the chunk id. Passages that share the same section and text count
+   to those not reversed, then to the lower id. With a query, every quotable
+   chunk of the namespace is scored, as `search` scores passages: a chunk ranks
+   by BM25 over its text and section, ignoring a plain plural ending and
+   splitting code words, then by the chunk id. The filler words of a question,
+   such as `i`, `my`, and `find`, count a quarter of their weight in a passage
+   score. With `entity_ids`, only the
+   names, ties going to the source of the nearest one. Passages that share the same section and text count
    once in the corpus; the same text under a different section counts separately.
    A passage score also adds a phrase bonus: for each pair of query words next
    to each other in the query that are also next to each other in the passage,
@@ -65,16 +69,36 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    add this bonus.
    A query's camelCase words also count as their parts for passage scores, as
    `search` reads them.
-   With a query, every quotable chunk in the namespace is also scored by BM25,
-   as `search` scores passages, and its best six are fused with the six behind
-   the collected entities by reciprocal rank (`k=60`), ties going to the
-   collected ones. This quotes a fact held only in passage text.
-   The best six distinct chunks are kept, and take at most 60% of the budget.
-   Both lists and the fused one take a superseded chunk, whose facts were all
-   retired by the time read, only when fewer than six others are left. After the
+   With a query, the best 40 passages are considered.
+   The first three of these stay first. Then the names in the best eight (runs
+   of capitalized words, as extraction without an LLM reads them, at most 30 per
+   passage) are looked up in the other chunks. A name that 2 to 60 chunks hold
+   links them, a rarer one more strongly, the score of the passage it starts
+   from counts half, and two linked chunks come for each one of
+   the rest of the ranking. So an answer spread over two sources is found even
+   when the second shares no word with the query. A name made only of query
+   words links nothing, and text without capital letters has no links.
+   The three best stay first even when they share a source. After them, a
+   source's first passage goes before any source's second. At most `max_passages`
+   (40) are kept. They take 60% of the budget, and what the graph records leave of the other
+   40%, counted again in the rendered format when that is over the budget. A
+   `RELATED_TO` relation with no properties, certification, or conflict only
+   repeats that a text names two things together, so it leaves its space to the
+   passages and comes after the other relations, preferences, and decisions, and
+   with `rerank` after the entities too. An entity line with only a name and type
+   leaves its space as well, unless `rerank` orders the records.
+   A superseded chunk, whose facts were all retired by the time read, is taken
+   only when too few others are left; another copy of its text that is not
+   superseded stands for it. After the
    rerank tier and diversity, superseded chunks move behind the other passages
    and reversed decisions behind the others at the same distance, and neither
    counts as a repeat that moves another record down.
+   With a query, a passage of more than 100 tokens that comes after the first
+   30% of the budget is cut to its best run of whole sentences: up to 80 tokens,
+   or one longer sentence, with the most weight of distinct query stems, the
+   first run on a tie. Its offsets are counted back from the end of the chunk,
+   as a chunk that continues a table starts with a header row its offsets leave
+   out.
    The context never exceeds `budget_tokens`.
    The first relation, preference, decision, or entity line that does not fit
    ends the context, so a farther line never takes the place of a nearer one.
@@ -108,15 +132,15 @@ statistics and once to score, and keep only the best `k` in memory. A raw Cypher
 write from another process does not change the token, so a graph that already holds
 the index keeps it until the next SDK write. Scoring from the index still grows
 linearly with the graph, but costs far less than reading and tokenizing it.
-Passages read the chunks of every source behind the collected entities twice,
-a batch of source versions per query, once for corpus statistics and once to
-score. They retain one digest per distinct passage for the statistics. That cost
-grows linearly with the number of those sources. The evidence of the best six
-passages of each list, and every version of the facts it backs that the walk did not
-collect, are read to find the superseded ones; more passages are read only while
-fewer than six are current. A query also reads every
-source version and its chunks once, as `search` does, so that cost grows
-linearly with the stored text.
+With a query, passages read every quotable source version and its chunks once, a
+page of versions at a time, and score them from their word counts, so that cost
+grows linearly with the stored text. `SQLiteStore` reads the query's words and
+the linked names' words from its word index instead, without `as_of` or
+`source_ids`. With `entity_ids`, the chunks of every source behind the collected
+entities and facts are read, a batch of source versions per query. The evidence
+of the best `max_passages` passages, and every version of the facts it backs that
+the walk did not collect, are read to find the superseded ones; more passages are
+judged only while too few are current.
 
 **Seeding limits.**
 

@@ -70,6 +70,25 @@ async function reached(argv: string[]): Promise<GraphSettings> {
   return seen!;
 }
 
+it("mcp started on a terminal says on stderr that it serves over stdio", async () => {
+  const lines: string[] = [];
+  vi.mocked(runStdio).mockImplementation(async () => {});
+  vi.spyOn(process.stderr, "write").mockImplementation((chunk) => lines.push(String(chunk)) > 0);
+  const tty = process.stdin.isTTY;
+  try {
+    for (const on of [true, false]) {
+      process.stdin.isTTY = on;
+      await main(["--store", "neo4j", "mcp"]);
+    }
+  } finally {
+    process.stdin.isTTY = tty;
+  }
+  expect(lines).toEqual([
+    "selfgraph mcp: serving MCP over stdio, waiting for a client on stdin; run `selfgraph install` to set up an " +
+      "agent that starts it\n",
+  ]);
+});
+
 describe("graph settings surfaces", () => {
   it.each(SETTING_KEYS)("%s is a CLI flag and a SELFGRAPH_* variable for commands and mcp", async (key) => {
     const program = buildParser();

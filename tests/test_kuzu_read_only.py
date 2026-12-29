@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,7 +26,7 @@ FACTS = {
 }
 BOB = {"entities": [{"id": "person:bob", "type": "Person", "name": "Bob"}]}
 HOLD = (
-    f"import sys, time\nfrom selfgraph import {EmbeddedStore.__name__} as Store\nstore = Store(sys.argv[1], read_only=True)"
+    f"import sys, time\nfrom selfgraph import {EmbeddedStore.__name__} as Store\nstore = Store(sys.argv[1], read_only=len(sys.argv) < 3)"
     "\nprint('ready', flush=True)\ntime.sleep(60)"
 )
 
@@ -57,16 +58,17 @@ def drop_key_table(path: str, table: str = "K") -> None:
 
 
 @contextmanager
-def held_read_only(path: str):
+def held_read_only(path: str, *writes: str):
     """Hold a Kuzu database open read-only in another process for the duration of the block.
 
     @param path (str): the database path.
-    @return (Iterator[None]): the block runs while the other process holds the file.
+    @param writes (str): any value to hold it read-write instead.
+    @return (Iterator[subprocess.Popen]): the process that holds the file while the block runs.
     """
-    proc = subprocess.Popen([sys.executable, "-c", HOLD, path], stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen([sys.executable, "-c", HOLD, path, *writes], stdout=subprocess.PIPE, text=True)
     try:
         assert proc.stdout.readline() == "ready\n"
-        yield
+        yield proc
     finally:
         proc.kill()
         proc.wait()
@@ -154,6 +156,50 @@ def test_a_store_on_a_file_another_process_reads_opens_read_only_and_refuses_wri
     )
     assert locked.value.code == "store_locked"
     assert run(write_bob(path)) == "Bob"
+
+
+@pytest.mark.skipif(
+    not KUZU or (LADYBUG and sys.platform == "win32"), reason="LadybugStore holds no read lock on Windows"
+)
+def test_busy_timeout_waits_for_another_process_to_close_the_file():
+    path = built()
+    settings = GraphSettings(store=TEST_STORE, uri=path, kuzu_busy_timeout="30")
+    with held_read_only(path) as holder:
+        with pytest.raises(StoreError) as locked:
+            EmbeddedStore(path, read_only=False, busy_timeout=0.1)
+        assert locked.value.code == "store_locked"
+        release = threading.Timer(0.3, holder.kill)
+        release.start()
+        store = EmbeddedStore(path, busy_timeout=30)
+        assert (store._read_only, holder.wait() is None) == (False, False)
+        run(store.close())
+    with pytest.raises(StoreError, match="busy_timeout must be a non-negative number of seconds, got -1"):
+        EmbeddedStore(path, busy_timeout=-1)
+    seen = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(EmbeddedStore, "__init__", lambda self, path, **options: seen.append(options))
+        runtime._build_store(settings)
+    assert seen == [{"busy_timeout": 30.0}]
+
+
+@pytest.mark.skipif(TEST_STORE != "kuzu", reason="migrate reads a Kuzu source")
+@pytest.mark.parametrize("apart", [False, True])
+def test_migrate_waits_for_another_process_to_close_the_kuzu_source(tmp_path, apart):
+    path = built()
+    settings = GraphSettings(kuzu_busy_timeout="30")
+
+    async def names() -> list[str]:
+        if apart:
+            async with runtime._read_apart(path, {}, 30.0) as (found, _, _):
+                return found
+        copied = await runtime.migrate_graph(path, str(tmp_path / "copy.sqlite"), scope=settings)
+        return [row["namespace"] for row in copied["namespaces"]]
+
+    with held_read_only(path, "writes") as holder:
+        release = threading.Timer(1, holder.kill)
+        release.start()
+        assert run(names()) == ["default"]
+        release.join()
 
 
 @pytest.mark.skipif(not KUZU, reason="read_only is Kuzu's")

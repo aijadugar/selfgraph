@@ -14950,6 +14950,7 @@
   "lint": [
    {
     "code": "orphan_entity",
+    "severity": "info",
     "count": 1,
     "sample": [
      "gadget:c"
@@ -14957,6 +14958,7 @@
    },
    {
     "code": "unsupported_fact",
+    "severity": "warning",
     "count": 1,
     "sample": [
      "relation:ad"
@@ -14964,6 +14966,7 @@
    },
    {
     "code": "stale_decision_step",
+    "severity": "warning",
     "count": 1,
     "sample": [
      "decision:x"
@@ -14971,6 +14974,7 @@
    },
    {
     "code": "type_off_schema",
+    "severity": "warning",
     "count": 2,
     "sample": [
      "gadget:c",
@@ -14981,6 +14985,7 @@
   "lint_without_schema": [
    {
     "code": "orphan_entity",
+    "severity": "info",
     "count": 1,
     "sample": [
      "gadget:c"
@@ -14988,6 +14993,7 @@
    },
    {
     "code": "unsupported_fact",
+    "severity": "warning",
     "count": 1,
     "sample": [
      "relation:ad"
@@ -14995,6 +15001,7 @@
    },
    {
     "code": "stale_decision_step",
+    "severity": "warning",
     "count": 1,
     "sample": [
      "decision:x"

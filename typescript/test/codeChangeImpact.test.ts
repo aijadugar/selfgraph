@@ -11,6 +11,7 @@ import {
   DEFAULT_SETTINGS,
   type Entity,
   type Extractor,
+  type JsonObject,
   type SelfGraph,
   ValidationError,
 } from "../src/index.js";
@@ -35,7 +36,7 @@ const RENAMED =
 function facts(text: string) {
   const [path, ...rows] = text.split("\n").filter(Boolean) as [string, ...string[]];
   const fileId = `file:${path}`;
-  const entities: Array<{ id: string; type: string; name: string; properties: Record<string, unknown> }> = [
+  const entities: Array<{ id: string; type: string; name: string; properties: JsonObject }> = [
     { id: fileId, type: "File", name: path, properties: { path } },
   ];
   const relations: Array<{ from_entity: string; type: string; to_entity: string }> = [];

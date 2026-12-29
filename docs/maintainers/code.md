@@ -24,7 +24,9 @@ A run has the same steps in both SDKs:
    `_facts.py`, `facts.ts`).
 3. Call `resolve(project)` (`_resolve.py`, `resolve.ts`), which returns
    `ResolvedEdge`s: a source id, the two entity ids, a relation type, a span, a
-   quote, and how it was resolved.
+   quote, and how it was resolved. With `scip`, `settle` (`_scip_links.py`,
+   `scipLinks.ts`) then replaces the call edges that the indexes read by
+   `_scip.py` (`scip.ts`) decide.
 4. Turn each file and its edges into facts (`file_facts`) and write the files
    whose digest changed (`_index.py`, `index.ts`). An edge counts toward the
    digest of the file whose source id it names, so a file is written again when

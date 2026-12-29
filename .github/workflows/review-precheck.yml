@@ -1,8 +1,9 @@
 name: Review precheck
+run-name: "Review precheck #${{ github.event.pull_request.number }}"
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -77,15 +78,17 @@ jobs:
       - run: pip install ".[dev,tokenizer,kuzu]"
       - run: npm ci
         working-directory: typescript
-      - run: git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
-        env:
-          BASE: ${{ github.event.pull_request.base.ref }}
       - run: |
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")"
+          BASE="$(jq -r .base.ref <<< "$pr")"
+          PR_LABELS="$(jq -r '[.labels[].name] | join(",")' <<< "$pr")"
+          export PR_LABELS
+          git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
           git show "origin/${BASE}:scripts/precheck.py" > "$RUNNER_TEMP/precheck.py"
           PRECHECK_REPO="$PWD" python "$RUNNER_TEMP/precheck.py" --base "origin/${BASE}"
         env:
-          BASE: ${{ github.event.pull_request.base.ref }}
           SELFGRAPH_TEST_STORE: kuzu
           SELFGRAPH_TEST_STORES: kuzu
           PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}

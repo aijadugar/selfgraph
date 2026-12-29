@@ -28,7 +28,7 @@ from .models import (
 if TYPE_CHECKING:
     from .schema import PropertySpec, Schema
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 
 OSSIE_VERSION = "0.3.0.dev0"
 _OSSIE_TYPES = {
@@ -40,6 +40,7 @@ _OSSIE_TYPES = {
     "json": "String",
 }
 _UNSAFE = re.compile(r'[\\/:*?"<>|#^\[\]\x00-\x1f]')
+_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)", re.IGNORECASE)
 _STEM_MAX_BYTES = 200
 
 
@@ -75,9 +76,9 @@ def to_ossie(schema: Schema) -> dict[str, Any]:
     its from types, one per to type (Any when it lists none), named by its type plus the to type when there are
     several; it is ManyToOne when from max_count is 1 and OneToOne when to max_count is 1 too. A relation type with
     no from types is left out, as Ossie declares a relationship under a concept. Relation properties, aliases,
-    synonyms, definitions, mappings, certified flags, required flags, enums, patterns, min counts, and OneToMany
-    multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum and maximum
-    become requires expressions on its relationship.
+    synonyms, definitions, mappings, certified and closed flags, required flags, enums, patterns, min counts, and
+    OneToMany multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum
+    and maximum become requires expressions on its relationship.
 
     @param schema (Schema): the schema.
     @return (dict[str, Any]): the Ossie document; JSON is valid YAML, so it can be written as either.
@@ -112,6 +113,7 @@ def to_ossie(schema: Schema) -> dict[str, Any]:
                 "mappings": entity.mappings,
                 "definitions": entity.definitions,
                 "certified flag": entity.certified,
+                "closed flag": entity.closed,
                 "required flags": any(p.required for p in entity.properties),
                 "enums": any(p.enum is not None for p in entity.properties),
                 "patterns": any(p.pattern is not None for p in entity.properties),
@@ -130,6 +132,7 @@ def to_ossie(schema: Schema) -> dict[str, Any]:
                 "aliases": relation.aliases,
                 "synonyms": relation.synonyms,
                 "certified flag": relation.certified,
+                "closed flag": relation.closed,
                 "min counts": relation.from_.min_count is not None or relation.to.min_count is not None,
                 "OneToMany multiplicity": relation.from_.max_count != 1 and relation.to.max_count == 1,
             },
@@ -165,7 +168,8 @@ def to_ossie(schema: Schema) -> dict[str, Any]:
 
 
 def _stem(text: str) -> str:
-    """Make a note file name from text, replacing the characters file systems or Obsidian links reject.
+    """Make a note file name from text, replacing the characters file systems or Obsidian links reject, and adding a
+    "-" to a name Windows reserves, such as CON or COM1.
 
     @param text (str): the name.
     @return (str): the file name without extension, or "" when nothing usable is left.
@@ -173,6 +177,7 @@ def _stem(text: str) -> str:
     stem = _UNSAFE.sub("-", text)
     while (trimmed := stem.strip().strip(".")) != stem:
         stem = trimmed
+    stem = _RESERVED.sub(r"\1-", stem)
     raw = stem.encode("utf-8")
     if len(raw) <= _STEM_MAX_BYTES:
         return stem

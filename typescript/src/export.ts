@@ -21,6 +21,7 @@ export const OSSIE_TYPES: Record<string, string> = {
 };
 // biome-ignore lint/suspicious/noControlCharactersInRegex: file names must not hold control characters
 const UNSAFE = /[\\/:*?"<>|#^[\]\x00-\x1f]/g;
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i;
 const STEM_MAX_BYTES = 200;
 
 /**
@@ -69,7 +70,7 @@ function ossieRange({ type, minimum, maximum }: ParsedPropertySpec): Obj {
 /**
  * Render a schema as an Apache Ossie ontology document (spec 0.3.0.dev0).
  *
- * Each entity type becomes an EntityType concept that extends its parent. Each property becomes a ManyToOne relationship to the matching built-in value type. Each relation type becomes a relationship under every one of its from types, one per to type (Any when it lists none), named by its type plus the to type when there are several; it is ManyToOne when from max_count is 1 and OneToOne when to max_count is 1 too. A relation type with no from types is left out, as Ossie declares a relationship under a concept. Relation properties, aliases, synonyms, definitions, mappings, certified flags, required flags, enums, patterns, min counts, and OneToMany multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum and maximum become requires expressions on its relationship.
+ * Each entity type becomes an EntityType concept that extends its parent. Each property becomes a ManyToOne relationship to the matching built-in value type. Each relation type becomes a relationship under every one of its from types, one per to type (Any when it lists none), named by its type plus the to type when there are several; it is ManyToOne when from max_count is 1 and OneToOne when to max_count is 1 too. A relation type with no from types is left out, as Ossie declares a relationship under a concept. Relation properties, aliases, synonyms, definitions, mappings, certified and closed flags, required flags, enums, patterns, min counts, and OneToMany multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum and maximum become requires expressions on its relationship.
  *
  * @param raw (Schema | ParsedSchema): the schema.
  * @return (Obj): the Ossie document; JSON is valid YAML, so it can be written as either.
@@ -99,6 +100,7 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
       mappings: entity.mappings,
       definitions: entity.definitions,
       "certified flag": entity.certified,
+      "closed flag": entity.closed,
       "required flags": entity.properties.some((p) => p.required),
       enums: entity.properties.some((p) => p.enum !== undefined),
       patterns: entity.properties.some((p) => p.pattern !== undefined),
@@ -115,6 +117,7 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
       aliases: relation.aliases,
       synonyms: relation.synonyms,
       "certified flag": relation.certified,
+      "closed flag": relation.closed,
       "min counts": relation.from.min_count != null || relation.to.min_count != null,
       "OneToMany multiplicity": relation.from.max_count !== 1 && relation.to.max_count === 1,
     });
@@ -163,6 +166,7 @@ function stem(text: string): string {
   for (let trimmed = pyStrip(pyStrip(cleaned), "."); trimmed !== cleaned; trimmed = pyStrip(pyStrip(cleaned), ".")) {
     cleaned = trimmed;
   }
+  cleaned = cleaned.replace(RESERVED, "$1-");
   const raw = utf8(cleaned);
   if (raw.length <= STEM_MAX_BYTES) return cleaned;
   let end = STEM_MAX_BYTES;

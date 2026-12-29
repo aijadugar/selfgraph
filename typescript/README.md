@@ -25,7 +25,7 @@ npm install @hydradb/selfgraph kuzu                   # plus embedded Kuzu
 npm install @hydradb/selfgraph ai @ai-sdk/anthropic   # plus LLM extraction (any AI SDK provider)
 ```
 
-Node 20 or newer, ESM and CommonJS. **SQLite (`SQLiteStore`) requires Node 22.13 or newer** because it uses the built-in `node:sqlite`; an older Node raises `missing_package` for it, so use Kuzu there with `--store kuzu` (or `SELFGRAPH_STORE=kuzu`). Other optional packages (FalkorDB, js-tiktoken, the MCP SDK) and the provider list are in [TypeScript](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md#install).
+Node 20 or newer, ESM and CommonJS. It runs on servers only, not in a browser. **SQLite (`SQLiteStore`) requires Node 22.13 or newer** because it uses the built-in `node:sqlite`; an older Node raises `missing_package` for it, so use Kuzu there with `--store kuzu` (or `SELFGRAPH_STORE=kuzu`). Other optional packages (FalkorDB, js-tiktoken, the MCP SDK) and the provider list are in [TypeScript](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md#install).
 
 Each store needs this package next to `@hydradb/selfgraph`:
 

@@ -410,6 +410,27 @@ def test_a_passage_with_the_query_words_together_ranks_above_long_passages_with_
     assert PHRASE_NOTE in run(g.retrieve("where is the linear api key")).context
 
 
+def test_search_finds_an_emoji_name_and_arabic_words_with_or_without_the_article():
+    g = fresh_graph("search-script")
+    run(g.entities.create("🚀🔥", "Project"))
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("مدرسة كبيرة", source_id="bare", facts=none))
+    run(g.insert.text("زرت المدرسة", source_id="article", facts=none))
+    assert [h.id for h in run(g.search("🚀🔥", kinds=("entity",))).hits] == [ids.entity_id("Project", "🚀🔥")]
+    for query in ("مدرسة", "المدرسة", "بالمدرسة"):
+        found = run(g.search(query, kinds=("passage",))).hits
+        assert sorted(h.passage.source_id for h in found) == ["article", "bare"], query
+
+
+def test_search_and_retrieve_say_a_query_of_stopwords_has_no_terms():
+    g = fresh_graph("search-terms")
+    run(g.entities.create("Ann Lee", "Person"))
+    for query in ("where is it", "what is a", "I", "?!", "."):
+        assert (run(g.search(query)).reason, run(g.retrieve(query)).reason) == ("no_terms", "no_terms"), query
+    assert run(g.search("\U0001f680")).reason == "no_matches"
+    assert (run(g.search("zebra")).reason, run(g.retrieve("zebra")).reason) == ("no_matches", "no_seeds_matched")
+
+
 def test_phrase_bonus_needs_the_words_next_to_each_other_in_one_sentence_as_written():
     g = fresh_graph("search")
     texts = {
@@ -450,24 +471,25 @@ def test_a_full_passage_cache_drops_every_eighth_entry(monkeypatch):
 
 def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
     g = fresh_graph("search")
+    g.store.passage_index = None
     texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]
     for i, text in enumerate(texts):
         run(g.insert.text(text, source_id=f"s{i}"))
     retrieval._passage_docs.clear()
     first = run(g.search("charge card", kinds=["passage"]))
     cached = dict(retrieval._passage_docs)
-    tokenized, collected = [], []
-    real, collect = retrieval._token_list, retrieval._collect_passages
+    tokenized, chosen = [], []
+    real, choose = retrieval._token_list, retrieval._choose_passages
 
     async def spy(*args):
-        collected.append(await collect(*args))
-        return collected[-1]
+        chosen.append(await choose(*args))
+        return chosen[-1]
 
     monkeypatch.setattr(retrieval, "_token_list", lambda text: tokenized.append(text) or real(text))
-    monkeypatch.setattr(retrieval, "_collect_passages", spy)
+    monkeypatch.setattr(retrieval, "_choose_passages", spy)
     assert run(g.search("charge card", kinds=["passage"])) == first
     assert "Ann charges every card" in run(g.retrieve("Ann charges card")).context
-    assert [[copies[0][0] for copies in c] for c in collected] == [[texts[0]]]
+    assert [list(c) for c in chosen] == [[texts[0]]]
     assert len(cached) == len(texts)
     assert all(retrieval._passage_docs[key] is doc for key, doc in cached.items())
     assert not [t for t in tokenized if any(text in t for text in texts)]

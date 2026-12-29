@@ -117,6 +117,7 @@ async function showImpact(e, box) {
 const VERBS = {
   CALLS: "calls",
   CONSTRUCTS: "creates",
+  MAY_CALL: "may call",
   IMPORTS: "imports",
   EXTENDS: "extends",
   IMPLEMENTS: "implements",

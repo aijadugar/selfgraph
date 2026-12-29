@@ -6,6 +6,7 @@ import {
   type Extractor,
   type GraphPrimitives,
   ids,
+  type JsonObject,
   type LLMClient,
   NotFoundError,
   SelfGraph,
@@ -35,7 +36,7 @@ const PEOPLE = [
 const ACME = ids.relationId("person:ann", "WORKS_AT", "company:acme");
 const GLOBEX = ids.relationId("person:ann", "WORKS_AT", "company:globex");
 
-const annAt = (company: string, year?: number, properties?: Record<string, unknown>) =>
+const annAt = (company: string, year?: number, properties?: JsonObject) =>
   worksAt("person:ann", `company:${company}`, year, properties);
 
 const at = (year: number): Date => new Date(Date.UTC(year, 0, 1));
@@ -1406,6 +1407,7 @@ function suite(spec: StoreSpec): void {
       { source_id: "src-withdrawn" },
     );
     await g.insert.text("nothing happened.", { source_id: "src-withdrawn", replace_source: true });
+    await g.entities.update(annSmith, { aliases: ["Annie"] });
     await g.insert.facts(
       { relations: [{ from_entity: annSmith, type: "WORKS_AT", to_entity: "company:globex", event_time: at(2024) }] },
       { source_id: "src-globex" },

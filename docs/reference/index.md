@@ -5,6 +5,7 @@ both SDKs. See [TypeScript](../typescript.md) for differences in names and setup
 
 | Page | Covers |
 |------|--------|
+| [Glossary](../naming.md) | The basic words, the names that differ across options and results, and the field names. |
 | [Install](../install.md) | The package and its optional extras. |
 | [Inserting](../inserting.md) | Extracting from text, and writing ready facts. |
 | [Providers](../providers.md) | One client for generation, embeddings, and reranking through a gateway. |
@@ -14,11 +15,13 @@ both SDKs. See [TypeScript](../typescript.md) for differences in names and setup
 | [Entity resolution](../resolution.md) | Merging duplicate entities on insert, and undoing a merge. |
 | [Resources](../resources.md) | Typed CRUD over entities, relations, preferences, and decisions. |
 | [Code](../code.md) | Indexing source code into files, declarations, imports, and call sites, and resolving which declaration a call reaches. |
-| [Retrieval](../retrieval.md) | `retrieve`, how it seeds and traverses, `neighbors` and `find_path`, raw Cypher, and graph and facts export. |
+| [Retrieval](../retrieval.md) | `retrieve`, how it seeds and traverses, `neighbors` and `find_path`, and raw Cypher. |
+| [Changes between known times](../diffs.md) | `diff`: what was added, revised, retired, merged, and deleted between two times. |
+| [Export and backup](../exports.md) | Obsidian and facts export, snapshot backup and restore, and dropping a namespace. |
 | [Answering safely](../trust.md) | Readiness, answerability, hubs, and certified facts, for agents. |
 | [Maintenance](../maintenance.md) | Relevance decay, pruning once or on a schedule (`run`), merging duplicate relations, `migrate-attributes`, `rename-type`, and `duplicate-entities`. |
 | [Tracing](../tracing.md) | Spans for inserts, retrieval, code indexing, and LLM calls. |
-| [Backends](../backends.md) | The built-in stores and how to add your own. |
+| [Backends](../backends.md) | The built-in stores, how to add your own, and raw Cypher. |
 | [CLI](../cli.md) | The `selfgraph` command. |
 | [Studio](../studio.md) | The local web app to browse a graph and its code, and repair it. |
 | [Agent guide](../agents.md) | Set up, recall, and save, written for the agent. |

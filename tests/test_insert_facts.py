@@ -436,8 +436,14 @@ def test_facts_number_years_and_string_strengths_are_rejected_and_a_text_year_is
             {"relations": [{**joined, "event_time": "2021-13"}]},
             'relations[0].event_time: invalid ISO 8601 string: "2021-13"',
         ),
-        ({"relations": [{**joined, "event_time": 2021}]}, "relations[0].event_time: invalid input"),
-        ({"relations": [{**joined, "event_time": True}]}, "relations[0].event_time: invalid input"),
+        (
+            {"relations": [{**joined, "event_time": 2021}]},
+            "relations[0].event_time: expected an ISO 8601 string or a datetime, got number",
+        ),
+        (
+            {"relations": [{**joined, "event_time": True}]},
+            "relations[0].event_time: expected an ISO 8601 string or a datetime, got boolean",
+        ),
         (
             {"relations": [{**joined, "evidence": [{"source_id": "s", "confidence": "0.5"}]}]},
             "relations[0].evidence[0].confidence: expected number",
@@ -448,7 +454,10 @@ def test_facts_number_years_and_string_strengths_are_rejected_and_a_text_year_is
             {"preferences": [{**likes, "event_time": "20210304T"}]},
             'preferences[0].event_time: invalid ISO 8601 string: "20210304T"',
         ),
-        ({"decisions": [{"title": "t", "event_time": 1700000000}]}, "decisions[0].event_time: invalid input"),
+        (
+            {"decisions": [{"title": "t", "event_time": 1700000000}]},
+            "decisions[0].event_time: expected an ISO 8601 string or a datetime, got number",
+        ),
         (
             {"decisions": [{"title": "t", "event_time": "soon", "steps": []}]},
             'decisions[0].event_time: invalid ISO 8601 string: "soon"',

@@ -1,9 +1,11 @@
 import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
+import { dumps, loadsStored } from "./internal/json.js";
 import { comparePy, cpLen, deepEqual, PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr, pyStrip, utf8 } from "./internal/py.js";
-import { toIso } from "./internal/time.js";
-import { childEdgeId, L_CHUNK, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
+import { epochMicros, fromIso, now, toIso } from "./internal/time.js";
+import { childEdgeId, L_CHUNK, L_EVIDENCE, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
+import { evidenceAt } from "./maintenance.js";
 import {
   type Evidence,
   type InsertWarning,
@@ -15,8 +17,8 @@ import {
   type QuoteCheck,
   type QuoteDrift,
 } from "./models.js";
-import { requireCleanEvidence } from "./ops.js";
-import { dumps, toJsonable } from "./output.js";
+import * as ops from "./ops.js";
+import { dumps as resultDumps, toJsonable } from "./output.js";
 import type { GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { evidenceOf } from "./serde.js";
 import { isUnstorable } from "./validate.js";
@@ -66,12 +68,12 @@ export async function insertVersion(
   const texts = (items: readonly object[]) =>
     items
       .map((item) => Object.entries(toJsonable(item) as JsonObject).filter(([, v]) => !empty(v)))
-      .map((fields) => dumps(Object.fromEntries(fields)))
+      .map((fields) => resultDumps(Object.fromEntries(fields)))
       .sort(comparePy);
   const { entities, relations, preferences, decisions } = facts;
   const rows = [entities, relations, preferences, decisions].map(texts);
   const digest = ids.contentHash(
-    utf8(dumps({ entities: rows[0], relations: rows[1], preferences: rows[2], decisions: rows[3] })),
+    utf8(resultDumps({ entities: rows[0], relations: rows[1], preferences: rows[2], decisions: rows[3] })),
   );
   if (replaceSource) return ids.sourceVersionId(sourceId, digest);
   let version = ids.textVersionId(sourceId, "");
@@ -105,6 +107,7 @@ export async function recordSource(
   },
 ): Promise<[string, Evidence[]]> {
   const sourceId = args.source_id;
+  ids.requireIdSize("source", sourceId);
   const text = args.parsed_text ?? "";
   const sv = args.version ?? ids.textVersionId(sourceId, text, args.sizes ?? null);
   const sourceNode = ids.sourceNodeId(sourceId);
@@ -142,15 +145,27 @@ export async function recordSource(
       },
     ];
   });
+  await writeChunks(runner, ns, sv, chunks);
+
+  return [sv, [evidenceOf({ source_id: sourceId, source_version: sv, chunk_id: null })]];
+}
+
+/**
+ * Write the chunks of a source version and link them to it.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param version (string): the source version id.
+ * @param chunks (NodeRow[]): the chunk ids and properties.
+ */
+async function writeChunks(runner: GraphPrimitives, ns: string, version: string, chunks: NodeRow[]): Promise<void> {
   await runner.upsertNodes(ns, L_CHUNK, chunks);
   await runner.createEdges(
     ns,
     L_SOURCE_VERSION,
     L_CHUNK,
-    chunks.map(([cid]) => [R_HAS_CHUNK, sv, cid, { ns, id: childEdgeId(R_HAS_CHUNK, cid), revision: 1 }]),
+    chunks.map(([cid]) => [R_HAS_CHUNK, version, cid, { ns, id: childEdgeId(R_HAS_CHUNK, cid), revision: 1 }]),
   );
-
-  return [sv, [evidenceOf({ source_id: sourceId, source_version: sv, chunk_id: null })]];
 }
 
 /**
@@ -202,6 +217,358 @@ export async function linkVersion(
     id: childEdgeId(R_HAS_VERSION, version),
     revision: 1,
   });
+}
+
+type Replacement = { at: string; by: string; known_at: string; until: string | null; valid_until?: string };
+
+const replacements = (row: Props | null): Replacement[] =>
+  row === null ? [] : [...loadsStored<Replacement[]>(row, "replacements_json", [], "array")];
+
+/**
+ * Read every version node of some sources, linked or not.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceIds (readonly string[]): the source ids.
+ * @return (Map<string, Props[]>): the version rows of each source that has any.
+ */
+async function versionsBySource(
+  runner: GraphPrimitives,
+  ns: string,
+  sourceIds: readonly string[],
+): Promise<Map<string, Props[]>> {
+  const found = new Map<string, Props[]>();
+  for (const row of await ops.nodesWhere(runner, ns, L_SOURCE_VERSION, "source_id", sourceIds)) {
+    const sourceId = row.source_id as string;
+    found.set(sourceId, [...(found.get(sourceId) ?? []), row]);
+  }
+  return found;
+}
+
+/**
+ * Whether a source's only unreplaced version can move to a source that has none, or whose move stopped just before the
+ * old version was marked replaced: the new version was last held back by the old one, which has no replacement by it
+ * from that time.
+ *
+ * @param old (readonly Props[]): the version rows of the source the text moves from.
+ * @param next (readonly Props[]): the version rows of the source it moves to.
+ * @param source (string): the version id of the text under the old source.
+ * @param target (string): the version id of the text under the new source.
+ * @return (boolean): true when the move can start or finish.
+ */
+function canMove(old: readonly Props[], next: readonly Props[], source: string, target: string): boolean {
+  const held = ops.unreplaced(old);
+  if (held.length !== 1 || held[0] !== source) return false;
+  const live = ops.unreplaced(next);
+  if (live.length !== 1 || live[0] !== target) return !live.length;
+  const last = replacements(next.find((r) => r.id === target)!).at(-1);
+  if (last?.by !== source) return false;
+  return replacements(old.find((r) => r.id === source)!).every((r) => r.by !== target || r.known_at !== last.until);
+}
+
+/**
+ * Match each new source to the one gone source that held its text, when no other source has that text.
+ *
+ * A gone source with evidence recorded by hand does not match, since that evidence has no version to move with. Nor does
+ * a new one that held the text before with other facts or passages, which the move would make current again.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param digests (ReadonlyMap<string, string>): each given source id with its textDigest.
+ * @param unread (readonly string[]): the source ids still there whose text was not given.
+ * @param gone (readonly string[]): the source ids that are gone.
+ * @param fresh ((sourceId: string, version: Props) => boolean): whether a stored version has this run's extraction settings, and the event time and metadata given for the new source id.
+ * @return (Map<string, string>): each moved source's new id with its old one.
+ */
+export async function findMoves(
+  runner: GraphPrimitives,
+  ns: string,
+  digests: ReadonlyMap<string, string>,
+  unread: readonly string[],
+  gone: readonly string[],
+  fresh: (sourceId: string, version: Props) => boolean,
+): Promise<Map<string, string>> {
+  const moves = new Map<string, string>();
+  const old = await versionsBySource(runner, ns, gone);
+  const held = [...old].flatMap(([sourceId, rows]) => {
+    const live = new Set(ops.unreplaced(rows));
+    return live.size ? [[sourceId, live] as const] : [];
+  });
+  if (!held.length) return moves;
+  const next = await versionsBySource(runner, ns, [...digests.keys()]);
+  const given = new Map<string, number>();
+  for (const digest of digests.values()) given.set(digest, (given.get(digest) ?? 0) + 1);
+  for (const [sourceId, digest] of digests) {
+    const rows = next.get(sourceId) ?? [];
+    if (given.get(digest)! > 1 || rows.some((r) => !r.replaced_by && !r.replacements_json)) continue;
+    const found = held.filter(([s, live]) => live.has(ids.sourceVersionId(s, digest))).map(([s]) => s);
+    if (found.length !== 1) continue;
+    const from = found[0]!;
+    const source = ids.sourceVersionId(from, digest);
+    const stored = old.get(from)!;
+    if (
+      fresh(sourceId, stored.find((r) => r.id === source)!) &&
+      canMove(stored, rows, source, ids.sourceVersionId(sourceId, digest))
+    ) {
+      moves.set(sourceId, from);
+    }
+  }
+  const copies = new Map<string, string>();
+  for (const moved of moves.keys()) {
+    for (const s of unread) copies.set(ids.sourceVersionId(s, digests.get(moved)!), moved);
+  }
+  for (const [version, row] of await ops.nodesById(runner, ns, L_SOURCE_VERSION, [...copies.keys()])) {
+    if (row.replaced_by == null) moves.delete(copies.get(version)!);
+  }
+  const manual = [...moves.values()].map((sourceId) => `${sourceId}:manual`);
+  const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "source_version", manual);
+  const byHand = new Set(rows.map((r) => r.source_id));
+  const out = new Map<string, string>();
+  for (const [moved, from] of moves) {
+    if (byHand.has(from)) continue;
+    const [source, target] = [from, moved].map((s) => ids.sourceVersionId(s, digests.get(moved)!)) as [string, string];
+    const row = next.get(moved)?.find((r) => r.id === target) ?? null;
+    if (!(await holdsMore(runner, ns, from, source, row))) out.set(moved, from);
+  }
+  return out;
+}
+
+/**
+ * Read the evidence rows of one version of a source.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param version (string): the version id.
+ * @return (Props[]): the rows, ordered by id.
+ */
+async function versionEvidence(
+  runner: GraphPrimitives,
+  ns: string,
+  sourceId: string,
+  version: string,
+): Promise<Props[]> {
+  const equals = { source_id: sourceId, source_version: version };
+  return ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, { equals }));
+}
+
+/**
+ * Read the passages of one source version.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param version (string): the version id.
+ * @return (Map<number, Props>): each passage's properties without its id, by index.
+ */
+async function versionChunks(runner: GraphPrimitives, ns: string, version: string): Promise<Map<number, Props>> {
+  const filter = { from_label: L_SOURCE_VERSION, to_label: L_CHUNK, type: R_HAS_CHUNK };
+  const linked = (await ops.edgesAt(runner, ns, filter, "from_in", [version])).map((e) => e.to_id);
+  const rows = await ops.nodesById(runner, ns, L_CHUNK, linked);
+  return new Map([...rows.values()].map(({ id: _, ...row }) => [Number(row.index), row]));
+}
+
+/**
+ * Whether a retired version of the text under the new source has evidence or passages the moved one does not.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param old (string): the source id that is gone.
+ * @param version (string): its version id.
+ * @param target (Props | null): the version stored under the new source id, or null.
+ * @return (boolean): false too when the target is current or holds what a stopped run of this move copied.
+ */
+async function holdsMore(
+  runner: GraphPrimitives,
+  ns: string,
+  old: string,
+  version: string,
+  target: Props | null,
+): Promise<boolean> {
+  if (!target?.replaced_by || target.replaced_by === version) return false;
+  const [next, id] = [target.source_id as string, target.id as string];
+  const copies = new Map(copiesOf(await versionEvidence(runner, ns, old, version), next, id));
+  for (const row of await versionEvidence(runner, ns, next, id)) {
+    const copy = copies.get(row.id as string);
+    if (copy === undefined || (row.values_json ?? null) !== (copy.values_json ?? null)) return true;
+  }
+  const chunks = await versionChunks(runner, ns, version);
+  return [...(await versionChunks(runner, ns, id))].some(([index, chunk]) => !deepEqual(chunks.get(index), chunk));
+}
+
+/**
+ * Move the only current version of a source that is gone to a new source id, with its passages and evidence.
+ *
+ * The new version is written as replaced by the old one, so nothing counts it until its passages, evidence, and link
+ * are stored. It is then made current, and the old version is marked replaced by it last, from the same time, which is
+ * after the last copy was written, so no known_at read finds neither. Stopped at any write, the old version is still current, so running the move again finishes it. The old version keeps its own passages and evidence
+ * for as_of and known_at reads.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param old (string): the source id that is gone.
+ * @param next (string): the source id that has its text now.
+ * @param digest (string): the textDigest of that text.
+ * @return (boolean): false, with nothing written, when the stored versions no longer allow the move.
+ */
+export async function moveSource(
+  runner: GraphPrimitives,
+  ns: string,
+  old: string,
+  next: string,
+  digest: string,
+): Promise<boolean> {
+  ids.requireIdSize("source", next);
+  await ops.lockKeys(runner, ns, [ids.sourceNodeId(old), ids.sourceNodeId(next)]);
+  const sourceId = ids.sourceVersionId(old, digest);
+  const targetId = ids.sourceVersionId(next, digest);
+  const rows = await versionsBySource(runner, ns, [old, next]);
+  const [held, taken] = [rows.get(old) ?? [], rows.get(next) ?? []];
+  const source = held.find((r) => r.id === sourceId);
+  const target = taken.find((r) => r.id === targetId) ?? null;
+  if (source === undefined) return false;
+  if (target !== null && !target.replaced_by && source.replaced_by === targetId) return true;
+  if (!canMove(held, taken, sourceId, targetId)) return false;
+  if (await holdsMore(runner, ns, old, sourceId, target)) return false;
+  const evidence = await versionEvidence(runner, ns, old, sourceId);
+  const since =
+    target === null || target.replaced_by
+      ? await copyVersion(runner, ns, source, target, next, targetId, evidence)
+      : await makeCurrent(runner, ns, target, await copyEvidence(runner, ns, evidence, next, targetId));
+  const history = [...replacements(source), { at: since, by: targetId, known_at: since, until: null }];
+  const mark = { ...source, replaced_at: since, replaced_by: targetId, replacements_json: dumps(history) };
+  const targets = ops.dedupList(evidence.map((row) => row.target_id as string));
+  const support = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets);
+  const live = await ops.liveSources(runner, ns, support, new Map([[sourceId, mark]]));
+  await ops.writeSourceCounts(runner, ns, new Map(targets.map((t) => [t, live.get(t)?.size ?? 0])));
+  await runner.upsertNode(ns, L_SOURCE_VERSION, sourceId, mark);
+  return true;
+}
+
+/**
+ * Store a version under another source id with its passages and evidence, and make it current as the last write.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param source (Props): the stored version to copy.
+ * @param target (Props | null): the replaced version stored under the new source id, or null.
+ * @param next (string): the new source id.
+ * @param version (string): the version id under the new source id.
+ * @param evidence (readonly Props[]): the evidence rows of the stored version.
+ */
+async function copyVersion(
+  runner: GraphPrimitives,
+  ns: string,
+  source: Props,
+  target: Props | null,
+  next: string,
+  version: string,
+  evidence: readonly Props[],
+): Promise<string> {
+  const from = source.id as string;
+  const stamp = toIso(now())!;
+  const history = replacements(target);
+  if (target?.replaced_by !== from) {
+    const start = target !== null ? stamp : ((source.event_time ?? source.created_at) as string);
+    if (history.length) Object.assign(history.at(-1)!, { until: stamp, valid_until: stamp });
+    history.push({ at: start, by: from, known_at: stamp, until: null });
+  }
+  const last = history.at(-1)!;
+  const applied = appliedFields(source);
+  const base: Props = target ?? { ...source, id: version, source_id: next, created_at: stamp };
+  const row: Props = {
+    ...base,
+    extraction_fingerprint: source.extraction_fingerprint,
+    ...(base.incomplete ? { incomplete: null } : {}),
+    ...(deepEqual(applied, appliedFields(base)) ? {} : { applied_json: pyJsonDumps(applied, { sortKeys: true }) }),
+    replaced_at: last.at,
+    replaced_by: from,
+    replacements_json: dumps(history),
+  };
+  const node = ids.sourceNodeId(next);
+  const held = (await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(source.source_id as string))) ?? { ns };
+  await runner.upsertNode(ns, L_SOURCE, node, { ...held, id: node, source_id: next });
+  await runner.upsertNode(ns, L_SOURCE_VERSION, version, row);
+
+  const chunks = [...(await versionChunks(runner, ns, from))].map(([index, chunk]): NodeRow => {
+    const cid = ids.chunkId(version, index);
+    return [cid, { ...chunk, id: cid }];
+  });
+  await writeChunks(runner, ns, version, chunks);
+
+  await copyEvidence(runner, ns, evidence, next, version);
+  await linkVersion(runner, ns, next, version);
+
+  return makeCurrent(runner, ns, row, now());
+}
+
+/**
+ * Make a copied version current from a time, or from later when it already is.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param row (Props): the version as stored, last replaced by the one it was copied from.
+ * @param at (Date | null): when its last copied evidence was written, or null when it has none.
+ * @return (string): when it became current.
+ */
+async function makeCurrent(runner: GraphPrimitives, ns: string, row: Props, at: Date | null): Promise<string> {
+  const history = replacements(row);
+  const last = history.at(-1)!;
+  if (last.until && (at === null || epochMicros(at) <= epochMicros(fromIso(last.until)!))) return last.until;
+  const until = toIso(at)!;
+  Object.assign(last, { until, valid_until: until });
+  const current = { ...row, replaced_at: null, replaced_by: null, replacements_json: dumps(history) };
+  await runner.upsertNode(ns, L_SOURCE_VERSION, row.id as string, current);
+  return until;
+}
+
+/**
+ * Point the evidence of a stored version at the same text's version of another source.
+ *
+ * @param evidence (readonly Props[]): the evidence rows of the stored version.
+ * @param next (string): the other source id.
+ * @param version (string): the version id under the other source.
+ * @return (NodeRow[]): the rows to write, each with its id.
+ */
+function copiesOf(evidence: readonly Props[], next: string, version: string): NodeRow[] {
+  return evidence.map((item) => {
+    const prefix = `${item.source_version}:`;
+    const held = (item.chunk_id as string | null | undefined) ?? null;
+    const chunk_id = held?.startsWith(prefix) ? `${version}:${held.slice(prefix.length)}` : held;
+    return evidenceAt({ ...item, source_id: next, source_version: version, chunk_id }, item.target_id as string);
+  });
+}
+
+/**
+ * Record the evidence of a stored version under the same text's version of another source.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param evidence (readonly Props[]): the evidence rows of the stored version.
+ * @param next (string): the other source id.
+ * @param version (string): the version id under the other source.
+ * @return (Date | null): when the newest of the rows was written, or null without any.
+ */
+async function copyEvidence(
+  runner: GraphPrimitives,
+  ns: string,
+  evidence: readonly Props[],
+  next: string,
+  version: string,
+): Promise<Date | null> {
+  const copies = copiesOf(evidence, next, version);
+  const stored = await ops.nodesById(
+    runner,
+    ns,
+    L_EVIDENCE,
+    copies.map(([evid]) => evid),
+  );
+  const stamp = toIso(now());
+  const rows = copies.map(
+    ([evid, row]): NodeRow => [evid, { ...row, created_at: stored.get(evid)?.created_at ?? stamp }],
+  );
+  if (rows.length) await runner.upsertNodes(ns, L_EVIDENCE, rows);
+  const written = rows.map(([, row]) => fromIso(row.created_at)!);
+  return written.reduce<Date | null>((a, b) => (a !== null && epochMicros(a) >= epochMicros(b) ? a : b), null);
 }
 
 const SPACE = new RegExp(`^[${PY_WS_CLASS}]$`, "u");
@@ -410,7 +777,7 @@ export async function checkQuotes(
   const warnings: InsertWarning[] = [];
   const locate = (ev: ParsedEvidenceInput): ParsedEvidenceInput => {
     if (ev.source_id !== sourceId || !ev.quote) return ev;
-    requireCleanEvidence(ev);
+    ops.requireCleanEvidence(ev);
     const found = findQuote(foldedText, at, ev.quote, ev.start_offset, ev.end_offset);
     if (found === null) {
       const message = `quote ${pyRepr(ev.quote)} is not in the text of source ${pyRepr(sourceId)}; the relation was stored without it`;

@@ -1,4 +1,5 @@
 import { ValidationError } from "./errors.js";
+import { escapeHidden } from "./internal/payload.js";
 import { comparePy, isPlainObject, pyJsonDumps } from "./internal/py.js";
 import type { Entity, Evidence, NeighborsResult, PathResult, Relation, RetrievalResult, Subgraph } from "./models.js";
 import { toJsonable } from "./output.js";
@@ -60,20 +61,40 @@ function walked(result: NeighborsResult | PathResult): {
 }
 
 /**
- * Escape text for a quoted Mermaid label, writing each special character as its #code; entity.
+ * Comment lines that say a walk was cut short, and that a path walk found no path, whose ends are drawn alone.
  *
- * @param text (string): the text.
- * @return (string): the escaped text.
+ * @param result (NeighborsResult | PathResult): the walk.
+ * @param comment (string): the diagram language's comment mark.
+ * @return (string[]): the lines, or nothing for a whole walk.
  */
-const mermaid = (text: string): string => text.replace(MERMAID_UNSAFE, (c) => `#${c.codePointAt(0)};`);
+const notes = (result: NeighborsResult | PathResult, comment: string): string[] => [
+  ...(result.truncated ? [`    ${comment} ${CUT}`] : []),
+  ...("steps" in result && !result.found ? [`    ${comment} no path was found`] : []),
+];
 
 /**
- * Escape text for a quoted DOT string with backslashes.
+ * Escape text for a quoted Mermaid label, writing each special or invisible character as its #code; entity.
  *
  * @param text (string): the text.
  * @return (string): the escaped text.
  */
-const dot = (text: string): string => text.replace(DOT_UNSAFE, (c) => DOT_CODES[c]!);
+const mermaid = (text: string): string =>
+  escapeHidden(
+    text.replace(MERMAID_UNSAFE, (c) => `#${c.codePointAt(0)};`),
+    (point) => `#${point};`,
+  );
+
+/**
+ * Escape text for a quoted DOT string with backslashes, writing each invisible character as a shown \\uXXXX.
+ *
+ * @param text (string): the text.
+ * @return (string): the escaped text.
+ */
+const dot = (text: string): string =>
+  escapeHidden(
+    text.replace(DOT_UNSAFE, (c) => DOT_CODES[c]!),
+    (point) => `\\\\u${point.toString(16).padStart(4, "0")}`,
+  );
 
 /**
  * Render a neighbors or path result as a Mermaid flowchart, nodes and edges in id order, the ends and a cut marked.
@@ -85,7 +106,7 @@ export function neighborsMermaid(result: NeighborsResult | PathResult): string {
   const { entities, names, edges, ends } = walked(result);
   return [
     "flowchart LR",
-    ...(result.truncated ? [`    %% ${CUT}`] : []),
+    ...notes(result, "%%"),
     ...entities.map((e) => `    ${names.get(e.id)}["${mermaid(e.name)} (${mermaid(e.type)})"]`),
     ...edges.map((r) => `    ${names.get(r.from_entity)} -->|"${mermaid(r.type)}"| ${names.get(r.to_entity)}`),
     ...ends.flatMap(([mark, id]) => [
@@ -109,7 +130,7 @@ export function neighborsDot(result: NeighborsResult | PathResult): string {
   };
   return [
     "digraph {",
-    ...(result.truncated ? [`    // ${CUT}`] : []),
+    ...notes(result, "//"),
     ...entities.map(node),
     ...edges.map((r) => `    "${names.get(r.from_entity)}" -> "${names.get(r.to_entity)}" [label="${dot(r.type)}"];`),
     "}",

@@ -99,6 +99,7 @@ OPTIONS: dict[str, str] = {
     "newest_first": "Order the versions from newest to oldest.",
     "note": "Why the entities are merged, kept on the merge record.",
     "now": f"Time to score against, {_TIME}; default the current time.",
+    "number_passages_only": "With numbered, number only the source passages, for an answer that cites source text.",
     "numbered": "Number each context record so an answer can cite it as [n].",
     "old": "Type name to change, ignoring case.",
     "older_than": f"Remove items last touched before this time, {_TIME}.",
@@ -126,6 +127,7 @@ OPTIONS: dict[str, str] = {
     "revision": "Version number to correct; default the current one.",
     "schema": "SelfGraph schema object to use for this call instead of the server's.",
     "schema_mode": "How strictly to check facts against the schema; default the server's mode.",
+    "scip": "SCIP index files inside the server's working directory, built for the project beforehand.",
     "seeds": "How to find the seed entities; default the server's level.",
     "set_properties": "Properties to add or change.",
     "since": f"Start of the window, not included, {_TIME}.",
@@ -170,7 +172,7 @@ TOOL_OPTIONS: dict[str, dict[str, str]] = {
         "limit": "Most entities to return.",
         "max_depth": "Most hops to follow; default until nothing new is reached.",
         "tests": "true lists only what is in test code.",
-        "types": "Relation types to follow; default CALLS, CONSTRUCTS, and REFERENCES.",
+        "types": "Relation types to follow; default CALLS, CONSTRUCTS, and REFERENCES. MAY_CALL holds possible calls.",
     },
     "code_unused": {
         "limit": "Most functions to return.",
@@ -185,7 +187,7 @@ TOOL_OPTIONS: dict[str, dict[str, str]] = {
     "end_relation": {"evidence": "Records that say it ended, shaped as in create_relation."},
     "find_entities": {"limit": "Most matches to return.", "name": "Name or alias to look up, ignoring case."},
     "forget_source": {"dry_run": "With mode erase, return what would be deleted and write nothing."},
-    "sync_folder": {"dry_run": "List the sources that would be added, updated, and removed, and write nothing."},
+    "sync_folder": {"dry_run": "List the sources that would be added, updated, moved, and removed, and write nothing."},
     "graph_diff": {"limit": "Most changes on one page."},
     "insert_facts": _DEFAULT_TIME
     | {
@@ -197,6 +199,7 @@ TOOL_OPTIONS: dict[str, dict[str, str]] = {
     "list_entities": {"name": "Exact current name to match, case included."},
     "list_preferences": {"key": "Preference key to match."},
     "list_relations": {"type": "Relation type to match."},
+    "maintenance_decay": {"full_result": "Return every score instead of the 50 lowest of each list and counts."},
     "maintenance_duplicate_entities": {
         "limit": "Most groups to return.",
         "type": "Entity type to scan; types it may merge with are included.",

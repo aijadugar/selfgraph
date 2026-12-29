@@ -108,8 +108,8 @@ async function nodeCheck(settings: GraphSettings, folder: string): Promise<Check
  * @return (Promise<Check>): the store row.
  */
 async function openCheck(settings: GraphSettings, where: string): Promise<Check> {
-  const { store, uri, auth, database, tenant, sub_tenant, namespace, sqlite_busy_timeout } = settings;
-  const kept = { store, uri, auth, database, tenant, sub_tenant, namespace, sqlite_busy_timeout };
+  const { store, uri, auth, auth_env, database, tenant, sub_tenant, namespace, sqlite_busy_timeout } = settings;
+  const kept = { store, uri, auth, auth_env, database, tenant, sub_tenant, namespace, sqlite_busy_timeout };
   try {
     const graph = SelfGraph.connect({
       ...DEFAULT_SETTINGS,
@@ -225,7 +225,7 @@ function packageCheck(settings: GraphSettings | null): Check {
 export async function doctorReport(given: GraphSettings): Promise<{ ok: boolean; checks: Check[] }> {
   const rows = [check("version", "ok", `selfgraph ${version} on Node ${process.versions.node}`)];
   const settings = { ...given, ...Object.fromEntries(ignoredSettings(given).map((key) => [key, null])) };
-  for (const [name, meant] of misspeltEnv(settings.llm_api_key_env))
+  for (const [name, meant] of misspeltEnv(settings.llm_api_key_env, process.env, settings.auth_env ?? null))
     rows.push(check("settings", "warn", misspeltEnvText(name, meant), `rename ${name} to ${meant}`));
   let valid: GraphSettings | null = null;
   try {

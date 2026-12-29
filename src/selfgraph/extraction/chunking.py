@@ -20,7 +20,7 @@ Chunking = Literal["tokens", "markdown"]
 CHUNKINGS: tuple[Chunking, ...] = ("tokens", "markdown")
 DEFAULT_CHUNK_SIZE = 512
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 
 
 @dataclass

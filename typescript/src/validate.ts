@@ -2,7 +2,7 @@ import { ValidationError } from "./errors.js";
 import { dumps } from "./internal/json.js";
 import { FORMAT_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
-import { parseIso, toIso } from "./internal/time.js";
+import { parseIso, timeProblem, toIso } from "./internal/time.js";
 
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ids and quotes must not hold control characters
@@ -26,7 +26,10 @@ const KEY_SYNONYMS: Readonly<Record<string, string>> = {
   subject: "from_entity",
   predicate: "type",
   object: "to_entity",
+  source: "from_entity",
+  target: "to_entity",
 };
+const KEY_CHOICES: Readonly<Record<string, readonly string[]>> = { limit: ["max_nodes", "k"] };
 
 /**
  * Report whether text holds an unpaired surrogate, which cannot be UTF-8 encoded.
@@ -118,8 +121,9 @@ export function requireJsonDepth(name: string, value: unknown): void {
  * @param value (unknown): the JSON-shaped value.
  * @param depth (number): the current nesting depth.
  * @param safeInts (boolean): reject a bigint, or an integer-valued number, outside +/-(2^53 - 1), which JSON.parse would round.
+ * @param key (string | undefined): the top-level key the value sits under, named by the unsafe integer error.
  */
-export function requireCleanJson(name: string, value: unknown, depth = 0, safeInts = true): void {
+export function requireCleanJson(name: string, value: unknown, depth = 0, safeInts = true, key?: string): void {
   if (depth > MAX_JSON_DEPTH) {
     throw new ValidationError(`${name} is nested too deeply; keep it under ${MAX_JSON_DEPTH} levels`);
   }
@@ -128,29 +132,16 @@ export function requireCleanJson(name: string, value: unknown, depth = 0, safeIn
     if (isUnstorable(value)) {
       throw new ValidationError(`${name} values cannot contain NUL or unpaired surrogate characters`);
     }
-  } else if (typeof value === "bigint") {
-    if (safeInts && (value > MAX_SAFE_BIGINT || value < -MAX_SAFE_BIGINT)) {
-      throw new ValidationError(`${name} integer ${value} is outside the safe range; store it as a string`, {
-        field: name,
-      });
-    }
-  } else if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new ValidationError(`${name} cannot hold NaN or Infinity; use a finite number or a string`);
-    }
-    if (safeInts && Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      throw new ValidationError(`${name} integer ${BigInt(value)} is outside the safe range; store it as a string`, {
-        field: name,
-      });
-    }
+  } else if (typeof value === "bigint" || typeof value === "number") {
+    requireStorableNumber(name, value, safeInts, key);
   } else if (value instanceof Date) {
     throw new ValidationError(`${name} cannot hold Date values; use an ISO 8601 string`);
   } else if (Array.isArray(value)) {
-    for (const item of value) requireCleanJson(name, item, depth + 1, safeInts);
+    for (const item of value) requireCleanJson(name, item, depth + 1, safeInts, key);
   } else if (isPlainObject(value)) {
-    for (const [key, item] of Object.entries(value)) {
-      if (hasControl(key)) throw new ValidationError(`${name} keys cannot contain control or surrogate characters`);
-      requireCleanJson(name, item, depth + 1, safeInts);
+    for (const [k, item] of Object.entries(value)) {
+      if (hasControl(k)) throw new ValidationError(`${name} keys cannot contain control or surrogate characters`);
+      requireCleanJson(name, item, depth + 1, safeInts, depth ? key : k);
     }
   } else {
     throw new ValidationError(`${name} cannot hold ${typeName(value)} values; use plain JSON`);
@@ -158,13 +149,50 @@ export function requireCleanJson(name: string, value: unknown, depth = 0, safeIn
 }
 
 /**
+ * Reject NaN, Infinity, and, when safeInts is set, an integer JSON.parse would round.
+ *
+ * @param name (string): the field name for the message.
+ * @param value (bigint | number): the number.
+ * @param safeInts (boolean): reject an integer outside +/-(2^53 - 1).
+ * @param key (string | undefined): the top-level key the number sits under.
+ */
+function requireStorableNumber(name: string, value: bigint | number, safeInts: boolean, key: string | undefined): void {
+  if (typeof value === "bigint") {
+    if (safeInts && (value > MAX_SAFE_BIGINT || value < -MAX_SAFE_BIGINT)) throw unsafeInteger(name, key);
+    return;
+  }
+  if (!Number.isFinite(value)) {
+    throw new ValidationError(`${name} cannot hold NaN or Infinity; use a finite number or a string`);
+  }
+  if (safeInts && Number.isInteger(value) && !Number.isSafeInteger(value)) throw unsafeInteger(name, key);
+}
+
+/**
+ * The error for an integer JSON.parse would round, naming the key it sits under.
+ *
+ * @param name (string): the field name for the message.
+ * @param key (string | undefined): the top-level key the integer sits under.
+ * @return (ValidationError): the error, with that key as its field when there is one.
+ */
+function unsafeInteger(name: string, key: string | undefined): ValidationError {
+  const target = key === undefined ? "it" : pyRepr(key);
+  return new ValidationError(`${name} integer is outside the safe range; store ${target} as a string`, {
+    field: key ?? name,
+  });
+}
+
+/**
  * Validate a value is a non-empty string with no control or surrogate characters.
  *
  * @param label (string): the field name for the error message.
  * @param value (unknown): the value to check.
- * @param field (string | undefined): the argument at fault, for the error's field.
+ * @param field (string | undefined): the argument at fault, for the error's field; undefined takes the label's last word, unless that is id.
  */
-export function requireStr(label: string, value: unknown, field?: string): asserts value is string {
+export function requireStr(
+  label: string,
+  value: unknown,
+  field: string | undefined = /(?:^| )(?!id$)([^ ]+)$/.exec(label)?.[1],
+): asserts value is string {
   if (typeof value !== "string") {
     throw new ValidationError(`${label} must be a string, got ${typeName(value)}`, { field });
   }
@@ -271,8 +299,10 @@ export function suggestKey(key: string, valid: readonly string[], maxEdits = 2):
   const prefixed = valid.find((candidate) => candidate.startsWith(`${key}_`));
   if (prefixed !== undefined) return prefixed;
   let best: string | null = null;
-  let limit = Math.min(maxEdits, cpLen(key) - 1);
+  const length = cpLen(key);
+  let limit = Math.min(maxEdits, length - 1);
   for (const candidate of valid) {
+    if (Math.abs(length - cpLen(candidate)) > limit) continue;
     const distance = editDistance(key, candidate);
     if (distance <= limit) {
       best = candidate;
@@ -282,7 +312,7 @@ export function suggestKey(key: string, valid: readonly string[], maxEdits = 2):
   return best ?? valid.find((candidate) => candidate.endsWith(`_${key}`)) ?? null;
 }
 
-const LISTED_KEYS = 8;
+export const LISTED_KEYS = 8;
 
 /**
  * The suffix that offers a suggested name, or "" without one.
@@ -303,7 +333,10 @@ export function didYouMean(suggestion: string | null): string {
  * @return (string): the suffix, such as "; did you mean 'name'? (valid keys: id, type, name)", or "".
  */
 export function keyHint(key: string, valid: readonly string[], noun = "keys"): string {
-  let hint = didYouMean(suggestKey(key, valid));
+  const choices = (Object.hasOwn(KEY_CHOICES, key) ? KEY_CHOICES[key]! : []).filter((name) => valid.includes(name));
+  let hint = choices.length
+    ? `; did you mean ${choices.map((name) => pyRepr(name)).join(" or ")}?`
+    : didYouMean(suggestKey(key, valid));
   if (valid.length > 0 && valid.length <= LISTED_KEYS) hint += ` (valid ${noun}: ${valid.join(", ")})`;
   return hint;
 }
@@ -389,6 +422,7 @@ export function requireOptionalText(field: string, value: unknown, lines = false
 export function requireDatetime(field: string, value: unknown): void {
   if (value === null || value === undefined) return;
   if (!(value instanceof Date)) throw new ValidationError(`${field} must be a datetime, got ${typeName(value)}`);
+  if (Number.isNaN(value.getTime())) throw new ValidationError(`${field} is an invalid date`, { field });
   try {
     toIso(value);
   } catch (exc) {
@@ -449,6 +483,8 @@ export function parseTime(value: unknown, field: string, at: Date | null = null,
     const parsed = new Date(
       (at ?? new Date()).getTime() - Number(match[1]) * RELATIVE_MS[match[2] as keyof typeof RELATIVE_MS],
     );
+    if (Number.isNaN(parsed.getTime()))
+      throw new ValidationError(`${field} is outside the representable datetime range`);
     requireDatetime(field, parsed);
     return parsed;
   }
@@ -456,10 +492,7 @@ export function parseTime(value: unknown, field: string, at: Date | null = null,
   try {
     parsed = parseIso(value);
   } catch {
-    throw new ValidationError(
-      `invalid ${field}: ${pyRepr(value)} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)`,
-      { field },
-    );
+    throw new ValidationError(`invalid ${field}: ${pyRepr(value)} ${timeProblem(value, relative)}`, { field });
   }
   requireDatetime(field, parsed);
   return parsed;

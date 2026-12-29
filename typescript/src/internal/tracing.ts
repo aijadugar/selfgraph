@@ -1,15 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Attributes } from "@opentelemetry/api";
+import type { Attributes, Span } from "@opentelemetry/api";
 import { SelfGraphError } from "../errors.js";
 import type {
   CodeIndexResult,
   InsertResult,
+  InsertWarning,
   NeighborsResult,
   PathResult,
   RetrievalResult,
   SearchResult,
   SyncResult,
 } from "../models.js";
+import { logNamespace } from "./log.js";
 import { isMissing, runtimeImport } from "./optional.js";
 import { countLlm } from "./telemetry.js";
 
@@ -67,10 +69,23 @@ function api(): Promise<Api | null> {
 }
 
 /**
+ * Mark a span as failed with the error's SelfGraph code, or internal_error.
+ *
+ * @param otel (Api): the OpenTelemetry API.
+ * @param span (Span): the span.
+ * @param exc (unknown): the error.
+ */
+function fail(otel: Api, span: Span, exc: unknown): void {
+  const code = exc instanceof SelfGraphError ? exc.code : "internal_error";
+  span.setAttributes({ "selfgraph.error.code": code, "error.type": code });
+  span.setStatus({ code: otel.SpanStatusCode.ERROR, message: code });
+}
+
+/**
  * Run a call inside a span of the selfgraph tracer, or plainly when OpenTelemetry is not installed.
  *
  * @param name (string): the span name.
- * @param attributes (Attributes): the attributes known before the call.
+ * @param attributes (Attributes): the attributes known before the call; a namespace also names the call's log messages.
  * @param run (() => Promise<T>): the call.
  * @param describe ((result: T) => Attributes): the attributes of its result, counts and tiers only.
  * @return (T): the call's result; an error sets the span status and its code and is thrown unchanged.
@@ -84,6 +99,11 @@ export async function traced<T>(
   if (name === "selfgraph.llm") {
     const call = run;
     run = () => countLlm(attributes["selfgraph.llm.task"], call);
+  }
+  const namespace = attributes["selfgraph.namespace"];
+  if (typeof namespace === "string") {
+    const call = run;
+    run = () => logNamespace.run(namespace, call);
   }
   const outer = usageScope.getStore();
   const sink: Usage = { input_tokens: 0, output_tokens: 0, reported: false };
@@ -128,9 +148,7 @@ async function spanned<T>(
       if (describe) span.setAttributes(describe(result));
       return result;
     } catch (exc) {
-      const code = exc instanceof SelfGraphError ? exc.code : "internal_error";
-      span.setAttributes({ "selfgraph.error.code": code, "error.type": code });
-      span.setStatus({ code: otel.SpanStatusCode.ERROR, message: code });
+      fail(otel, span, exc);
       throw exc;
     } finally {
       const usage = name === "selfgraph.llm" ? used(sink) : null;
@@ -143,6 +161,64 @@ async function spanned<T>(
       span.end();
     }
   });
+}
+
+/**
+ * Start a span that has no children, such as a wait, and return the function that ends it.
+ *
+ * @param name (string): the span name.
+ * @return ((exc?: unknown) => void): ends the span, as failed when given an error; later calls do nothing.
+ */
+export async function openSpan(name: string): Promise<(exc?: unknown) => void> {
+  const otel = await api();
+  if (otel === null) return () => {};
+  const span = otel.trace.getTracer("selfgraph").startSpan(name);
+  let open = true;
+  return (exc?: unknown) => {
+    if (!open) return;
+    open = false;
+    if (exc !== undefined) fail(otel, span, exc);
+    span.end();
+  };
+}
+
+/**
+ * Wrap some async methods of a resource class in spans named selfgraph.<prefix>.<method> in snake case.
+ *
+ * @param cls ({ prototype: object }): the class whose instances hold the graph as graph.
+ * @param prefix (string): the resource, such as entities.
+ * @param names (string[]): the methods.
+ */
+export function traceMethods(cls: { prototype: object }, prefix: string, names: string[]): void {
+  const proto = cls.prototype as Record<string, unknown>;
+  for (const name of names) {
+    const fn = proto[name] as (...args: unknown[]) => Promise<unknown>;
+    const span = `selfgraph.${prefix}.${name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)}`;
+    const wrapped = function (this: { graph: { namespace: string } }, ...args: unknown[]) {
+      return traced(span, { "selfgraph.namespace": this.graph.namespace }, () => fn.apply(this, args));
+    };
+    Object.defineProperty(wrapped, "name", { value: name });
+    proto[name] = wrapped;
+  }
+}
+
+/**
+ * Name the LLM task, and the provider and model when the client has a model_id such as openai/gpt-4o-mini.
+ *
+ * @param task (string): extraction, resolution, or contradiction.
+ * @param client (unknown): the LLM client.
+ * @return (Attributes): the attributes.
+ */
+export function llmAttributes(task: string, client: unknown): Attributes {
+  const id = (client as { model_id?: unknown } | null | undefined)?.model_id;
+  if (typeof id !== "string" || !id) return { "selfgraph.llm.task": task };
+  const at = id.indexOf("/");
+  if (at < 0 || at === id.length - 1) return { "selfgraph.llm.task": task, "gen_ai.request.model": id };
+  return {
+    "selfgraph.llm.task": task,
+    "gen_ai.provider.name": id.slice(0, at),
+    "gen_ai.request.model": id.slice(at + 1),
+  };
 }
 
 /** Flush the spans a batching tracer provider still holds before the process exits, waiting at most two seconds. */
@@ -182,6 +258,27 @@ function statusCounts(prefix: string, statuses: string[]): Attributes {
 }
 
 /**
+ * Count the warnings and list their distinct codes.
+ *
+ * @param warnings (InsertWarning[]): the result's warnings.
+ * @return (Attributes): selfgraph.warnings, and selfgraph.warning_codes in sorted order when there are any.
+ */
+function warningAttributes(warnings: InsertWarning[]): Attributes {
+  const codes = [...new Set(warnings.map((w) => w.code))].sort();
+  return { "selfgraph.warnings": warnings.length, ...(codes.length ? { "selfgraph.warning_codes": codes } : {}) };
+}
+
+/**
+ * Name why a read came back empty.
+ *
+ * @param reason (string | null): the result's reason, such as no_seeds_matched, or null.
+ * @return (Attributes): selfgraph.reason, or nothing when the result has no reason.
+ */
+function reasonAttributes(reason: string | null): Attributes {
+  return reason === null ? {} : { "selfgraph.reason": reason };
+}
+
+/**
  * Count what an insert wrote, with the tiers that ran.
  *
  * @param result (InsertResult): the insert result.
@@ -194,7 +291,7 @@ export function insertAttributes(result: InsertResult): Attributes {
     "selfgraph.preferences": result.preferences.length,
     "selfgraph.decisions": result.decisions.length,
     "selfgraph.merges": result.merges.length,
-    "selfgraph.warnings": result.warnings.length,
+    ...warningAttributes(result.warnings),
     ...tierAttributes(result.tiers),
   };
 }
@@ -210,7 +307,8 @@ export function syncAttributes(result: SyncResult): Attributes {
   return {
     "selfgraph.sources": statuses.length,
     ...statusCounts("selfgraph.sources", statuses),
-    "selfgraph.warnings": result.warnings.length,
+    "selfgraph.sources.moved": statuses.filter((s) => s === "moved").length,
+    ...warningAttributes(result.warnings),
   };
 }
 
@@ -226,6 +324,8 @@ export function retrieveAttributes(result: RetrievalResult): Attributes {
     "selfgraph.entities": result.subgraph.entities.length,
     "selfgraph.relations": result.subgraph.relations.length,
     "selfgraph.hubs": result.hubs.length,
+    "selfgraph.truncated": result.truncated === true,
+    ...reasonAttributes(result.reason),
     ...tierAttributes(result.tiers),
   };
 }
@@ -242,6 +342,7 @@ export function searchAttributes(result: SearchResult): Attributes {
     "selfgraph.hits": result.hits.length,
     "selfgraph.entities": entities,
     "selfgraph.passages": result.hits.length - entities,
+    ...reasonAttributes(result.reason),
     ...tierAttributes(result.tiers),
   };
 }
@@ -282,6 +383,6 @@ export function codeIndexAttributes(result: CodeIndexResult): Attributes {
     "selfgraph.files": statuses.length,
     ...statusCounts("selfgraph.files", statuses),
     "selfgraph.skipped": result.skipped.length,
-    "selfgraph.warnings": result.warnings.length,
+    ...warningAttributes(result.warnings),
   };
 }

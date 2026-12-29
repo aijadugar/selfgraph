@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from collections.abc import Mapping
@@ -17,11 +18,12 @@ _STATUS_STYLES = {
     "created": "green",
     "ready": "green",
     "updated": "yellow",
+    "moved": "yellow",
     "removed": "red",
     "failed": "red",
     "not ready": "red",
 }
-_STATUSES = ("added", "updated", "removed", "failed", "unchanged")
+_STATUSES = ("added", "updated", "moved", "removed", "failed", "unchanged")
 _CHANGES = ("created", "updated", "unchanged")
 _RECORDS = ("entities", "relations", "preferences", "decisions")
 _LOWEST = 10
@@ -60,6 +62,19 @@ def output_mode(flag: str | None, env: str | None, tty: bool) -> str:
     return ("text" if tty else "json") if mode == "auto" else mode
 
 
+def log_level(env: str | None) -> int | None:
+    """Resolve SELFGRAPH_LOG_LEVEL (debug, info, warning, or error, in any case) to a logging level, None when unset."""
+    if not env:
+        return None
+    if env.lower() not in ("debug", "info", "warning", "error"):
+        raise ValidationError(
+            f"log_level must be one of debug, info, warning, error, got {env!r}",
+            code="invalid_setting",
+            field="log_level",
+        )
+    return logging.getLevelName(env.upper())
+
+
 def color_on(flag: str | None, env: Mapping[str, str], tty: bool) -> bool:
     """Whether to color a stream: --color, else NO_COLOR, else FORCE_COLOR, else a terminal whose TERM is not dumb."""
     if flag in ("always", "never"):
@@ -93,7 +108,10 @@ def _score(value: float) -> str:
 
 
 def _record_line(item: object, color: bool) -> str | None:
-    """One line for an entity or a relation, or None for anything else."""
+    """One line for an entity, a relation, or an evidence record, or None for anything else."""
+    if isinstance(item, dict) and "source_version" in item and "quote" in item and "id" not in item:
+        quote = "" if item["quote"] is None else '  "' + item["quote"] + '"'
+        return f"{paint(item['source_id'] or '', 'cyan', color)}  {item['source_version'] or ''}{quote}"
     if not isinstance(item, dict) or not isinstance(item.get("id"), str) or "type" not in item:
         return None
     if "from_entity" in item and "to_entity" in item:
@@ -127,6 +145,11 @@ def _diff_counts(entry: dict[str, Any]) -> Mapping[str, int] | None:
     return (entry.get("counts") or {}).get("source_diff") or {k: len(diff[k]) for k in ("added", "kept", "retired")}
 
 
+def moved_name(source_id: str, moved_from: str | None) -> str:
+    """The name a line gives a source, such as "b.md from a.md" for a moved one."""
+    return source_id if moved_from is None else f"{source_id} from {moved_from}"
+
+
 def _changed(status: str, name: str, counts: Mapping[str, int] | None, color: bool) -> str:
     """One line for a changed source or file, such as "added a.md (2 added, 0 kept, 0 retired)"."""
     tail = "" if counts is None else f" ({counts['added']} added, {counts['kept']} kept, {counts['retired']} retired)"
@@ -141,7 +164,9 @@ def _sync(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
     statuses = {k: sum(s["status"] == k for s in data["sources"]) for k in _STATUSES}
     statuses["unchanged"] += (data.get("counts") or {}).get("unchanged", 0)
     count = sum(statuses.values())
-    lines = [_changed(s["status"], s["source_id"], _diff_counts(s), color) for s in changed]
+    lines = [
+        _changed(s["status"], moved_name(s["source_id"], s.get("moved_from")), _diff_counts(s), color) for s in changed
+    ]
     return [
         *lines,
         f"{_count(count, 'source')}: {_tally(statuses, _STATUSES, color)}" if count else _count(0, "source"),
@@ -156,7 +181,9 @@ def _code(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
     totals = data["totals"]
     head = _count(sum(totals["files"].values()), "file")
     tally = _tally(totals["files"], _STATUSES, color)
-    skipped = f", {totals['skipped']} skipped" if totals["skipped"] else ""
+    reasons = sorted(totals["skipped_by_reason"].items(), key=lambda item: (-item[1], item[0]))
+    because = ", ".join(f"{n} {reason}" for reason, n in reasons)
+    skipped = f", {totals['skipped']} skipped ({because})" if totals["skipped"] else ""
     made = f"{_count(totals['entities'], 'entity')}, {_count(totals['relations'], 'relation')}"
     lines = [_changed(f["status"], f["path"], _diff_counts(f), color) for f in changed]
     return [*lines, f"{head}{': ' + tally if tally else ''}{skipped}; {made}"]
@@ -187,6 +214,57 @@ def _doctor(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
         status = paint(row["status"].ljust(4), {"ok": "green", "warn": "yellow", "fail": "red"}[row["status"]], color)
         lines += [f"{status}  {row['name']}: {row['detail']}", *([f"      fix: {row['fix']}"] if row["fix"] else [])]
     return lines
+
+
+def _cut(data: dict[str, Any]) -> str:
+    """The suffix that says a read was cut short, or "" for a complete one."""
+    return ", truncated" if data.get("truncated") else ""
+
+
+def _neighbors(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a neighbors result: one line per entity with its distance, then the count and whether it was cut."""
+    found = data["neighbors"]
+    if quiet:
+        return [n["entity"]["id"] for n in found]
+    lines = [f"{n['distance']}  {_record_line(n['entity'], color)}" for n in found]
+    return [*lines, _count(len(found), "entity") + _cut(data)]
+
+
+def _path(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a path result: the start, then one line per hop with the relation it follows, then the hop count."""
+    if not data["found"]:
+        return [] if quiet else [f"no path from {data['start']['id']} to {data['end']['id']}{_cut(data)}"]
+    if quiet:
+        return [data["start"]["id"], *(step["entity"]["id"] for step in data["steps"])]
+    lines = [_record_line(data["start"], color) or data["start"]["id"]]
+    for step in data["steps"]:
+        kind = step["relation"]["type"]
+        arrow = f"-[{kind}]->" if step["direction"] == "out" else f"<-[{kind}]-"
+        lines.append(f"  {arrow} {_record_line(step['entity'], color)}")
+    return [*lines, _count(len(data["steps"]), "hop") + _cut(data)]
+
+
+def _retrieved(data: dict[str, Any], quiet: bool) -> list[str]:
+    """Render a retrieve result: its context text, then how many entities and relations it holds."""
+    held = data["subgraph"]
+    if quiet:
+        return [item["id"] for key in ("entities", "relations") for item in held.get(key) or []]
+    counts = (
+        f"{_count(len(held.get('entities') or []), 'entity')}, {_count(len(held.get('relations') or []), 'relation')}"
+    )
+    return [*filter(None, [data["context"]]), counts + _cut(data)]
+
+
+def _namespaces(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
+    """Render a namespace listing: one line per namespace with its counts, marking the active one."""
+    if quiet:
+        return [n["namespace"] for n in data["namespaces"]]
+    lines = []
+    for n in data["namespaces"]:
+        active = "  " + paint("(active)", "green", color) if n["namespace"] == data["active"] else ""
+        counts = f"{_count(n['entities'], 'entity')}, {_count(n['relations'], 'relation')}"
+        lines.append(f"{paint(n['namespace'], 'cyan', color)}  {counts}{active}")
+    return lines or [f"no namespace holds data; active: {data['active']}"]
 
 
 def _changes(items: list[dict[str, Any]], at: str) -> dict[str, int]:
@@ -283,28 +361,37 @@ def _records(data: object, quiet: bool, color: bool) -> list[str] | None:
 def summary(data: object, *, verbose: int = 0, quiet: bool = False, color: bool = False) -> str | None:
     """Render a command's JSON result as a short text summary, or None when the result has no summary."""
     lines: list[str] | None = None
+    logged = False
     if isinstance(data, dict) and "hits" in data and "query" in data:
         lines = _search(data, quiet, color)
     elif isinstance(data, dict) and isinstance(data.get("sources"), list):
-        lines = _sync(data, quiet, color)
+        lines, logged = _sync(data, quiet, color), True
     elif isinstance(data, dict) and "files" in data and "totals" in data:
-        lines = _code(data, quiet, color)
+        lines, logged = _code(data, quiet, color), True
     elif isinstance(data, dict) and "ready" in data and "reachable" in data:
         lines = _readiness(data, quiet, color)
     elif isinstance(data, dict) and set(data) == {"ok", "checks"}:
         lines = _doctor(data, quiet, color)
     elif isinstance(data, dict) and "source_version" in data and isinstance(data.get("entities"), list):
-        lines = _insert(data, quiet, color)
+        lines, logged = _insert(data, quiet, color), True
     elif isinstance(data, dict) and "half_life_days" in data and isinstance(data.get("entities"), dict):
         lines = _decay(data, quiet, color)
     elif isinstance(data, dict) and "entity_ids" in data and "retired_versions" in data:
         lines = _prune(data, quiet, color)
+    elif isinstance(data, dict) and "neighbors" in data and "truncated" in data:
+        lines = _neighbors(data, quiet, color)
+    elif isinstance(data, dict) and "steps" in data and "found" in data:
+        lines = _path(data, quiet, color)
+    elif isinstance(data, dict) and "context" in data and "subgraph" in data:
+        lines = _retrieved(data, quiet)
+    elif isinstance(data, dict) and "namespaces" in data and "active" in data:
+        lines = _namespaces(data, quiet, color)
     else:
         lines = _records(data, quiet, color)
     if lines is None:
         return None
     if verbose and not quiet and isinstance(data, dict):
-        warnings = data.get("warnings") or []
+        warnings = [] if logged else data.get("warnings") or []
         lines += [f"{paint('warning', 'yellow', color)}: {w['code']}: {w['message']}" for w in warnings]
         tiers = data.get("tiers") or {}
         lines += [f"tiers: {', '.join(f'{k}={tiers[k]}' for k in sorted(tiers))}"] if tiers else []

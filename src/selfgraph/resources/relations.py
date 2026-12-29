@@ -9,6 +9,7 @@ from typing_extensions import Unpack
 from .. import _ops
 from .._execution import _store_call
 from .._serde import now, to_iso
+from .._tracing import trace_methods
 from ..errors import NotFoundError
 from ..ids import _canonical_id, normalize_rel_type
 from ..models import (
@@ -472,3 +473,6 @@ class Relations(Resource):
             return DeleteResult()
         await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_relations, list(ids), self._c._caps()))
+
+
+trace_methods(Relations, ("create", "list", "update", "delete"))

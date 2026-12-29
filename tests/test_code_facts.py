@@ -39,6 +39,16 @@ def test_ids_are_lowercase_and_names_that_collide_by_case_get_a_numbered_suffix(
     assert [d.id for d in twin.declarations] == ["function:m.py:go", "function:m.py:go#2", "function:m.py:go#3"]
 
 
+def test_a_file_numbered_apart_by_case_passes_its_number_to_its_declarations_and_call_sites():
+    out = project(("python", "Util.py", "def run(): pass\n"), ("python", "util.py", "def run(): pass\nrun()\n"))
+    assert [f.id for f in out.files] == ["file:util.py", "file:util.py#2"]
+    assert [d.id for f in out.files for d in f.declarations] == ["function:util.py:run", "function:util.py#2:run"]
+    assert [c.id for c in out.files[1].calls] == ["callsite:util.py#2:run"]
+    long = "d/" * 600
+    out = project(("python", f"{long}Util.py", "def run(): pass\n"), ("python", f"{long}util.py", "def run(): pass\n"))
+    assert len({d.id for f in out.files for d in f.declarations}) == 2
+
+
 def test_ids_over_the_size_limit_are_shortened_and_end_in_a_digest_of_the_whole():
     path = "\u00e9" * 600 + ".py"
     model = project(("python", path, "def f(): pass\n")).files[0]

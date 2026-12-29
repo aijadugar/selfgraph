@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import json
 import re
 import threading
@@ -199,6 +200,31 @@ def _parse_iso(text: str) -> datetime:
         micro,
         tzinfo=offset,
     )
+
+
+def time_problem(text: str, relative: bool) -> str:
+    """Say why text is not a time argument, for the message after "invalid <field>: '<text>'".
+
+    @param text (str): the text that did not parse.
+    @param relative (bool): whether the argument also takes a relative time.
+    @return (str): the reason: a day that does not exist, a year out of range, a Unix timestamp, a relative time in
+        units it does not take, or else the forms it reads.
+    """
+    m = _ISO_TIME.fullmatch(text)
+    year = re.match(r"[+-]?([0-9]+)-", text)
+    if m and m[3] and int(m[1]) and 1 <= int(m[2]) <= 12 and int(m[3]) > calendar.monthrange(int(m[1]), int(m[2]))[1]:
+        days = calendar.monthrange(int(m[1]), int(m[2]))[1]
+        return f"names a day that does not exist; month {m[2]} of {m[1]} has {days} days"
+    if (year and (len(year[1]) != 4 or not int(year[1]))) or (m and not int(m[1])):
+        return "has a year out of range; years run from 0001 to 9999"
+    if re.fullmatch(r"[+-]?[0-9]{9,}(\.[0-9]+)?", text):
+        return "looks like a Unix timestamp, which is not read; pass ISO 8601 text (e.g. 2024-01-02T03:04:05Z)"
+    if relative and re.fullmatch(r"[+-]?[0-9]{1,3} *[A-Za-z]+|(?i:now|today|yesterday|tomorrow)", text, re.ASCII):
+        return (
+            "is not a relative time, which is a positive whole number of m (minutes), h (hours), d (days), or w "
+            "(weeks) before now, such as 7d"
+        )
+    return "is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)"
 
 
 _cached_iso = lru_cache(maxsize=1024)(_parse_iso)

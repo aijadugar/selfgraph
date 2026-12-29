@@ -10,6 +10,7 @@ import type { FileModel, ProjectModel, ResolvedEdge, SourceFile } from "../src/c
 import {
   DEFAULT_SETTINGS,
   type ImpactResult,
+  type JsonObject,
   KuzuStore,
   NotFoundError,
   SelfGraph,
@@ -118,7 +119,7 @@ afterEach(() => process.chdir(home));
 function facts(text: string) {
   const [path, ...rows] = text.split("\n").filter(Boolean) as [string, ...string[]];
   const fileId = `file:${path}`;
-  const entities: Array<{ id: string; type: string; name: string; properties: Record<string, unknown> }> = [
+  const entities: Array<{ id: string; type: string; name: string; properties: JsonObject }> = [
     { id: fileId, type: "File", name: path, properties: { path } },
   ];
   const relations: Array<{ from_entity: string; type: string; to_entity: string }> = [];

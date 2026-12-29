@@ -1,0 +1,47 @@
+name: Precheck rerun
+
+# Runs no code of the pull request: it only starts the last Review precheck run again.
+on:
+  pull_request_target:
+    types: [edited, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: github.event.action == 'edited' || contains(fromJSON('["size-ok", "deps-ok", "tests-ok", "gate-override"]'), github.event.label.name)
+    runs-on: ubuntu-slim
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { action, changes, pull_request: pr } = context.payload;
+            const title = `Review precheck #${pr.number}`;
+            const last = async () => {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...context.repo, workflow_id: 'review-precheck.yml', head_sha: pr.head.sha, per_page: 100,
+              });
+              return runs.find((r) => r.display_title === title) ??
+                runs.find((r) => !r.display_title.startsWith('Review precheck #'));
+            };
+            let run = await last();
+            if (!run) return core.info('No precheck run for this commit.');
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo, run_id: run.id,
+            });
+            const accepted = jobs.some((j) => j.name === 'contributor-check' && j.conclusion === 'success');
+            if (action === 'edited' && !changes.base && (accepted || !changes.body)) {
+              return core.info('The edit changes nothing the last run checked.');
+            }
+            if (run.status !== 'completed') {
+              await github.rest.actions.forceCancelWorkflowRun({ ...context.repo, run_id: run.id }).catch(() => {});
+              for (let i = 0; i < 30 && run.status !== 'completed'; i++) {
+                await new Promise((done) => setTimeout(done, 4000));
+                run = await last();
+              }
+            }
+            await github.rest.actions.reRunWorkflow({ ...context.repo, run_id: run.id }).catch((error) => {
+              core.setFailed(`The last precheck could not start again (${error.message}). Close and reopen the pull request, or push a commit.`);
+            });

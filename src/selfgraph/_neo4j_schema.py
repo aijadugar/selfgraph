@@ -10,7 +10,7 @@ from .ids import type_name
 if TYPE_CHECKING:
     from .schema import EntityType, RelationType, Schema
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 
 IMPORT_TYPES = {
     "STRING": "string",
@@ -295,6 +295,7 @@ def _export_type(
         ("mappings", getattr(spec, "mappings", None)),
         ("definitions", getattr(spec, "definitions", None)),
         ("certified flag", spec.certified),
+        ("closed flag", spec.closed),
     ):
         if value:
             dropped.append(f"{label}.{field}")

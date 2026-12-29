@@ -136,6 +136,39 @@ export function parseIso(text: string): Date {
 }
 
 /**
+ * Say why text is not a time argument, for the message after "invalid <field>: '<text>'".
+ *
+ * @param text (string): the text that did not parse.
+ * @param relative (boolean): whether the argument also takes a relative time.
+ * @return (string): the reason: a day that does not exist, a year out of range, a Unix timestamp, a relative time in units it does not take, or else the forms it reads.
+ */
+export function timeProblem(text: string, relative: boolean): string {
+  const m = ISO_RE.exec(text);
+  const year = /^[+-]?([0-9]+)-/.exec(text);
+  if (m?.[3] && Number(m[1]) && Number(m[2]) >= 1 && Number(m[2]) <= 12) {
+    const last = new Date(0);
+    last.setUTCFullYear(Number(m[1]), Number(m[2]), 0);
+    const days = last.getUTCDate();
+    if (Number(m[3]) > days) return `names a day that does not exist; month ${m[2]} of ${m[1]} has ${days} days`;
+  }
+  if ((year && (year[1]!.length !== 4 || !Number(year[1]))) || (m && !Number(m[1]))) {
+    return "has a year out of range; years run from 0001 to 9999";
+  }
+  if (/^[+-]?[0-9]{9,}(\.[0-9]+)?$/.test(text)) {
+    return "looks like a Unix timestamp, which is not read; pass ISO 8601 text (e.g. 2024-01-02T03:04:05Z)";
+  }
+  if (
+    relative &&
+    /^(?:[+-]?[0-9]{1,3} *[A-Za-z]+|[Nn][Oo][Ww]|[Tt][Oo][Dd][Aa][Yy]|[Yy][Ee][Ss][Tt][Ee][Rr][Dd][Aa][Yy]|[Tt][Oo][Mm][Oo][Rr][Rr][Oo][Ww])$/.test(
+      text,
+    )
+  ) {
+    return "is not a relative time, which is a positive whole number of m (minutes), h (hours), d (days), or w (weeks) before now, such as 7d";
+  }
+  return "is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)";
+}
+
+/**
  * Coerce a stored time: null stays null, dates pass through, text is parsed.
  *
  * @param value (unknown): the stored value.

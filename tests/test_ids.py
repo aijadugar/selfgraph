@@ -441,3 +441,21 @@ def test_repeated_entity_ids_canonicalise_each_name_once(monkeypatch):
             ids.entity_id("Person", bad)
         assert str(caught.value) == f"entity name must be a string, got {ids.type_name(bad)}"
     assert ids._canonical_id({"a": 1}) == {"a": 1}
+
+
+def test_source_ids_share_the_entity_id_size_limit_and_stored_longer_ones_stay_usable(monkeypatch):
+    g = fresh_graph("longsource")
+    facts = {"entities": [{"type": "Person", "name": "Ann"}]}
+    long = "s" * 1025
+    run(g.insert.facts(facts, source_id="s" * 1024))
+    for insert in (lambda: g.insert.facts(facts, source_id=long), lambda: g.insert.text("Ann.", source_id=long)):
+        with pytest.raises(ValidationError, match=r"source id is too long \(1025 bytes\); keep ids under 1024 bytes"):
+            run(insert())
+    monkeypatch.setattr(ids, "_require_id_size", lambda kind, oid: None)
+    run(g.insert.facts(facts, source_id=long))
+    monkeypatch.undo()
+    assert {s.source_id for s in run(g.sources.list()).items} == {"s" * 1024, long}
+    assert run(g.sources.get(long)).source_id == long
+    run(g.sources.retire(long))
+    run(g.sources.erase(long))
+    assert [s.source_id for s in run(g.sources.list()).items] == ["s" * 1024]

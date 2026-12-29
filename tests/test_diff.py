@@ -102,6 +102,8 @@ def test_diff_entities_empty_window_validation_and_namespace():
         with pytest.raises(ValidationError):
             run(g.diff(since, until))
     assert run(g.diff(end)).until >= end
+    with pytest.raises(ValidationError, match=r"^since 2999-01-01T00:00:00Z is in the future; pass a time before now$"):
+        run(g.diff("2999-01-01"))
 
 
 def test_diff_source_replacement_reports_retirement():

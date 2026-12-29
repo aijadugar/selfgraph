@@ -4,7 +4,8 @@ SelfGraph stores entities, relations between them, preferences, and decision
 traces. A relation such as Ann `WORKS_AT` Acme connects two entities and can
 keep several versions as the facts change. [Entity resolution](resolution.md)
 can merge a new mention into an existing entity, for example when both share
-an external id.
+an external id. The [glossary](naming.md) defines the basic words, such as
+fact, namespace, passage, and version.
 
 ## Retrieval
 
@@ -12,9 +13,10 @@ A **seed** is an entity where retrieval starts. SelfGraph selects seeds by
 matching a query to entities, or you can pass entity ids directly. It follows
 relations from the seeds and assembles context from the results.
 
-A **hub** is an entity with 50 or more current relations. A shared document
-can be a hub. A path through that document can connect otherwise unrelated
-entities, so retrieval can flag or skip hubs.
+A **hub** is an entity with 50 or more current relations, such as a large
+company or a tool everyone uses. A source is not an entity, so it is never a
+hub. A path through a hub can connect otherwise unrelated entities, so
+retrieval can flag or skip hubs.
 
 ## Time and changing facts
 

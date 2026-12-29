@@ -23,8 +23,9 @@ def test_migrate_attributes_preserves_values_clashes_scope_and_idempotence():
     assert run(g.entities.get("person:a")) == before
     with pytest.raises(
         ConflictError, match="^cannot rename property 'old' to 'new': entity 'person:b' already has 'new'$"
-    ):
+    ) as taken:
         run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False))
+    assert "for a property, pick a key no entity of the type has" in taken.value.hint
     assert run(g.entities.get("person:a")) == before
     assert run(g.entities.get("person:b")).properties == {"old": 1, "new": False}
     assert run(g.maintenance.migrate_attributes("Person", "drop", key="new", dry_run=False)).entities == 2
@@ -93,7 +94,7 @@ def test_migrate_attributes_names_the_closest_type_when_none_is_stored():
     with pytest.raises(ValidationError) as err:
         run(typed.maintenance.migrate_attributes("Persn", "drop", key="old"))
     assert (str(err.value), err.value.code) == (
-        "entity type 'persn' is not in the schema; did you mean 'Person'?",
+        "entity type 'Persn' is not in the schema; did you mean 'Person'?",
         "schema_violation",
     )
 

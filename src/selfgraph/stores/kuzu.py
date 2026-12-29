@@ -23,7 +23,7 @@ from decimal import InvalidOperation
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .._cypher_guard import cypher_rows_error, cypher_timeout_error, timeout_ms
+from .._cypher_guard import cypher_rows_error, cypher_timeout_error, referenced_params, timeout_ms
 from .._execution import _ACTIVE
 from .._ops import _PAGE, _batches
 from .._serde import L_ENTITY, L_WRITE_GENERATION
@@ -43,6 +43,7 @@ from ..protocols import StorePlan
 from ._cypher import (
     AutoCommitStore,
     QueueLock,
+    check_busy_timeout,
     count_of,
     counts_by_ns,
     entity_keys,
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
 
 __all__ = ["KuzuStore"]
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
@@ -609,14 +610,19 @@ class KuzuStore(AutoCommitStore):
     minimum = _MIN_KUZU
     python = (3, 10)
 
-    def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: object) -> None:
+    def __init__(self, path: str = "selfgraph_kuzu", *, busy_timeout: float = 0, **db_kwargs: object) -> None:
         """Open a Kuzu store on a path, sharing one cached database per path in this process.
 
         @param path (str): the database directory or file.
+        @param busy_timeout (float): seconds to wait for another process to close the file before store_locked;
+            0, the default, waits not at all. The wait blocks the calling thread, and a file others only read opens
+            read-only once it ends.
         @param db_kwargs (object): kuzu.Database options, applied when this process first opens the path;
             a second store on the path must not pass different values.
         @return (None): nothing.
         """
+        if "\x00" in path:
+            raise ValidationError("path cannot hold a NUL character", field="uri")
         name = type(self).__name__
         installed = self.package not in sys.modules and importlib.util.find_spec(self.package) is not None
         loaded = next((p for p, native in _NATIVE.items() if p != self.package and native in sys.modules), None)
@@ -642,8 +648,9 @@ class KuzuStore(AutoCommitStore):
         check_options(
             name,
             (key for key in db_kwargs if key not in inspect.signature(kuzu.Database).parameters),
-            ("buffer_pool_size", "max_db_size", "compression", "read_only"),
+            ("buffer_pool_size", "max_db_size", "compression", "read_only", "busy_timeout"),
         )
+        wait = check_busy_timeout(busy_timeout)
         max_db_size = db_kwargs.get("max_db_size")
         if max_db_size is not None and (type(max_db_size) is not int or max_db_size < 1):
             raise ValidationError(f"max_db_size must be a positive integer of bytes, got {max_db_size!r}")
@@ -660,6 +667,52 @@ class KuzuStore(AutoCommitStore):
             key: object = object()
         else:
             path = key = _real_path(path)
+        deadline = time.monotonic() + wait
+        while True:
+            last = time.monotonic() >= deadline
+            try:
+                db = self._acquire(kuzu, key, path, db_kwargs, last and "read_only" not in db_kwargs)
+                break
+            except StoreError as exc:
+                if last or exc.code != "store_locked":
+                    raise
+            time.sleep(_CLOCK_TICK)
+        self._cache_key = key
+        self._path = path
+        self._read_only = _DATABASE_OPTIONS[key]["read_only"]
+        self._edge_keys = True
+        self._token_table = True
+        self._db = db
+        self._connect = lambda: kuzu.Connection(self._db)
+        self._statements = 0
+        self._leases = 0
+        self._raw = False
+        self._plans: OrderedDict[str, Any] = OrderedDict()
+        self._plans_gen = _schema_gen(key)
+        try:
+            with _CACHE.lock:
+                self._db = _DATABASES[key]
+                saver = _SAVERS.get(key)
+                self._conn: Any = None if saver is not None and saver.closed else self._connect()
+                _LIVE.add(self)
+        except Exception:
+            _release_store(key)
+            raise
+        self._plans_conn = self._conn
+
+    def _acquire(
+        self, kuzu: ModuleType, key: object, path: str, db_kwargs: dict[str, Any], fallback: bool
+    ) -> kuzu.Database:
+        """Open the path's database, or join the one this process has open, and count this store on it.
+
+        @param kuzu (ModuleType): the loaded package.
+        @param key (object): the cache key of the path.
+        @param path (str): the database path.
+        @param db_kwargs (dict[str, Any]): the database options the caller passed.
+        @param fallback (bool): whether a file other processes only read may be opened read-only.
+        @return (kuzu.Database): the database; raises StoreError with code store_locked when another process has it.
+        """
+        name = type(self).__name__
         with _CACHE.lock:
             db = _DATABASES.get(key)
             if db is None:
@@ -675,7 +728,7 @@ class KuzuStore(AutoCommitStore):
                 native = dict(options)
                 if not self.checkpoints_safely:
                     native["auto_checkpoint"] = False
-                db = _open_database(kuzu, path, native, fallback="read_only" not in db_kwargs, engine=self.engine)
+                db = _open_database(kuzu, path, native, fallback=fallback, engine=self.engine)
                 try:
                     self._load_extensions(kuzu, db)
                     if hold is not None:
@@ -710,28 +763,7 @@ class KuzuStore(AutoCommitStore):
             _OPEN_STORES[key] = _OPEN_STORES.get(key, 0) + 1
             self._lock = _LOCKS.setdefault(key, QueueLock())
             self._write_lock = _WRITE_LOCKS.setdefault(key, QueueLock())
-        self._cache_key = key
-        self._path = path
-        self._read_only = _DATABASE_OPTIONS[key]["read_only"]
-        self._edge_keys = True
-        self._token_table = True
-        self._db = db
-        self._connect = lambda: kuzu.Connection(self._db)
-        self._statements = 0
-        self._leases = 0
-        self._raw = False
-        self._plans: OrderedDict[str, Any] = OrderedDict()
-        self._plans_gen = _schema_gen(key)
-        try:
-            with _CACHE.lock:
-                self._db = _DATABASES[key]
-                saver = _SAVERS.get(key)
-                self._conn: Any = None if saver is not None and saver.closed else self._connect()
-                _LIVE.add(self)
-        except Exception:
-            _release_store(key)
-            raise
-        self._plans_conn = self._conn
+        return db
 
     def _require_open(self) -> None:
         """Fail with store_locked in a forked child, whose copy of the parent's database cannot run queries.
@@ -1096,6 +1128,7 @@ class KuzuStore(AutoCommitStore):
         """
         if _non_empty_statements(query) > 1:
             raise StoreError(_MULTI_STATEMENT.format(self.engine))
+        referenced_params(query, params)
         _require_typed_params(params, self.engine)
         await self._flush_writes()
         return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)

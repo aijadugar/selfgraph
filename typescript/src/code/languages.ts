@@ -84,6 +84,7 @@ export interface ModuleSpec {
 
 export interface ResolveSpec {
   queries?: string[];
+  possible?: string[];
   self?: string[];
   super?: string[];
   split?: string;

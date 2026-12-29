@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from helpers import (
     FakeLLM,
@@ -13,7 +15,7 @@ from helpers import (
 )
 
 import selfgraph.mcp.server as srv
-from selfgraph import EntityInput, Extraction, Schema, ValidationError, ids
+from selfgraph import EntityInput, Extraction, Schema, ValidationError, ids, models
 from selfgraph.models import as_input, suggest_key
 from selfgraph.runtime import build_graph, settings_from_env
 from selfgraph.schema import as_schema, render_schema_catalog, validate_against_schema
@@ -779,6 +781,133 @@ def test_strict_rejects_writes_before_touching_the_graph():
     with pytest.raises(ValidationError, match=f"^relation {rel.id} property 'since' should be integer$"):
         run(g.relations.create("person:jane", "WORKS_AT", "company:acme", id=rel.id, properties={"since": "x"}))
     assert [r.revision for r in run(g.relations.versions(rel.id))] == [1]
+
+
+CLOSED_SPEC = {
+    "entities": [
+        {"name": "Person", "closed": True, "properties": [{"name": "age", "type": "integer"}]},
+        {"name": "Manager", "parent": "Person", "properties": [{"name": "team"}]},
+        {"name": "Note"},
+    ],
+    "relations": [{"type": "WORKS_AT", "closed": True}],
+}
+
+
+def test_closed_types_report_undeclared_properties_and_unknown_types_name_the_closest():
+    g = fresh_graph("schema-closed", schema=CLOSED_SPEC)
+    result = run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Ann", "properties": {"agee": 41}},
+                    {"type": "Manager", "name": "Bo", "properties": {"age": 5, "team": "x", "boss": "y"}},
+                    {"type": "Note", "name": "N", "properties": {"any": 1}},
+                    {"type": "Persons", "name": "Cy"},
+                ],
+                "relations": [
+                    {
+                        "from_entity": "person:ann",
+                        "type": "WORKS_AT",
+                        "to_entity": "note:n",
+                        "properties": {"since": 1},
+                    },
+                    {"from_entity": "person:ann", "type": "WORKS_ATT", "to_entity": "note:n"},
+                ],
+            }
+        )
+    )
+    assert [w.message for w in result.warnings] == [
+        "entity person:ann property 'agee' is not declared",
+        "entity manager:bo property 'boss' is not declared",
+        "entity persons:cy has unknown type 'Persons'; did you mean 'Person'?",
+        "relation person:ann -WORKS_AT-> note:n property 'since' is not declared",
+        "relation person:ann -WORKS_ATT-> note:n has unknown type 'WORKS_ATT'; did you mean 'WORKS_AT'?",
+    ]
+
+
+def test_a_strict_schema_violation_lists_each_violation():
+    g = fresh_graph("schema-violations", schema=CLOSED_SPEC, schema_mode="strict")
+    facts = {
+        "entities": [
+            {"type": "Robot", "name": "R2"},
+            {"type": "Person", "name": "Ann", "properties": {"age": "old", "agee": 41}},
+        ]
+    }
+    with pytest.raises(ValidationError) as exc:
+        run(g.insert.facts(facts))
+    assert exc.value.code == "schema_violation"
+    assert [v.model_dump() for v in exc.value.violations] == [
+        {
+            "code": "unknown_entity_type",
+            "message": "entity robot:r2 has unknown type 'Robot'",
+            "item": "robot:r2",
+            "property": None,
+            "value": "Robot",
+        },
+        {
+            "code": "property_type_mismatch",
+            "message": "entity person:ann property 'age' should be integer",
+            "item": "person:ann",
+            "property": "age",
+            "value": "old",
+        },
+        {
+            "code": "undeclared_property",
+            "message": "entity person:ann property 'agee' is not declared",
+            "item": "person:ann",
+            "property": "agee",
+            "value": 41,
+        },
+    ]
+    assert exc.value.to_dict()["violations"] == [v.model_dump() for v in exc.value.violations]
+    assert "violations" not in ValidationError("bad").to_dict()
+
+
+def test_a_strict_type_change_and_max_count_conflict_list_their_violation():
+    spec = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}],
+    }
+    g = fresh_graph("schema-violation-paths", schema=spec, schema_mode="strict")
+    ann = run(g.entities.create("Ann", "Person")).id
+    for name in ("Acme", "Globex"):
+        run(g.entities.create(name, "Company"))
+    run(g.relations.create(ann, "WORKS_AT", "company:acme"))
+    globex = ids.relation_id(ann, "WORKS_AT", "company:globex")
+    for call, expected in (
+        (lambda: g.entities.retype(ann, "Persn"), ("unknown_entity_type", ann, "Persn")),
+        (lambda: g.maintenance.rename_type("Person", "Persn"), ("unknown_entity_type", "Person", "Persn")),
+        (lambda: g.relations.create(ann, "WORKS_AT", "company:globex"), ("contradiction", globex, 2)),
+    ):
+        with pytest.raises(ValidationError) as exc:
+            run(call())
+        assert [(v.code, v.item, v.value) for v in exc.value.violations] == [expected]
+
+
+def test_an_mcp_strict_failure_lists_its_violations():
+    with mcp_session(prefix="mcp-violations", schema=json.dumps(CLOSED_SPEC), schema_mode="strict"):
+        facts = {"entities": [{"type": "Person", "name": "Ann", "properties": {"agee": 41}}]}
+        result = run(srv.build_server().call_tool("insert_facts", {"facts": facts}))
+    message = "entity person:ann property 'agee' is not declared"
+    expected = {"code": "undeclared_property", "message": message, "item": "person:ann", "property": "agee"}
+    assert result.is_error
+    assert result.structured_content["violations"] == [{**expected, "value": 41}]
+
+
+def test_unknown_types_get_their_hint_quickly_in_a_large_insert(monkeypatch):
+    compared = []
+    distance = models._edit_distance
+    monkeypatch.setattr(models, "_edit_distance", lambda a, b: compared.append(a) or distance(a, b))
+    spec = {"entities": [{"name": "Person"}, {"name": "A" * 50}]}
+    found = warnings(spec, {"entities": [{"type": "Persons", "name": str(i)} for i in range(50)]})
+    assert {w.message.partition("; ")[2] for w in found} == {"did you mean 'Person'?"}
+    assert len(compared) == 1
+
+
+def test_a_schema_is_stored_with_closed_only_where_it_is_set():
+    dumped = as_schema(CLOSED_SPEC).model_dump(by_alias=True)
+    assert [t.get("closed") for t in (*dumped["entities"], *dumped["relations"])] == [True, None, None, True]
+    assert as_schema(dumped) == as_schema(CLOSED_SPEC)
 
 
 def test_warn_mode_writes_and_logs_each_violation_and_off_mode_is_silent(caplog):

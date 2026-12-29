@@ -57,6 +57,20 @@ export function checkReadTimeout(value: unknown): number | null {
 }
 
 /**
+ * Check a store's busyTimeout: seconds to wait for a lock another process holds; 0 waits not at all.
+ *
+ * @param value (unknown): the option value.
+ * @return (number): the seconds.
+ */
+export function checkBusyTimeout(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  throw new StoreError(`busy_timeout must be a non-negative number of seconds, got ${pyRepr(value)}`, {
+    code: "invalid_setting",
+    field: "busy_timeout",
+  });
+}
+
+/**
  * Await one exchange with a server, failing with store_unreachable when no reply comes in time.
  *
  * @param work (Promise<T>): the exchange.

@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { StoreError } from "../errors.js";
+import { StoreError, selfgraphCommand } from "../errors.js";
 import {
   type EnginePackage,
   errorDetail,
@@ -15,7 +15,8 @@ const LADYBUG_PACKAGE: EnginePackage = {
   module: "@ladybugdb/core",
   minimum: [0, 23, 1],
   missing:
-    "the '@ladybugdb/core' package is required for LadybugStore; npm install @ladybugdb/core, or rerun selfgraph install",
+    "the '@ladybugdb/core' package is required for LadybugStore; npm install @ladybugdb/core, or rerun " +
+    `${selfgraphCommand()} install`,
   upgrade: "npm install @ladybugdb/core@^0.23.1",
   checkpointsSafely: true,
 };

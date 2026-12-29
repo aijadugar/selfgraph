@@ -19,14 +19,14 @@ import { checkOptions, keysOf, requireBool, requireInt } from "../validate.js";
 import { CONSTRUCTION, DATA, inTests } from "./languages.js";
 
 export interface CodeUnusedOptions {
-  limit?: number;
-  skip_handlers?: boolean;
-  skip_tests?: boolean;
-  skip_exported?: boolean;
+  limit?: number | undefined;
+  skip_handlers?: boolean | undefined;
+  skip_tests?: boolean | undefined;
+  skip_exported?: boolean | undefined;
 }
 
 export interface CodeEndpointsOptions {
-  limit?: number;
+  limit?: number | undefined;
 }
 
 const UNUSED_KEYS = keysOf<CodeUnusedOptions>({
@@ -77,19 +77,35 @@ function called(callee: string): string {
 }
 
 /**
+ * Take the name a call to a function ends in.
+ *
+ * @param entity (Entity): the function.
+ * @return (string): the last part of its qualified name.
+ */
+export function plainName(entity: Entity): string {
+  return called(entity.name) || entity.name.split(".").pop()!;
+}
+
+/**
  * Count the unresolved calls that use some names.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
  * @param names (Set<string>): the plain function names.
+ * @param asOf (AsOf | null): the time to read the calls at.
  * @return (Promise<Map<string, number>>): the unresolved calls by name.
  */
-async function unresolved(store: GraphPrimitives, ns: string, names: Set<string>): Promise<Map<string, number>> {
+export async function unresolved(
+  store: GraphPrimitives,
+  ns: string,
+  names: Set<string>,
+  asOf: ops.AsOf | null = null,
+): Promise<Map<string, number>> {
   const named = (row: Record<string, unknown>) => row.type === "CallSite" && names.has(called(row.name as string));
   const rows = await ops.readPrefixes(store, ns, {}, [["callsite:", true]], null, Number.MAX_SAFE_INTEGER, named);
   const sites = new Map(rows.map((row) => [row.id as string, called(row.name as string)]));
   const count = new Map<string, number>();
-  for (const [id, rels] of await neighbors(store, ns, [...sites.keys()], null, "in")) {
+  for (const [id, rels] of await neighbors(store, ns, [...sites.keys()], asOf, "in")) {
     const name = sites.get(id)!;
     for (const { type, properties } of rels) {
       if (type !== "CALL_SITE" || typeof properties.unresolved !== "number") continue;
@@ -139,11 +155,10 @@ export async function codeUnused(graph: GraphAccess, options: CodeUnusedOptions 
         }
       }
       const kept = found.slice(0, limit);
-      const nameOf = (e: Entity) => called(e.name) || e.name.split(".").pop()!;
-      const names = new Set(kept.map(nameOf));
+      const names = new Set(kept.map(plainName));
       const count = names.size ? await unresolved(store, ns, names) : new Map<string, number>();
       return {
-        unused: kept.map((entity) => ({ entity, unresolved_calls: count.get(nameOf(entity)) ?? 0 })),
+        unused: kept.map((entity) => ({ entity, unresolved_calls: count.get(plainName(entity)) ?? 0 })),
         truncated: found.length > limit,
       };
     }),

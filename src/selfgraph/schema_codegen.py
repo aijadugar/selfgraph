@@ -54,12 +54,10 @@ def check_generated_properties(
     @return (dict): the validated properties.
     """
     checked = _require_json_mapping("properties", properties) or {}
-    problems = [warning.message for warning in _check_properties(kind, ref, checked, specs)]
-    if closed:
-        declared = {spec.name for spec in specs}
-        problems += [f"{kind} {ref} has undeclared property {key!r}" for key in checked if key not in declared]
-    if problems:
-        raise ValidationError("; ".join(problems), code="schema_violation")
+    warnings = _check_properties(kind, ref, checked, specs, closed)
+    if warnings:
+        message = "; ".join(warning.message for warning in warnings)
+        raise ValidationError(message, code="schema_violation", violations=warnings)
     return checked
 
 

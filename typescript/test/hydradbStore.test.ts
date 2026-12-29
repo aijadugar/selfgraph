@@ -1200,8 +1200,8 @@ describe("property IN lists", () => {
     const matches = calls.filter((c) => c.query.includes("RETURN n.doc"));
     const [dup, ...rest] = matches.map((c) => ({ q: c.query, p: c.params! }));
     const flag = rest.pop()!;
-    const over = rest.splice(0, 65);
-    const rankOver = rest.splice(22);
+    const over = rest.splice(0, 17);
+    const rankOver = rest.splice(6);
     expect(dup.q).toContain("n.`type` IN $in0");
     expect(dup.q).not.toContain("NOT (NOT");
     expect(dup.p.in0).toEqual(["T0", "T1"]);
@@ -1212,7 +1212,7 @@ describe("property IN lists", () => {
       expect(rank.q).not.toContain("NOT (NOT");
       expect([rank.p.skip, rank.p.limit]).toEqual([0, 1000]);
     }
-    expect(rest.map((rank) => (rank.p.in0 as unknown[]).length)).toEqual([...Array<number>(21).fill(8), 2]);
+    expect(rest.map((rank) => (rank.p.in0 as unknown[]).length)).toEqual([...Array<number>(5).fill(32), 10]);
     expect(rest.flatMap((rank) => rank.p.in0 as unknown[])).toEqual(Array.from({ length: 170 }, (_, i) => i));
     expect(rankOver.flatMap((rank) => rank.p.in0 as unknown[])).toEqual(Array.from({ length: 171 }, (_, i) => i));
     expect(flag.p.in0).toEqual([1, true]);
@@ -1237,11 +1237,8 @@ describe("property IN lists", () => {
       expect(page.map((row) => row.id)).toEqual(
         Array.from({ length: 250 }, (_, i) => `evidence:${String(300 + i).padStart(4, "0")}`),
       );
-      expect(calls).toHaveLength(125);
-      for (const { query, params } of calls) {
-        expect(params.in0).toHaveLength(8);
-        expect(query).not.toContain("NOT (NOT");
-      }
+      expect(calls.map(({ params }) => (params.in0 as unknown[]).length)).toEqual([...Array<number>(31).fill(32), 8]);
+      for (const { query } of calls) expect(query).not.toContain("NOT (NOT");
 
       calls.length = 0;
       await store.matchNodes("ns", "Evidence", { any_of: { source_id: many, target_id: ["x:0001"] } });
@@ -1414,10 +1411,10 @@ describe("value list seeks", () => {
     const { store, calls } = stubbed([row("x:b"), row("x:a")]);
     try {
       const found = await store.matchNodes("seek", "Source", {
-        any_of: { flag: Array.from({ length: 9 }, (_, i) => i) },
+        any_of: { flag: Array.from({ length: 33 }, (_, i) => i) },
       });
       expect(found.map((doc) => doc.id)).toEqual(["x:a", "x:b"]);
-      expect(calls.map((c) => c.params?.in0)).toEqual([Array.from({ length: 8 }, (_, i) => i), [8]]);
+      expect(calls.map((c) => c.params?.in0)).toEqual([Array.from({ length: 32 }, (_, i) => i), [32]]);
     } finally {
       await store.close();
     }

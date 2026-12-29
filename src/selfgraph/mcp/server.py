@@ -32,7 +32,7 @@ from .._context import ContextFormat
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits, lexical_problem
 from .._diagram import neighbors_mermaid, subgraph_mermaid
 from .._diff import timeline_view
-from .._human import write_stderr
+from .._human import log_level, write_stderr
 from .._ops import parse_interval, similar_namespaces
 from .._telemetry import set_entrypoint
 from ..citations import check_citations as _check_citations
@@ -62,6 +62,7 @@ from ..runtime import (
     code_roots,
     code_summary,
     current_relation,
+    is_loopback,
     maintain,
     namespace_listing,
     naming_variable,
@@ -72,6 +73,7 @@ from ..runtime import (
     require_changes,
     scan_folder,
     scheduled_prune,
+    scip_files,
     settings_from_env,
     surfaced,
     sync_files,
@@ -524,6 +526,8 @@ async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph
 
 async def draft_schema_from_tables(tables: list[dict[str, Any]], name: str | None = None) -> dict[str, Any]:
     """Draft a schema from table metadata; read no rows and open no connection."""
+    if not tables:
+        raise ValidationError("tables cannot be empty", field="tables")
     return to_jsonable(Schema.from_tables(tables, name=name))
 
 
@@ -859,10 +863,10 @@ async def insert_text(
     be left out. event_time (ISO 8601 or relative such as 7d) is
     the default valid time for what is extracted; metadata is stored on the source.
 
-    Idempotent: ids are derived deterministically from content, so re-inserting the
-    same text converges on the same graph instead of duplicating it. Safe to retry: text a source already holds,
+    Ids are derived from content, so a fact extracted again is not stored twice, and text a source already holds,
     with the same event_time and metadata and extracted with the same settings, is not extracted or written again
-    unless force is set. resolver (exact, default,
+    unless force is set. It is not idempotent: a new extraction, with force or changed settings, can return other
+    facts. resolver (exact, default,
     fuzzy, or llm) overrides the server's entity resolution for this call. contradiction (off, warn, supersede, llm)
     overrides how a relation that breaks a schema max_count is handled. schema (a SelfGraph schema object) and
     schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
@@ -969,6 +973,7 @@ async def index_code(
     languages: list[str] | None = None,
     remove_missing: StrictBool = True,
     ref: str | None = None,
+    scip: list[str] | None = None,
 ) -> dict[str, Any]:
     """Index source code into the graph: files, declarations such as Function and Class, module references, and call
     sites, each cited by file and line. A module reference that names an indexed file links the two files with IMPORTS,
@@ -980,14 +985,16 @@ async def index_code(
     itself) or, when the server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a
     remote root; nothing outside the working directory is read, and the project is never run or built. Unchanged
     files cost no write. languages limits the run to these language ids. remove_missing retires the files indexed
-    before that this run did not index, except the ones skipped for their language or grammar. Returns counts by
-    status, the files that changed, and the skipped files and notices.
+    before that this run did not index, except the ones skipped for their language or grammar. scip names SCIP index
+    files a compiler-based indexer already wrote for the project; the calls they settle link with resolution scip.
+    Returns counts by status, the files that changed, and the skipped files and notices.
     """
     allowed = _switch((_state.settings or settings_from_env()).allow_remote_code, "allow_remote_code")
     roots = code_roots(paths, allow_remote=allowed)
+    exact = cast(Any, await asyncio.to_thread(scip_files, scip))
     g = await _graph_handle()
     return code_summary(
-        surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing, ref=ref))
+        surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing, ref=ref, scip=exact))
     )
 
 
@@ -1008,15 +1015,19 @@ async def sync_folder(
     linked file that leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans
     directories, hidden directories and what .gitignore and .selfgraphignore files exclude are skipped). remove_missing
     retires the sources an earlier sync of a folder with that name wrote for files now gone or ignored, whatever globs
-    matches, so relations only they stated are invalidated; it retires nothing when a subdirectory cannot be read.
-    resolver and contradiction override the server's for this call. chunking markdown splits each changed file on
-    headings, as insert_text does. force extracts every file again. dry_run lists the sources that would be added,
-    updated, and removed, with no LLM call and no write. Returns each source's status (added, updated, removed) with its
-    insert result or source diff, and every warning, with a source_skipped warning per file that could not be read as
-    text or is new and empty. The unchanged sources are counted in counts, each insert result is cut as insert_text's
-    is and leaves out the source diff, each source diff and the warnings are cut the same way and counted in counts,
-    and truncated is set when any list was cut; full_result returns every full record.
+    matches, so relations only they stated are invalidated, and a file moved or renamed with its text unchanged keeps
+    its facts under its new path (status moved, with moved_from) without an extraction; it does neither when a
+    subdirectory cannot be read. resolver and contradiction override the server's for this call. chunking markdown
+    splits each changed file on headings, as insert_text does. force extracts every file again. dry_run lists the
+    sources that would be added, updated, moved, and removed, with no LLM call and no write. Returns each source's
+    status (added, updated, moved, removed) with its insert result or source diff, and every warning, with a
+    source_skipped warning per file that could not be read as text or is new and empty. The unchanged sources are
+    counted in counts, each insert result is cut as insert_text's is and leaves out the source diff, each source diff
+    and the warnings are cut the same way and counted in counts, and truncated is set when any list was cut; full_result
+    returns every full record.
     """
+    if globs is not None and not globs:
+        raise ValidationError("globs cannot be empty; leave it out to use the default patterns", field="globs")
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():
         raise ValidationError(f"{directory!r} is not a directory", field="directory")
@@ -1051,7 +1062,9 @@ async def code_impact(
     a change, and out what it reaches. A constructed class reaches its constructor, and a constructor is reached from
     its class. types follows these relation types instead. max_depth bounds the hops (default: until nothing
     new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation
-    that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time,
+    that first reached it; truncated is true when limit cut the list. notices says when the start is a file or not
+    code and nothing was reached, when it is no longer in the code, and how many calls named like it were not
+    resolved. as_of and known_at read the graph at a time,
     as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
     changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none
     does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each
@@ -1628,10 +1641,23 @@ async def run_cypher(query: str, params: dict | None = None) -> dict[str, Any]:
     if not isinstance(query, str):
         raise ValidationError(f"query must be a string, got {type_name(query)}")
     check_cypher_limits(query)
+    require_read(query, "run_cypher")
+    bound = bind_params(query, params)
+    g = await _graph_handle()
+    return to_jsonable(await checked_cypher(g, query, bound))
+
+
+def require_read(query: str, surface: str) -> None:
+    """Reject a Cypher statement that is not a single read, as run_cypher and query --read-only do.
+
+    @param query (str): the raw Cypher statement.
+    @param surface (str): what refuses it, such as run_cypher, for the message.
+    @return (None): nothing; raises ValidationError with code read_only_query.
+    """
     if _is_blocked_query(query):
         raise ValidationError(
             lexical_problem(query)
-            or "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, "
+            or f"{surface} is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, "
             "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O "
             "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, "
             "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and "
@@ -1640,9 +1666,6 @@ async def run_cypher(query: str, params: dict | None = None) -> dict[str, Any]:
             "resources or insert for writes.",
             code="read_only_query",
         )
-    bound = bind_params(query, params)
-    g = await _graph_handle()
-    return to_jsonable(await checked_cypher(g, query, bound))
 
 
 async def retrieve(
@@ -1661,6 +1684,7 @@ async def retrieve(
     seeds: SeedTier | None = None,
     skip_hubs: StrictBool = False,
     numbered: StrictBool = False,
+    number_passages_only: StrictBool = False,
     rerank: RerankTier | None = None,
     diversity: Fraction = 0,
     context_format: ContextFormat = "prompt",
@@ -1668,7 +1692,7 @@ async def retrieve(
     format: Literal["json", "mermaid"] = "json",
     at_commit: str | None = None,
     explain: StrictBool = False,
-    max_passages: NonNegativeInteger = 6,
+    max_passages: NonNegativeInteger = 40,
     types: list[str] | None = None,
     relation_types: list[str] | None = None,
     source_ids: list[str] | None = None,
@@ -1684,7 +1708,7 @@ async def retrieve(
     the budget, default to the server's level. diversity (0 to 1, default 0) moves records that repeat the words of a
     higher one down before the budget. hubs lists entities with 50 or more relations the walk reached; context lines
     through one are marked (via hub), as weak links. skip_hubs stops the walk at hubs. Pass entity_ids (from
-    find_entities) instead of query to start from those entities as the seeds. max_passages (default 6, 0 for none)
+    find_entities) instead of query to start from those entities as the seeds. max_passages (default 40, 0 for none)
     caps the quoted source passages. types keeps only entities of those types and the relations among them,
     relation_types walks and keeps only those relations, and source_ids keeps only the passages of those sources and
     the facts and entities they support.
@@ -1692,7 +1716,8 @@ async def retrieve(
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
     text, labels, source_id, source_version, source_ids, metadata, start_offset, end_offset}, continuing from the last
     number of this session, so cite records as [n] and check with check_citations. A passage's metadata is its source
-    version's metadata, and its offsets place its chunk in the source text.
+    version's metadata, and its offsets place its chunk in the source text. number_passages_only numbers only the
+    source passages.
     The result holds context, seeds as {id, score, matched}, hubs, conflicts, tiers, and reason, so its size follows
     budget_tokens. context_tokens is the size of context, omitted_records counts the records the budget left out, and
     max_nodes_reached is true when max_nodes stopped the walk with more entities to reach. explain
@@ -1719,6 +1744,7 @@ async def retrieve(
             seeds=seeds,
             skip_hubs=skip_hubs,
             numbered=len(held) + 1 if numbered else False,
+            number_passages_only=number_passages_only,
             rerank=rerank,
             diversity=diversity,
             context_format=context_format,
@@ -1866,14 +1892,22 @@ async def maintenance_decay(
     half_life_days: Annotated[float, Field(gt=0), BeforeValidator(_json_number)] = 30,
     now: str | None = None,
     dry_run: StrictBool = True,
+    full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Score every entity and current relation by recency (half-life decay from its latest timestamp) and
     frequency (sources, plus degree for entities) and store it as relevance, without a new version. Never
     deletes. now (ISO 8601 or relative such as 7d) defaults to the current time. Dry run by default: returns the scores;
-    pass dry_run false to write them."""
+    pass dry_run false to write them. entities and relations hold the 50 lowest scores of each, counts their full
+    lengths, and truncated is set when a list was cut; full_result returns every score."""
     g = await _graph_handle()
     at = parse_time(now, "now")
-    return to_jsonable(await g.maintenance.decay(half_life_days=half_life_days, now=at, dry_run=dry_run))
+    data = to_jsonable(await g.maintenance.decay(half_life_days=half_life_days, now=at, dry_run=dry_run))
+    if full_result:
+        return data
+    counts = {key: len(data[key]) for key in ("entities", "relations")}
+    for key in counts:
+        data[key] = dict(sorted(data[key].items(), key=lambda item: (item[1], item[0]))[:DEFAULT_PAGE_LIMIT])
+    return {**data, "counts": counts, "truncated": any(n > DEFAULT_PAGE_LIMIT for n in counts.values())}
 
 
 async def maintenance_prune(
@@ -1998,16 +2032,7 @@ async def graph_diff(
     entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since,
     until, events (each {at, change, record}, oldest first), limitations, limitation_codes and next_cursor instead
     of the lists. limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as
-    cursor, with the same since and entity, for the next page.
-
-    @param since (str): exclusive lower bound as an ISO 8601 or relative known time.
-    @param until (str | None): inclusive upper bound, or now; with a cursor, the cursor's.
-    @param entity (str | None): keep only the changes that involve this entity id.
-    @param timeline (bool): return the changes as one time-ordered list of events.
-    @param limit (int | None): the most changes in one page, or None for the default page size.
-    @param cursor (str | None): the next_cursor of the previous page.
-    @return (dict[str, Any]): the change lists per kind, or the events, limitations, limitation codes, and next_cursor.
-    """
+    cursor, with the same since and entity, for the next page."""
     g = await _graph_handle()
     page = DEFAULT_PAGE_LIMIT if limit is None else limit
     result = await g.diff(since, until, entity=entity, cursor=cursor, limit=page)
@@ -2426,7 +2451,6 @@ def build_server(name: str = "selfgraph"):
         server._mcp_server.version = __version__
     root.handlers[:] = handlers
     root.setLevel(level)
-    logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
     profile, pinned = _tool_profile(settings.tools), _pinned_namespace(settings)
@@ -2440,6 +2464,10 @@ def build_server(name: str = "selfgraph"):
         server.tool(**kwargs)(_tool(fn, hinted, profile))
         _check_arguments(server, fn.__name__, hinted)
     _check_tool_name(server, hinted, lambda name: _unknown_tool(name, read_only, profile, pinned))
+    lowlevel = getattr(server, "_lowlevel_server", None) or server._mcp_server  # type: ignore[attr-defined]
+    handlers = getattr(lowlevel, "_request_handlers", {})
+    for method in [m for m in handlers if m.startswith(("prompts/", "resources/", "subscriptions/"))]:
+        del handlers[method]
     return server
 
 
@@ -2505,29 +2533,38 @@ class _StderrHandler(logging.Handler):
 
 
 @contextlib.contextmanager
-def _diagnostics() -> Iterator[None]:
-    """Show the server's own log lines on stderr while the block runs.
+def _diagnostics(shown: int | None = None) -> Iterator[None]:
+    """Show the server's own log lines on stderr while the block runs, and the library's from a level on.
 
+    @param shown (int | None): the lowest level of the library's messages to show, or None to leave them as they are.
     @return (Iterator[None]): the context.
     """
-    handler, level = _StderrHandler(), _log.level
-    _log.addHandler(handler)
-    _log.setLevel(logging.INFO)
+    handler, library = _StderrHandler(), logging.getLogger("selfgraph")
+    levels = {_log: logging.INFO} if shown is None else {_log: logging.INFO, library: shown}
+    before = {logger: logger.level for logger in levels}
+    target = _log if shown is None else library
+    target.addHandler(handler)
+    for logger, level in levels.items():
+        logger.setLevel(level)
     try:
         yield
     finally:
-        _log.removeHandler(handler)
-        _log.setLevel(level)
+        target.removeHandler(handler)
+        for logger, level in before.items():
+            logger.setLevel(level)
 
 
-async def _maintained(serve: Callable[[], Awaitable[Any]], schedule: tuple[float, dict[str, Any]] | None) -> None:
+async def _maintained(
+    serve: Callable[[], Awaitable[Any]], schedule: tuple[float, dict[str, Any]] | None, shown: int | None = None
+) -> None:
     """Serve until the transport stops, running background maintenance meanwhile and cancelling it on shutdown.
 
     @param serve (Callable[[], Awaitable[Any]]): starts the transport and returns when it stops.
     @param schedule (tuple[float, dict[str, Any]] | None): the seconds between runs and the prune arguments, or None.
+    @param shown (int | None): the lowest level of the library's messages to show, as _diagnostics takes it.
     @return (None): nothing.
     """
-    with _diagnostics():
+    with _diagnostics(shown):
         task = None if schedule is None else asyncio.create_task(_maintain(*schedule))
         try:
             await serve()
@@ -2647,6 +2684,7 @@ def run_stdio(
     *,
     maintenance_every: str | None = None,
     maintenance_prune: str | None = None,
+    level: str | None = None,
 ) -> None:
     """Configure the backend and serve the tools over stdio (blocks).
 
@@ -2655,29 +2693,18 @@ def run_stdio(
         to read SELFGRAPH_MAINTENANCE_EVERY; unset means never.
     @param maintenance_prune (str | None): the maintenance_prune arguments of each run as a JSON object, or None to
         read SELFGRAPH_MAINTENANCE_PRUNE; with no criterion, orphans and history retired over 30d ago, planned only.
+    @param level (str | None): the library messages to print: debug, info, warning, or error, or None to read
+        SELFGRAPH_LOG_LEVEL; unset leaves logging as it is.
     """
+    level = level or os.environ.get("SELFGRAPH_LOG_LEVEL")
+    with naming_variable({"log_level": level}):
+        shown = log_level(level)
     checked = check_settings(settings or settings_from_env())
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
     asyncio.run(configure(checked))
     set_entrypoint("mcp")
     serve = functools.partial(_serve_stdio, build_server())
-    asyncio.run(_until_interrupted(functools.partial(_maintained, serve, schedule)))
-
-
-def _is_loopback(name: str | None) -> bool:
-    """Whether a host name or address names this machine: localhost, an address in 127.0.0.0/8, or ::1.
-
-    @param name (str | None): the name, with or without IPv6 brackets.
-    @return (bool): True for a loopback name.
-    """
-    name = (name or "").lower().removeprefix("[").removesuffix("]")
-    if name == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(name)
-    except ValueError:
-        return False
-    return str(address) == "::1" or (address.version == 4 and address.is_loopback)
+    asyncio.run(_until_interrupted(functools.partial(_maintained, serve, schedule, shown)))
 
 
 def _header_host(value: str) -> str:
@@ -2731,14 +2758,14 @@ def _http_options(
             code="invalid_setting",
             field="token",
         )
-    if token is None and not _is_loopback(host):
+    if token is None and not is_loopback(host):
         raise ValidationError(
             f"host {host!r} is not a loopback address, so the server needs a token; set "
             "SELFGRAPH_MCP_TOKEN (or pass --token-file or --token)",
             code="invalid_setting",
             field="token",
         )
-    if token is not None and len(token) < _MIN_TOKEN and not _is_loopback(host):
+    if token is not None and len(token) < _MIN_TOKEN and not is_loopback(host):
         raise ValidationError(
             f"host {host!r} is not a loopback address, so the token must be at least {_MIN_TOKEN} characters, got "
             f"{len(token)}; pass a random one, such as the output of openssl rand -hex 32",
@@ -2780,7 +2807,7 @@ def _host_allowed(name: str | None, allowed: frozenset[str]) -> bool:
     @param allowed (frozenset[str]): the allowed names from _allowed_hosts.
     @return (bool): True when the name may reach a loopback server.
     """
-    return _is_loopback(name) or (name or "").lower().removeprefix("[").removesuffix("]") in allowed
+    return is_loopback(name) or (name or "").lower().removeprefix("[").removesuffix("]") in allowed
 
 
 def _http_refusal(
@@ -2932,6 +2959,7 @@ async def _serve_http(
     allowed: frozenset[str],
     schedule: tuple[float, dict[str, Any]] | None,
     access_log: bool = False,
+    shown: int | None = None,
 ) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, announcing the endpoint once on stderr.
 
@@ -2942,6 +2970,7 @@ async def _serve_http(
     @param allowed (frozenset[str]): the names from --allowed-host or SELFGRAPH_MCP_ALLOWED_HOSTS.
     @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
     @param access_log (bool): whether to log each served request.
+    @param shown (int | None): the lowest level of the library's messages to show, as _diagnostics takes it.
     @return (None): nothing.
     """
     import uvicorn
@@ -2952,13 +2981,13 @@ async def _serve_http(
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     set_entrypoint("mcp")
     mcp_app = build_server().streamable_http_app(transport_security=security)
-    app = _guarded(mcp_app, _is_loopback(host), token, allowed, access_log)
+    app = _guarded(mcp_app, is_loopback(host), token, allowed, access_log)
     sockets: list[socket.socket] = []
     try:
         sockets = _listen(host, port)
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
         write_stderr(line)
-        await _maintained(functools.partial(server.serve, sockets), schedule)
+        await _maintained(functools.partial(server.serve, sockets), schedule, shown)
     finally:
         for sock in sockets:
             sock.close()
@@ -2976,6 +3005,7 @@ def run_http(
     access_log: bool = False,
     maintenance_every: str | None = None,
     maintenance_prune: str | None = None,
+    level: str | None = None,
 ) -> None:
     """Configure the backend and serve the tools over streamable HTTP at /mcp (blocks).
 
@@ -2990,7 +3020,11 @@ def run_http(
     @param access_log (bool): log each served request's method, path, client, and status on stderr.
     @param maintenance_every (str | None): as for run_stdio.
     @param maintenance_prune (str | None): as for run_stdio.
+    @param level (str | None): as for run_stdio.
     """
+    level = level or os.environ.get("SELFGRAPH_LOG_LEVEL")
+    with naming_variable({"log_level": level}):
+        shown = log_level(level)
     checked = check_settings(settings or settings_from_env())
     hosts = os.environ.get("SELFGRAPH_MCP_ALLOWED_HOSTS") if allowed_hosts is None else None
     named = token if token is not None or token_file is not None else os.environ.get("SELFGRAPH_MCP_TOKEN")
@@ -2999,4 +3033,4 @@ def run_http(
         host, number, token = _http_options(host, port, token, token_file)
         allowed = _allowed_hosts(allowed_hosts)
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
-    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule, access_log))
+    asyncio.run(_serve_http(checked, host, number, token, allowed, schedule, access_log, shown))

@@ -11,6 +11,7 @@ rules:
       - pr-gate.yml
       - pr-limit.yml
       - assign.yml
+      - precheck-rerun.yml
   excessive-permissions:
     ignore:
       - pr-limit.yml

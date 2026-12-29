@@ -1,5 +1,6 @@
 import math
 import re
+from collections.abc import Mapping
 
 from .errors import StoreError, ValidationError
 from .ids import MAX_SAFE_INTEGER
@@ -14,6 +15,7 @@ __all__ = [
     "cypher_timeout_error",
     "cypher_writes",
     "lexical_problem",
+    "referenced_params",
     "timeout_ms",
 ]
 
@@ -37,6 +39,7 @@ _WRITE = re.compile(rf"(?i){_EXPECTS_VALUE}\s*{_KEYWORD}|(?<![\w.$])(?P<write>{_
 _MAX_QUERY_BYTES = 65_536
 _MAX_QUERY_DEPTH = 32
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
+_PARAM_REF = re.compile(r"\$(\w+)")
 
 
 def blank_lexical_tokens(query: str) -> str:
@@ -46,6 +49,22 @@ def blank_lexical_tokens(query: str) -> str:
     @return (str): the query with each lexical token replaced by one NUL character.
     """
     return _lex(query)[0]
+
+
+def referenced_params(query: str, params: Mapping[str, object] | None) -> list[str]:
+    """List the $name parameters a raw query references outside literals and comments, and check each is supplied.
+
+    @param query (str): the raw Cypher statement.
+    @param params (Mapping[str, object] | None): the supplied parameters, or None.
+    @return (list[str]): the referenced names, in order; raises ValidationError naming any that is missing.
+    """
+    given = params or {}
+    referenced = list(dict.fromkeys(_PARAM_REF.findall(blank_lexical_tokens(query))))
+    missing = [name for name in referenced if name not in given]
+    if missing:
+        noun = "parameter" if len(missing) == 1 else "parameters"
+        raise ValidationError(f"missing {noun} {', '.join(f'${name}' for name in missing)}")
+    return referenced
 
 
 def lexical_problem(query: str) -> str | None:

@@ -116,6 +116,14 @@ def test_rename_type_conflicts_schema_and_validation(capsys):
         run(g.maintenance.rename_type("Company", "Firm", dry_run=False))
     assert run(g.entities.get("company:acme")).type == "Company"
     with pytest.raises(ValidationError) as err:
+        run(g.maintenance.rename_type("Firm", "Biz", dry_run=False))
+    assert (str(err.value), err.value.field) == (
+        "new type 'Biz' is an alias of 'Firm' in the schema, so renaming 'Firm' to it changes nothing",
+        "new",
+    )
+    with pytest.raises(ValidationError, match="^entity type 'BigCorp' is not in the schema$"):
+        run(g.maintenance.migrate_attributes("BigCorp", "drop", key="a"))
+    with pytest.raises(ValidationError) as err:
         run(g.maintenance.rename_type("Company", "Relation"))
     assert "reserved" in str(err.value)
     strict = fresh_graph("rn", schema={"entities": [{"name": "Person"}]}, schema_mode="strict")

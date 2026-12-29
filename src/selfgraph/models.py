@@ -16,13 +16,14 @@ from pydantic import (
     SkipValidation,
     StrictBool,
     StrictFloat,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
 )
 from pydantic import ValidationError as PydanticValidationError
 
-from .errors import ValidationError
+from .errors import ValidationError, WarningCode
 from .ids import (
     _PROTO_KEY_ERROR,
     MAX_SAFE_INTEGER,
@@ -57,6 +58,7 @@ __all__ = [
     "DecisionTrace",
     "InsertResult",
     "InsertWarning",
+    "SchemaViolation",
     "HeldFact",
     "Page",
     "PlanNode",
@@ -158,7 +160,10 @@ _KEY_SYNONYMS = {
     "subject": "from_entity",
     "predicate": "type",
     "object": "to_entity",
+    "source": "from_entity",
+    "target": "to_entity",
 }
+_KEY_CHOICES = {"limit": ("max_nodes", "k")}
 
 
 _LISTED_KEYS = 8
@@ -213,6 +218,8 @@ def suggest_key(key: str, valid: list[str], max_edits: int = 2) -> str | None:
         return best
     limit = min(max_edits, len(key) - 1)
     for candidate in valid:
+        if abs(len(key) - len(candidate)) > limit:
+            continue
         distance = _edit_distance(key, candidate)
         if distance <= limit:
             best, limit = candidate, distance - 1
@@ -238,7 +245,8 @@ def key_hint(key: str, valid: list[str], noun: str = "keys") -> str:
     @param noun (str): what the keys are called in the list, such as "keys" or "options".
     @return (str): the suffix, such as "; did you mean 'name'? (valid keys: id, type, name)", or "".
     """
-    hint = did_you_mean(suggest_key(key, valid))
+    choices = [name for name in _KEY_CHOICES.get(key, ()) if name in valid]
+    hint = f"; did you mean {' or '.join(map(repr, choices))}?" if choices else did_you_mean(suggest_key(key, valid))
     if 0 < len(valid) <= _LISTED_KEYS:
         hint += f" (valid {noun}: {', '.join(valid)})"
     return hint
@@ -301,26 +309,18 @@ def _input_fields(model: "type[InputModel]") -> "tuple[dict[str, Any], tuple[tup
     return fields, tuple((key, sub, many) for key, sub, many in nested if sub is not None)
 
 
-def _unknown_key(model: "type[InputModel]", value: object, label: str, path: str = "") -> ValidationError | None:
-    """Walk raw input against an input model and report the first unknown key, depth first in declared order.
+def _unknown_keys(model: "type[InputModel]", value: object, path: str = "") -> list[tuple[str, str, list[str]]]:
+    """Walk raw input against an input model and collect every unknown key, depth first in declared order.
 
     @param model (type[InputModel]): the model the value should match.
     @param value (object): the raw input.
-    @param label (str): what the input is, for the message.
     @param path (str): the location of the value inside the input, such as "entities[0]".
-    @return (ValidationError | None): the error, or None when every key is known.
+    @return (list[tuple[str, str, list[str]]]): the (path, key, accepted keys) of each unknown key.
     """
     if not isinstance(value, Mapping):
-        return None
+        return []
     fields, nested_fields = _input_fields(model)
-    unknown = sorted(str(k) for k in value if k not in fields)
-    if unknown:
-        where = f"{label}.{path}" if path else label
-        return ValidationError(
-            f"unknown key {unknown[0]!r} in {where}{key_hint(unknown[0], list(fields))}",
-            code="unknown_key",
-            field=f"{path}.{unknown[0]}" if path else unknown[0],
-        )
+    found = [(path, str(k), list(fields)) for k in sorted(str(k) for k in value if k not in fields)]
     for key, nested, many in nested_fields:
         if key not in value:
             continue
@@ -329,10 +329,29 @@ def _unknown_key(model: "type[InputModel]", value: object, label: str, path: str
             continue
         for i, item in enumerate(items):
             at = f"{path}.{key}" if path else key
-            found = _unknown_key(nested, item, label, f"{at}[{i}]" if many else at)
-            if found:
-                return found
-    return None
+            found += _unknown_keys(nested, item, f"{at}[{i}]" if many else at)
+    return found
+
+
+def _unknown_key(model: "type[InputModel]", value: object, label: str) -> ValidationError | None:
+    """Report the unknown keys of raw input in one error at the first of them, listing up to eight more by path.
+
+    @param model (type[InputModel]): the model the value should match.
+    @param value (object): the raw input.
+    @param label (str): what the input is, for the message.
+    @return (ValidationError | None): the error, or None when every key is known.
+    """
+    found = _unknown_keys(model, value)
+    if not found:
+        return None
+    path, key, valid = found[0]
+    where = f"{label}.{path}" if path else label
+    message = f"unknown key {key!r} in {where}{key_hint(key, valid)}"
+    more = [f"{at}.{name}" if at else name for at, name, _ in found[1:]]
+    if more:
+        rest = len(more) - _LISTED_KEYS
+        message += f"; also unknown: {', '.join(more[:_LISTED_KEYS])}" + (f" and {rest} more" if rest > 0 else "")
+    return ValidationError(message, code="unknown_key", field=f"{path}.{key}" if path else key)
 
 
 def _check(
@@ -458,6 +477,10 @@ def _issue_message(err: Mapping[str, Any]) -> str:
     @return (str): the message, such as "field required" or "expected string".
     """
     kind, ctx = err["type"], err.get("ctx") or {}
+    if kind == "invalid-json-value" and isinstance(err.get("input"), date):
+        return "cannot hold Date values; use an ISO 8601 string"
+    if not err["loc"] and kind in ("model_type", "dict_type") and isinstance(err.get("input"), str):
+        return "expected object, got a string; parse the JSON first"
     if kind == "int_from_float":
         return "expected integer"
     if kind == "missing":
@@ -501,6 +524,18 @@ def issue_line(err: Mapping[str, Any]) -> str:
     return f"{path}: {message}" if path else message
 
 
+def _input_loc(loc: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Drop the dict and list tags pydantic puts before every key and index inside a JSON value.
+
+    @param loc (tuple[Any, ...]): the pydantic error location.
+    @return (tuple[Any, ...]): the location as keys and indexes of the input.
+    """
+    for start in range(len(loc) % 2, len(loc), 2):
+        if all(part in ("dict", "list") for part in loc[start::2]):
+            return (*loc[:start], *loc[start + 1 :: 2])
+    return loc
+
+
 def validation_error(head: str, exc: PydanticValidationError) -> ValidationError:
     """Turn a pydantic ValidationError into SelfGraph's, one "path: message" line per issue, at the first issue's field.
 
@@ -510,7 +545,7 @@ def validation_error(head: str, exc: PydanticValidationError) -> ValidationError
     @param exc (PydanticValidationError): the error.
     @return (ValidationError): the error.
     """
-    issues = exc.errors()
+    issues = [{**err, "loc": _input_loc(err["loc"])} for err in exc.errors()]
     lines = [issue_line(err) for err in issues]
     message = f"{head}: {lines[0]}" if len(lines) == 1 else head + ":" + "".join(f"\n  {line}" for line in lines)
     return ValidationError(message, field=_issue_path(issues[0]) or None)
@@ -549,15 +584,43 @@ class EvidenceRecord(Evidence):
     )
 
 
+class _ShortRepr(BaseModel):
+    def __repr_args__(self) -> Any:
+        """Name only the fields set away from their default, so a record read back shows no empty write fields.
+
+        @return (Any): the (name, value) pairs repr and str print.
+        """
+        for name, info in type(self).model_fields.items():
+            value = getattr(self, name)
+            if info.repr and (info.is_required() or value != info.get_default(call_default_factory=True)):
+                yield name, value
+
+
+_Code = SkipValidation[Annotated[WarningCode, WithJsonSchema({"type": "string"})]]
+
+
 class InsertWarning(BaseModel):
-    code: str = Field(description="The warning code; docs/errors.md has a section for each.")
+    code: _Code = Field(description="The warning code; docs/errors.md has a section for each.")
     message: str = Field(description="What happened, naming the ids involved.")
     source_id: str | None = Field(default=None, description="The source the warning is about, if any.")
     chunk_id: str | None = Field(default=None, description="The chunk the warning is about, if any.")
     merge_id: str | None = Field(default=None, description="The merge record to pass to unmerge, for entity_merged.")
 
 
-class Entity(BaseModel):
+class SchemaViolation(BaseModel):
+    code: _Code = Field(description="The warning code the write would raise in warn mode.")
+    message: str = Field(description="The same text as the warning.")
+    item: str = Field(
+        description="The entity or relation id, from -TYPE-> to for a relation without one, or the type to rename."
+    )
+    property: str | None = Field(default=None, description="The property at fault, if any.")
+    value: JsonValue = Field(
+        default=None,
+        description="What the item has: the property value, the unknown type, the endpoint id, or the relation count.",
+    )
+
+
+class Entity(_ShortRepr):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
@@ -600,7 +663,7 @@ class StatusChange(BaseModel):
 EndReason = Literal["ended", "superseded", "judge", "source"]
 
 
-class Relation(BaseModel):
+class Relation(_ShortRepr):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
@@ -662,7 +725,7 @@ class CorrectedRelation(BaseModel):
     )
 
 
-class Preference(BaseModel):
+class Preference(_ShortRepr):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
@@ -724,7 +787,7 @@ class DecisionStep(BaseModel):
     to_entity: str = Field(description="The id of the relation's end entity.")
 
 
-class DecisionTrace(BaseModel):
+class DecisionTrace(_ShortRepr):
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="Warnings this write call raised; empty when the record is read back."
     )
@@ -974,7 +1037,7 @@ class HeldFact(BaseModel):
     chunk_id: str | None = Field(default=None, description="The chunk the fact was extracted from.")
 
 
-class InsertResult(BaseModel):
+class InsertResult(_ShortRepr):
     source_id: str | None = Field(default=None, description="The source the facts were read from, if any.")
     source_version: str | None = Field(default=None, description="The version of the source text this insert stored.")
     created_at: datetime = Field(description="When the insert ran.")
@@ -1008,7 +1071,7 @@ class InsertResult(BaseModel):
     )
 
 
-SyncStatus = Literal["unchanged", "added", "updated", "removed", "failed"]
+SyncStatus = Literal["unchanged", "added", "updated", "moved", "removed", "failed"]
 
 
 class SyncedSource(BaseModel):
@@ -1017,6 +1080,7 @@ class SyncedSource(BaseModel):
     source_version: str | None = None
     source_diff: SourceDiff | None = None
     result: InsertResult | None = None
+    moved_from: str | None = None
 
 
 class SourceRetireResult(BaseModel):
@@ -1065,6 +1129,8 @@ class CodeFile(BaseModel):
 class CodeTotals(BaseModel):
     files: dict[str, int] = Field(default_factory=dict)
     skipped: int = 0
+    skipped_by_reason: dict[str, int] = Field(default_factory=dict)
+    calls: dict[str, int] = Field(default_factory=dict)
     entities: int = 0
     relations: int = 0
     retired: int = 0
@@ -1353,7 +1419,7 @@ def _facts_time(value: object) -> object:
     if value is None or isinstance(value, datetime):
         return value
     if not isinstance(value, str | date):
-        raise ValueError("Invalid input")
+        raise ValueError(f"expected an ISO 8601 string or a datetime, got {type_name(value)}")
     from ._ops import parse_time
 
     try:
@@ -1822,7 +1888,7 @@ class RelationConflict(BaseModel):
     relations: list[str]
 
 
-class RetrievalResult(BaseModel):
+class RetrievalResult(_ShortRepr):
     reason: str | None = None
     query: str
     strategy: str
@@ -1903,7 +1969,7 @@ class SearchHit(BaseModel):
         return data
 
 
-class SearchResult(BaseModel):
+class SearchResult(_ShortRepr):
     reason: str | None = None
     query: str
     hits: list[SearchHit] = Field(default_factory=list)
@@ -1937,6 +2003,7 @@ class ImpactedEntity(BaseModel):
 class ImpactResult(BaseModel):
     start: Entity
     reached: list[ImpactedEntity] = Field(default_factory=list)
+    notices: list[CodeNotice] = Field(default_factory=list)
     truncated: bool = False
 
 
@@ -2015,7 +2082,14 @@ class MatchedValue(BaseModel):
 
 class MissingInformation(BaseModel):
     reason: Literal[
-        "no_terms", "not_stored", "schema_only", "not_connected", "hub_only", "no_shared_passage", "empty_graph"
+        "no_terms",
+        "not_stored",
+        "stored_later",
+        "schema_only",
+        "not_connected",
+        "hub_only",
+        "no_shared_passage",
+        "empty_graph",
     ]
     terms: list[str] = Field(default_factory=list)
     suggestion: str | None = None
@@ -2069,12 +2143,14 @@ class LintIssue(BaseModel):
         "missing_required_property",
         "property_type_mismatch",
         "property_rule_violation",
+        "undeclared_property",
         "endpoint_type_violation",
         "cardinality_violation",
         "unresolved_placeholder",
         "missing_trgm_index",
         "similar_namespace",
     ]
+    severity: Literal["error", "warning", "info"]
     count: int
     sample: list[str] = Field(default_factory=list)
 

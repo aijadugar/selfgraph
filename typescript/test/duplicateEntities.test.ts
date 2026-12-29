@@ -345,17 +345,15 @@ function suite(spec: StoreSpec) {
     expect(await groups(g)).toEqual([]);
   });
 
-  it.each([
-    [{ threshold: 0 }, undefined],
-    [{ threshold: 1.5 }, undefined],
-    [{ threshold: true as unknown as number }, undefined],
-    [{ limit: 0 }, "limit"],
-  ])("rejects %j", async (options, field) => {
-    const err = await open()
-      .maintenance.duplicateEntities(options)
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(ValidationError);
-    expect((err as { field?: string }).field).toBe(field);
+  it("names the option it rejects", async () => {
+    const rejected = [{ threshold: 0 }, { threshold: 1.5 }, { threshold: true as unknown as number }, { limit: 0 }];
+    for (const options of rejected) {
+      const err = await open()
+        .maintenance.duplicateEntities(options)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as { field?: string }).field).toBe(Object.keys(options)[0]);
+    }
   });
 }
 

@@ -146,7 +146,7 @@ through the log. "Copy prompt" copies the diff with its ids.
 | Grey branch | A fact that was later retired. It rejoins at the write that retired it. |
 | No facts | A source that was stored, but nothing it says became a fact. |
 
-The list reads [`graph.diff`](retrieval.md#changes-between-known-times), so edits
+The list reads [`graph.diff`](diffs.md), so edits
 to an entity's own fields do not appear.
 
 ## Access

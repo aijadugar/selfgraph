@@ -735,12 +735,27 @@ def test_fallback_rounding_and_unicode_do_not_exceed_budget(monkeypatch, names):
 
 def test_rejected_passages_do_not_consume_budget_and_global_overflow_stops(monkeypatch):
     monkeypatch.setattr("selfgraph.retrieval.context_tokens", lambda text: max(1, len(text) // 4))
-    assert _budget_context(passages=["Ann\n\n[][]"], entities=[_budget_entity("A")], budget=12) == "GRAPH | A [P]"
+    assert _budget_context(passages=["Ann\n\n[][]"], entities=[_budget_entity("A")], budget=7) == "GRAPH | A [P]"
+    context = _budget_context(passages=["Ann\n\n[][]"], entities=[_budget_entity("A")], budget=12)
+    assert context == "SOURCE | Ann\nSOURCE | \nSOURCE | [][]"
     assert _budget_context(passages=["Ann " * 100], entities=[_budget_entity("A")], budget=4) == "GRAPH | A [P]"
     context = _budget_context(
         entities=[_budget_entity("A", 0), _budget_entity("long " * 100, 1), _budget_entity("B", 2)], budget=7
     )
     assert context == "GRAPH | A [P]"
+
+
+@pytest.mark.parametrize(("start", "most"), [(0, 14), (1, 13)])
+def test_passages_leave_a_fact_the_space_it_needs(monkeypatch, start, most):
+    monkeypatch.setattr("selfgraph.retrieval.context_tokens", lambda text: max(1, len(text) // 4))
+    knows = Relation(
+        id="r", revision=1, from_entity="p:a", type="KNOWS", to_entity="p:b", created_at=_BUDGET_NOW, is_current=True
+    )
+    head = len("SOURCE #1 | " if start else "SOURCE | ")
+    for tokens in range(4, 20):
+        passage = "x" * (tokens * 4 - head)
+        _, records = run(_assemble({passage: "c"}, [], [knows], [], [], {"p:a": "A", "p:b": "B"}, {}, 20, start=start))
+        assert [r.kind for r in records] == ["passage", "relation"][tokens > most :]
 
 
 def test_real_tokenizer_punctuation_boundaries_fit_the_budget():
@@ -872,6 +887,39 @@ def test_a_hub_keeps_the_relation_the_question_names(strategy):
         for limits in ({}, {"max_nodes": 1000}):
             found = run(g.retrieve(question, strategy=strategy, **limits))
             assert answer in found.context.splitlines()[0]
+
+
+def test_number_passages_only_numbers_the_passages_and_leaves_graph_lines_unnumbered():
+    g = fresh_graph("retrieve")
+    facts = {
+        "entities": [{"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme"}],
+        "relations": [{"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}],
+    }
+    run(g.insert.text("Ann Lee works at Acme.", source_id="note", facts=facts))
+    found = run(g.retrieve("Ann Lee", numbered=3, number_passages_only=True))
+    assert [(e.n, e.kind) for e in found.evidence] == [(3, "passage")]
+    graph = [r for r in found.context_records if r.kind != "passage"]
+    assert graph and all(r.n is None for r in graph)
+
+
+def test_retrieve_says_the_query_matches_only_entities_stored_later():
+    g = fresh_graph("retrieve")
+    run(g.entities.create("Ann Lee", "Person"))
+    assert run(g.retrieve("Ann Lee", as_of="1999-01-01")).reason == "stored_later"
+    assert run(g.retrieve("zebra", as_of="1999-01-01")).reason == "no_seeds_matched"
+    run(g.insert.facts({"decisions": [{"title": "Deploy on Fridays"}]}))
+    run(g.insert.text("Lunch is at noon.", source_id="note", facts={"entities": [], "relations": []}))
+    for query in ("deploy", "lunch"):
+        assert run(g.retrieve(query, as_of="1999-01-01")).reason == "stored_later", query
+
+    class Cars:
+        async def embed(self, texts):
+            return [[1.0, 0.0] if "Car" in t or "automobile" in t else [0.0, 1.0] for t in texts]
+
+    g = fresh_graph("retrieve-later", embedder=Cars())
+    run(g.entities.create("Car", "Thing"))
+    for query, reason in (("automobile", "stored_later"), ("zebra", "no_seeds_matched")):
+        assert run(g.retrieve(query, seeds="embeddings", as_of="1999-01-01")).reason == reason
 
 
 def test_retrieve_marks_a_reversed_decision_in_every_context_format():
@@ -1135,7 +1183,7 @@ def test_check_answerable_reports_a_hub_only_pair():
     assert report.hub_only == [["leaf0", "leaf1"]]
 
 
-def test_collect_passages_reads_each_version_batch_once(monkeypatch):
+def test_retrieve_reads_each_version_batch_once(monkeypatch):
     from selfgraph import retrieval
 
     g = fresh_graph("collectpassages")
@@ -1144,7 +1192,6 @@ def test_collect_passages_reads_each_version_batch_once(monkeypatch):
         for i in range(400)
     )
     run(g.insert.text(text, source_id="doc"))
-    entity = run(g.entities.list(name="Person150")).items[0]
     calls = []
     real = retrieval._chunk_texts
 
@@ -1153,9 +1200,10 @@ def test_collect_passages_reads_each_version_batch_once(monkeypatch):
         return await real(graph, ns, versions, **kwargs)
 
     monkeypatch.setattr(retrieval, "_chunk_texts", counting)
-    passages = run(retrieval._collect_passages(g, g.namespace, [entity], {entity.id: 0}, {"person150"}))
+    g.store.passage_index = None
+    found = run(g.retrieve("Person150 Company150"))
     assert calls == [1]
-    assert passages
+    assert "Person150" in found.context
     run(g.close())
 
 

@@ -184,7 +184,8 @@ export async function check(graph: SelfGraph) {
     );
     await expect(Person.create(graph, "Rejected", { age: 1, agee: 2 })).rejects.toMatchObject({
       code: "schema_violation",
-      message: "entity Person has undeclared property 'agee'",
+      message: "entity Person property 'agee' is not declared",
+      violations: [{ code: "undeclared_property", property: "agee" }],
     });
     expect((await Tag.create(graph, "Urgent")).id).toBe("tag:urgent");
     const ada = await Person.create(graph, "Ada", { age: 42 });

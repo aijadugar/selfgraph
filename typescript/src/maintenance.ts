@@ -8,6 +8,7 @@ import {
   preferenceId,
   profileId,
   relationId,
+  requireIdSize,
   slug,
 } from "./ids.js";
 import { dumps, loadsStored } from "./internal/json.js";
@@ -58,6 +59,21 @@ import { decodeEntity, decodeEvidence, encodeEntityProps, relevanceProps } from 
 const DAY_MS = 86_400_000;
 const SCALE = 1_000_000;
 const LINT_SAMPLE = 5;
+const LINT_SEVERITY: Record<LintIssue["code"], LintIssue["severity"]> = {
+  orphan_entity: "info",
+  unsupported_fact: "warning",
+  stale_decision_step: "warning",
+  type_off_schema: "warning",
+  missing_required_property: "error",
+  property_type_mismatch: "error",
+  property_rule_violation: "error",
+  undeclared_property: "error",
+  endpoint_type_violation: "error",
+  cardinality_violation: "error",
+  unresolved_placeholder: "warning",
+  missing_trgm_index: "info",
+  similar_namespace: "warning",
+};
 
 /**
  * The most recent of the given timestamps, ignoring missing ones.
@@ -965,7 +981,7 @@ async function retype(
 ): Promise<[RenameTypeResult, Record<string, string>]> {
   await ops.lockNodes(runner, ns, L_ENTITY, apply ? entities.map((e) => e.id) : []);
   const renamed = entities.map((e) => [e.id, `${slug(type)}:${e.id.slice(e.id.indexOf(":") + 1)}`] as const);
-  for (const [, nid] of renamed) ops.requireIdSize("entity", nid);
+  for (const [, nid] of renamed) requireIdSize("entity", nid);
   const moved = new Map(renamed.filter(([eid, nid]) => eid !== nid));
   const eids = [...moved.keys()];
   const swap = <T extends string | null>(eid: T): T => (moved.get(eid as string) as T) ?? eid;
@@ -1343,7 +1359,7 @@ function referenced(
 /**
  * Find what makes a graph a weak source of answers, without changing it.
  *
- * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not declare. missing_required_property, property_type_mismatch, property_rule_violation, endpoint_type_violation, and cardinality_violation: with a schema, a stored entity or current relation that the insert warning of that code would name, counting current relations against max_count only. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
+ * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not declare. missing_required_property, property_type_mismatch, property_rule_violation, undeclared_property, endpoint_type_violation, and cardinality_violation: with a schema, a stored entity or current relation that the insert warning of that code would name, counting current relations against max_count only. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
  *
  * @param entities (Entity[]): every entity.
  * @param relations (Relation[]): every current relation.
@@ -1387,15 +1403,20 @@ export function lint(
 }
 
 /**
- * Turn each lint code's findings into an issue with their count and the first five in order, skipping empty ones.
+ * Turn each lint code's findings into an issue with its severity, their count and the first five in order.
  *
  * @param found (Array<[LintIssue["code"], string[]]>): each lint code with what it found.
- * @return (LintIssue[]): the issues, in code order.
+ * @return (LintIssue[]): the issues, in code order, empty ones skipped.
  */
 function issues(found: Array<[LintIssue["code"], string[]]>): LintIssue[] {
   return found
     .filter(([, ids]) => ids.length)
-    .map(([code, ids]) => ({ code, count: ids.length, sample: [...ids].sort(comparePy).slice(0, LINT_SAMPLE) }));
+    .map(([code, ids]) => ({
+      code,
+      severity: LINT_SEVERITY[code],
+      count: ids.length,
+      sample: [...ids].sort(comparePy).slice(0, LINT_SAMPLE),
+    }));
 }
 
 /**
@@ -1417,6 +1438,21 @@ export async function indexLint(runner: GraphPrimitives): Promise<LintIssue[]> {
  */
 export async function namespaceLint(runner: GraphPrimitives, ns: string): Promise<LintIssue[]> {
   return issues([["similar_namespace", ops.similarNamespaces(ns, await ops.listNamespaces(runner))]]);
+}
+
+/**
+ * The type of each entity, a placeholder's spelled as a stored entity of the same type, ignoring case, spells it.
+ *
+ * @param entities (Entity[]): the entities.
+ * @return (Array<{ type: string }>): their types, in order.
+ */
+function entityTypes(entities: Entity[]): Array<{ type: string }> {
+  const spelled = new Map<string, string>();
+  for (const e of entities) {
+    const key = ops.entityTypeKey(e.type);
+    if (!e.placeholder && !spelled.has(key)) spelled.set(key, e.type);
+  }
+  return entities.map((e) => ({ type: e.placeholder ? (spelled.get(ops.entityTypeKey(e.type)) ?? e.type) : e.type }));
 }
 
 /**
@@ -1464,7 +1500,7 @@ export async function inspect(
     preferences: preferences.length,
     decisions: inEffect.length,
     sources: sources.filter((row) => live.has(row.source_id)).length,
-    entity_types: byType(entities),
+    entity_types: byType(entityTypes(entities)),
     relation_types: byType(relations),
   };
   const supported = new Set(evidence.map((row) => row.target_id as string));

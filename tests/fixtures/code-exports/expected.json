@@ -5,7 +5,7 @@
   "K.php": ["K.b"],
   "K.scala": ["K.b"],
   "K.sol": ["K.a"],
-  "common.js": ["Kept.open", "one", "run", "three", "two"],
+  "common.js": ["Kept.open", "module.exports.run", "one", "three", "two"],
   "k.ex": ["K.a"],
   "listed.py": ["Shown.__init__", "Shown.open", "shown"],
   "m.lua": ["M.b"],

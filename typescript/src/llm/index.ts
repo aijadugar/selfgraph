@@ -755,7 +755,7 @@ export function buildProvider(llm: LLMConfig | LLMClient, embedder: Embedder, re
   return provider;
 }
 
-export type LLMArg = LLMConfig | LLMClient | object | string | null | undefined;
+export type LLMArg = LLMConfig | LLMClient | { doGenerate(...args: never[]): unknown } | string | null | undefined;
 
 /**
  * Normalise the llm argument: an LLMConfig, an LLMClient, or an AI SDK model object.

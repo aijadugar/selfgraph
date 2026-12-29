@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import posixpath
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
+from itertools import count
 from typing import Any
 
 from ..ids import canonical_entity_id, content_hash
@@ -30,19 +31,34 @@ def _fit(eid: str) -> str:
     return f"{head}~{content_hash(data)}"
 
 
-def _unique(raw: Iterable[str]) -> list[str]:
+def _numbered(eid: str, place: int) -> str:
+    """The canonical form of an id at its place among those that share a spelling: plain first, then "#2", "#3".
+
+    @param eid (str): the raw id.
+    @param place (int): its number, from 1.
+    @return (str): the canonical id.
+    """
+    return canonical_entity_id(_fit(eid if place == 1 else f"{eid}#{place}"))
+
+
+def _unique(raw: Iterable[str], taken: Collection[str] = ()) -> list[str]:
     """Give each raw id its canonical form, numbering later ones that collide with an earlier one: "#2", "#3".
 
     @param raw (Iterable[str]): the ids, in the order that decides which one keeps the plain form.
+    @param taken (Collection[str]): canonical ids none of them may get.
     @return (list[str]): the unique ids, in the same order.
     """
     seen: dict[str, int] = {}
+    used = set(taken)
     out: list[str] = []
     for eid in raw:
-        key = canonical_entity_id(_fit(eid))
-        count = seen.get(key, 0) + 1
-        seen[key] = count
-        out.append(key if count == 1 else canonical_entity_id(_fit(f"{eid}#{count}")))
+        key = _numbered(eid, 1)
+        place = seen.get(key, 0) + 1
+        while (found := _numbered(eid, place)) in used:
+            place += 1
+        seen[key] = place
+        used.add(found)
+        out.append(found)
     return out
 
 
@@ -83,6 +99,17 @@ def _package_modules(project: ProjectModel) -> None:
                 ref.module, ref.relative = rest.replace("/", m.get("separator", "/")), False
 
 
+def _id_path(model: FileModel) -> str:
+    """The path a file's declaration and call site ids take: its source id, with the "#2" of a file id numbered apart.
+
+    @param model (FileModel): the parsed file, with its file id assigned.
+    @return (str): the path.
+    """
+    path = model.source.source_id
+    place = next(n for n in count(1) if _numbered(f"file:{path}", n) == model.id)
+    return path if place == 1 else f"{path}#{place}"
+
+
 def _declaration_ids(model: FileModel) -> list[str]:
     """Give a file's declarations their ids, numbering stubs such as @overload signatures after the others of a name.
 
@@ -91,7 +118,7 @@ def _declaration_ids(model: FileModel) -> list[str]:
     @param model (FileModel): the parsed file.
     @return (list[str]): the ids, in declaration order.
     """
-    path = model.source.source_id
+    path = _id_path(model)
     order = sorted(
         range(len(model.declarations)), key=lambda i: (model.declarations[i].exported, model.declarations[i].stub)
     )
@@ -100,24 +127,25 @@ def _declaration_ids(model: FileModel) -> list[str]:
     return [ids[i] for i in range(len(order))]
 
 
-def assign_ids(project: ProjectModel) -> None:
+def assign_ids(project: ProjectModel, taken: Collection[str] = ()) -> None:
     """Give every file, declaration, module reference, call site, and endpoint of a project its "<type>:<path>[:<name>]"
     or "endpoint:<METHOD> <path>" id.
 
     @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case
-        or spacing, in document or path order, gets a "#2" suffix.
+        or spacing, in document or path order, gets a "#2" suffix, which a file passes on to the ids of its contents.
+    @param taken (Collection[str]): the stored file ids of indexed files that this run neither parsed nor retires.
     @return (None): nothing.
     """
     _package_modules(project)
     files = sorted(project.files, key=lambda f: f.source.source_id)
-    for model, fid in zip(files, _unique(f"file:{f.source.source_id}" for f in files), strict=True):
+    for model, fid in zip(files, _unique((f"file:{f.source.source_id}" for f in files), taken), strict=True):
         model.id = fid
     modules = sorted({(_module_scope(f.source.language), ref.module) for f in project.files for ref in f.modules})
     module_ids = dict(zip(modules, _unique(f"module:{scope}:{name}" for scope, name in modules), strict=True))
     endpoints = sorted({(route.method, route.path) for f in project.files for route in f.routes})
     endpoint_ids = dict(zip(endpoints, _unique(f"endpoint:{m} {p}" for m, p in endpoints), strict=True))
     for model in project.files:
-        path = model.source.source_id
+        path = _id_path(model)
         for decl, did in zip(model.declarations, _declaration_ids(model), strict=True):
             decl.id = did
         scope = _module_scope(model.source.language)
@@ -161,6 +189,7 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
     }
     entities: list[dict[str, Any]] = [file_entity]
     relations: dict[tuple[str, str, str], dict[str, Any]] = {}
+    quoted: set[tuple[str, str, str, int, str | None]] = set()
 
     def relate(
         from_id: str, rtype: str, to_id: str, span: Span, quote: str, many: bool, how: str = ""
@@ -176,23 +205,27 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
         @param how (str): the resolution kind, or "" for none.
         @return (dict[str, Any]): the relation's properties.
         """
+        key = (from_id, rtype, to_id)
+        if (*key, span.start, quote) in quoted:
+            return relations[key]["properties"]
         evidence = _evidence(path, span, quote)
-        rel = relations.get((from_id, rtype, to_id))
+        rel = relations.get(key)
         if rel is None:
             props: dict[str, Any] = {"lines": [span.line]} if many else {"line": span.line}
             if how:
                 props["resolution"] = how
-            rel = relations[(from_id, rtype, to_id)] = {
+            rel = relations[key] = {
                 "from_entity": from_id,
                 "type": rtype,
                 "to_entity": to_id,
                 "properties": props,
                 "evidence": [evidence],
             }
-        elif evidence not in rel["evidence"]:
+        else:
             rel["evidence"].append(evidence)
-            if many and span.line not in rel["properties"]["lines"]:
+            if many and (*key, span.line, None) not in quoted:
                 rel["properties"]["lines"].append(span.line)
+        quoted.update(((*key, span.start, quote), (*key, span.line, None)))
         return rel["properties"]
 
     for decl in model.declarations:

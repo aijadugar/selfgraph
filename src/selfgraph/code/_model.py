@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..models import CodeNotice
 
@@ -47,6 +47,7 @@ class Declaration:
     stub: bool = False
     exported: bool = False
     visible: bool = False
+    bodyless: bool = False
     id: str = ""
 
 
@@ -135,6 +136,7 @@ class FileModel:
     references: list[Reference] = field(default_factory=list)
     notices: list[CodeNotice] = field(default_factory=list)
     go: GoFile | None = None
+    possible: Any = None
     id: str = ""
 
 

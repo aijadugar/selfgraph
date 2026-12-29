@@ -318,6 +318,12 @@ function suite(spec: StoreSpec): void {
     expect(await open().diff("1999-01-01", "2100-01-01")).toMatchObject({ entities_created: [], relations_added: [] });
     await expect(g.diff("bad")).rejects.toThrow(ValidationError);
     await expect(g.diff("2026-01-02", "2026-01-01")).rejects.toThrow("until must be at or after since");
+    await expect(g.diff("2999-01-01")).rejects.toThrow(
+      expect.objectContaining({
+        field: "since",
+        message: "since 2999-01-01T00:00:00Z is in the future; pass a time before now",
+      }),
+    );
     await g.close();
     await expect(g.diff("1999-01-01")).rejects.toThrow(StoreError);
   });

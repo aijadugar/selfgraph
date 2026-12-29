@@ -177,15 +177,13 @@ def test_property_values_and_keys_are_checked_and_null_clears_a_key():
     assert run(g.preferences.update(pref.id, properties={"x": None})).properties == {}
 
     assert run(g.entities.create("Max", "Person", properties={"n": 2**53 - 1})).properties == {"n": 2**53 - 1}
-    with pytest.raises(
-        ValidationError, match=r"integer 9007199254740993 is outside the safe range; store it as a string"
-    ):
+    with pytest.raises(ValidationError, match=r"integer is outside the safe range; store 'n' as a string"):
         run(g.entities.create("Bob", "Person", properties={"n": 2**53 + 1}))
     with pytest.raises(ValidationError, match="outside the safe range"):
         run(g.entities.update("person:ann", properties={"deep": [-(2**60)]}))
     with pytest.raises(ValidationError, match="outside the safe range"):
         run(g.insert.text("Ann met Bob.", source_id="s", metadata={"n": 2**64}))
-    with pytest.raises(ValidationError, match=r"properties integer 1000000000000000000000 is outside the safe range"):
+    with pytest.raises(ValidationError, match=r"properties integer is outside the safe range; store 'p' as a string"):
         run(g.entities.create("Huge", "Person", properties={"p": 1e21}))
     with pytest.raises(ValidationError, match="outside the safe range"):
         run(g.entities.create("HugeNeg", "Person", properties={"p": -1e20}))
@@ -234,7 +232,9 @@ def test_entity_types_and_ids_are_validated():
     )
     for call in calls:
         with pytest.raises(
-            ValidationError, match=r"^entity id must be 'type:name', e.g. 'person:jane', got 'nocolon'$"
+            ValidationError,
+            match=r"^entity id must be 'type:name', e.g. 'person:jane', got 'nocolon'; to look one up by name, "
+            r"use entities.find$",
         ):
             run(call("nocolon"))
 

@@ -123,9 +123,11 @@ function suite(spec: StoreSpec): void {
     expect(neighborsDot(path)).toBe(PATH_DOT);
     const lost = await g.findPath("machine:engine", "person:bob", { direction: "out" });
     expect(lost.found).toBe(false);
+    expect(neighborsMermaid(lost).split("\n").slice(0, 2)).toEqual(["flowchart LR", "    %% no path was found"]);
     expect(neighborsDot(lost)).toBe(
       [
         "digraph {",
+        "    // no path was found",
         '    "n0" [label="Engine (Machine)", style=bold];',
         '    "n1" [label="Bob (Person)", peripheries=2];',
         "}",
@@ -201,6 +203,16 @@ describe("diagram labels", () => {
       '    "n0" [label="A \\"q\\" [b] (c) {d} | #1 <i> & `t` \\\\ x\\ny\\rz (Thing)", style=bold];',
       '    "n1" [label="Zoë 東京 🚀 (Thing)"];',
     ]);
+    const hidden: NeighborsResult = {
+      start: entity("thing:h", "abc\u202edef\u200bg 👩\u200d💻"),
+      neighbors: [],
+      relations: [],
+      truncated: false,
+    };
+    expect(neighborsMermaid(hidden).split("\n")[1]).toBe('    n0["abc#8238;def#8203;g 👩\u200d💻 (Thing)"]');
+    expect(neighborsDot(hidden).split("\n")[1]).toBe(
+      '    "n0" [label="abc\\\\u202edef\\\\u200bg 👩\u200d💻 (Thing)", style=bold];',
+    );
   });
 
   it("marks a cut walk in both formats", () => {
@@ -306,6 +318,26 @@ describe("built CLI --format", () => {
     const histHtml = readFileSync(htmlPath, "utf8");
     expect(histHtml).not.toContain("Ada");
     expect(histHtml).toContain("viewBox");
+  });
+
+  it("notes on stderr when a Mermaid diagram holds more than 500 edges", () => {
+    const edges = (ns: string, args: string[], input?: string) =>
+      runCli(["--store", "kuzu", "--uri", join(dir, "edges.kuzu"), "--namespace", ns, ...args], { input });
+    const people = Array.from({ length: 40 }, (_, i) => ({ name: `P${i}`, type: "Person" }));
+    const knows = people.flatMap((_, i) =>
+      Array.from({ length: 14 }, (_, j) => j)
+        .filter((j) => j !== i)
+        .map((j) => ({ from_entity: `person:p${i}`, type: "KNOWS", to_entity: `person:p${j}` })),
+    );
+    expect(edges("many", ["insert", "facts", "-"], JSON.stringify({ entities: people, relations: knows })).code).toBe(
+      0,
+    );
+    const drawn = edges("many", ["export", "mermaid", "-", "--max-nodes", "40"]);
+    expect(drawn.code).toBe(0);
+    expect(drawn.err).toMatch(
+      /^note: the diagram has \d{3} edges and Mermaid draws at most 500 by default; use --format dot or a lower --max-nodes\n$/,
+    );
+    expect(edges("many", ["export", "dot", "-", "--max-nodes", "40"]).err).toBe("");
   });
 
   it("drops evidence a historical view's context records do not cite", () => {

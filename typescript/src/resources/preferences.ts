@@ -2,6 +2,7 @@ import { NotFoundError } from "../errors.js";
 import { canonicalId, preferenceKey } from "../ids.js";
 import { warnSchema } from "../internal/execution.js";
 import { countMethods } from "../internal/telemetry.js";
+import { traceMethods } from "../internal/tracing.js";
 import {
   type CorrectedPreference,
   type DateTimeInput,
@@ -26,27 +27,27 @@ import {
 } from "./common.js";
 
 export interface PreferenceCreateOptions {
-  id?: string | null;
-  stance?: Stance;
-  about_entity?: string | null;
-  strength?: number | null;
-  properties?: JsonObject | null;
-  event_time?: DateTimeInput | null;
+  id?: string | null | undefined;
+  stance?: Stance | undefined;
+  about_entity?: string | null | undefined;
+  strength?: number | null | undefined;
+  properties?: JsonObject | null | undefined;
+  event_time?: DateTimeInput | null | undefined;
 }
 
 export interface PreferenceListOptions {
-  key?: string | null;
-  stance?: Stance | null;
-  cursor?: string | null;
-  limit?: number;
+  key?: string | null | undefined;
+  stance?: Stance | null | undefined;
+  cursor?: string | null | undefined;
+  limit?: number | undefined;
 }
 
 export interface PreferenceUpdateOptions {
-  strength?: number | null;
-  properties?: JsonObject | null;
-  remove_properties?: readonly string[];
-  event_time?: DateTimeInput | null;
-  clear?: readonly string[];
+  strength?: number | null | undefined;
+  properties?: JsonObject | null | undefined;
+  remove_properties?: readonly string[] | undefined;
+  event_time?: DateTimeInput | null | undefined;
+  clear?: readonly string[] | undefined;
 }
 
 const CREATE_KEYS = keysOf<PreferenceCreateOptions>({
@@ -191,7 +192,7 @@ export class Preferences extends Resource {
    * @param options ({ newest_first?: boolean }): newest_first (default true).
    * @return (Preference[]): the versions; throws NotFoundError when the id has none.
    */
-  async versions(id: string, options: { newest_first?: boolean } = {}): Promise<Preference[]> {
+  async versions(id: string, options: { newest_first?: boolean | undefined } = {}): Promise<Preference[]> {
     checkOptions("preferences.versions", options, VERSIONS_KEYS);
     requireBool("newest_first", options.newest_first ?? true);
     ops.validateOwnId("preference", id);
@@ -212,6 +213,7 @@ export class Preferences extends Resource {
   async update(id: string, options: PreferenceUpdateOptions = {}): Promise<Preference> {
     checkOptions("preferences.update", options, UPDATE_KEYS);
     ops.validateOwnId("preference", id);
+    ops.requireNonNull(options, ["strength", "properties", "event_time"], ops.PREFERENCE_CLEARABLE);
     const eventTime = parseTime(options.event_time, "event_time");
     return this.graph.write((tx, ns) =>
       ops.updatePreference(tx, ns, id, {
@@ -255,4 +257,5 @@ export class Preferences extends Resource {
   }
 }
 
+traceMethods(Preferences, "preferences", ["create", "list", "update", "delete"]);
 countMethods(Preferences, "preferences");

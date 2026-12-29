@@ -36,7 +36,7 @@
       "name": "TypeScript",
       "extensions": [".ts", ".mts", ".cts"],
       "grammar": {"pypi": "tree-sitter-typescript", "module": "tree_sitter_typescript", "function": "language_typescript", "npm": "tree-sitter-typescript", "wasm": "tree-sitter-typescript.wasm", "version": "0.23.2"},
-      "resolve": {"initializers": ["constructor"], "queries": ["typescript/locals.scm", "javascript/locals.scm", "ecmascript", "typescript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "resolve": {"initializers": ["constructor"], "queries": ["typescript/locals.scm", "javascript/locals.scm", "ecmascript", "typescript"], "possible": ["emitters"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
       "exports": {"statements": true, "hides": "^(?:private|protected)$|^#"},
       "declarations": {
         "function_declaration": "function",
@@ -82,7 +82,7 @@
       "name": "JavaScript",
       "extensions": [".js", ".jsx", ".mjs", ".cjs"],
       "grammar": {"pypi": "tree-sitter-javascript", "module": "tree_sitter_javascript", "function": "language", "npm": "tree-sitter-javascript", "wasm": "tree-sitter-javascript.wasm", "version": "0.25.0"},
-      "resolve": {"initializers": ["constructor"], "queries": ["javascript/locals.scm", "ecmascript", "javascript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "resolve": {"initializers": ["constructor"], "queries": ["javascript/locals.scm", "ecmascript", "javascript"], "possible": ["emitters"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
       "exports": {"statements": true, "hides": "^(?:private|protected)$|^#"},
       "declarations": {
         "function_declaration": "function",
@@ -191,7 +191,7 @@
       "preprocessor": true,
       "macros": ["(?<![^\\n])[ \\t]*((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]+)+)(?=(?:[A-Za-z_][A-Za-z0-9_:<>,*& \\t\\r\\n]*[ \\t\\r\\n*&])?(?:~?[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*[ \\t]*\\()", "(?<=[A-Za-z0-9_)])(?<!return)(?<!throw)(?<!case)(?<!else)(?<!new)(?<!delete)[ \\t]+([A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\([^()\\n]*\\))(?=[ \\t]*(?:[;{=,]|[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\())"],
       "grammar": {"pypi": "tree-sitter-c", "module": "tree_sitter_c", "function": "language", "npm": "tree-sitter-c", "wasm": "tree-sitter-c.wasm", "version": "0.24.1"},
-      "resolve": {"split": "->|\\.", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
+      "resolve": {"possible": ["pointers"], "split": "->|\\.", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
       "modules": "c",
       "exports": {"local": "^static$"},
       "declarations": {
@@ -213,7 +213,7 @@
       "preprocessor": true,
       "macros": ["(?<![A-Za-z0-9_])(?:class|struct|union)[ \\t]+((?:[A-Z][A-Z0-9_]*[ \\t]+)+)(?!final(?![A-Za-z0-9_]))(?=[A-Za-z_][A-Za-z0-9_]*[ \\t\\r\\n]*(?:final[ \\t\\r\\n]*)?[:{])", "(?<![^\\n])[ \\t]*((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]+)+)(?=(?:[A-Za-z_][A-Za-z0-9_:<>,*& \\t\\r\\n]*[ \\t\\r\\n*&])?(?:~?[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*[ \\t]*\\()", "(?<=[A-Za-z0-9_)])(?<!return)(?<!throw)(?<!case)(?<!else)(?<!new)(?<!delete)[ \\t]+([A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\([^()\\n]*\\))(?=[ \\t]*(?:[;{=,]|[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\())"],
       "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"},
-      "resolve": {"named_initializers": true, "queries": ["cpp"], "self": ["this"], "split": "::|->|\\.", "implicit": true, "implicit_fields": true, "namespaces": "open", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
+      "resolve": {"named_initializers": true, "queries": ["cpp"], "possible": ["pointers", "pointers_cpp"], "self": ["this"], "split": "::|->|\\.", "implicit": true, "implicit_fields": true, "namespaces": "open", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
       "modules": "c",
       "exports": {"local": "^static$"},
       "declarations": {

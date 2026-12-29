@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from . import _ops
 from . import ids as _ids
@@ -54,6 +54,21 @@ _MS = timedelta(milliseconds=1)
 _DAY_MS = 86_400_000
 _SCALE = 1_000_000
 _LINT_SAMPLE = 5
+_LINT_SEVERITY: dict[str, Literal["error", "warning", "info"]] = {
+    "orphan_entity": "info",
+    "unsupported_fact": "warning",
+    "stale_decision_step": "warning",
+    "type_off_schema": "warning",
+    "missing_required_property": "error",
+    "property_type_mismatch": "error",
+    "property_rule_violation": "error",
+    "undeclared_property": "error",
+    "endpoint_type_violation": "error",
+    "cardinality_violation": "error",
+    "unresolved_placeholder": "warning",
+    "missing_trgm_index": "info",
+    "similar_namespace": "warning",
+}
 
 
 def epoch_ms(dt: datetime) -> int:
@@ -1158,10 +1173,10 @@ def lint(
     survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current
     relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer
     current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not
-    declare. missing_required_property, property_type_mismatch, property_rule_violation, endpoint_type_violation, and
-    cardinality_violation: with a schema, a stored entity or current relation that the insert warning of that code
-    would name, counting current relations against max_count only. unresolved_placeholder: a placeholder entity that no
-    insert has filled in yet.
+    declare. missing_required_property, property_type_mismatch, property_rule_violation, undeclared_property,
+    endpoint_type_violation, and cardinality_violation: with a schema, a stored entity or current relation that the
+    insert warning of that code would name, counting current relations against max_count only. unresolved_placeholder:
+    a placeholder entity that no insert has filled in yet.
 
     @param entities (list[Entity]): every entity.
     @param relations (list[Relation]): every current relation.
@@ -1193,23 +1208,38 @@ def lint(
 
 
 def _issues(found: Mapping[str, list[str]]) -> list[LintIssue]:
-    """Turn each lint code's findings into an issue with their count and the first five in order, skipping empty ones.
+    """Turn each lint code's findings into an issue with its severity, their count and the first five in order.
 
     @param found (Mapping[str, list[str]]): each lint code with what it found.
-    @return (list[LintIssue]): the issues, in code order.
+    @return (list[LintIssue]): the issues, in code order, empty ones skipped.
     """
     return [
-        LintIssue(code=code, count=len(ids), sample=sorted(ids)[:_LINT_SAMPLE]) for code, ids in found.items() if ids
+        LintIssue(code=code, severity=_LINT_SEVERITY[code], count=len(ids), sample=sorted(ids)[:_LINT_SAMPLE])
+        for code, ids in found.items()
+        if ids
     ]
 
 
-def _by_type(items: Iterable[Entity | Relation]) -> dict[str, int]:
+def _by_type(types: Iterable[str]) -> dict[str, int]:
     """Count items by type, keys sorted.
 
-    @param items (Iterable[Entity | Relation]): the entities or relations.
+    @param types (Iterable[str]): the type of each entity or relation.
     @return (dict[str, int]): each type with its count, in type order.
     """
-    return dict(sorted(Counter(item.type for item in items).items()))
+    return dict(sorted(Counter(types).items()))
+
+
+def _entity_types(entities: list[Entity]) -> list[str]:
+    """The type of each entity, a placeholder's spelled as a stored entity of the same type, ignoring case, spells it.
+
+    @param entities (list[Entity]): the entities.
+    @return (list[str]): their types, in order.
+    """
+    spelled: dict[str, str] = {}
+    for e in entities:
+        if not e.placeholder:
+            spelled.setdefault(_ops.entity_type_key(e.type), e.type)
+    return [spelled.get(_ops.entity_type_key(e.type), e.type) if e.placeholder else e.type for e in entities]
 
 
 async def inspect(runner: GraphPrimitives, ns: str, schema: Schema | None) -> tuple[dict[str, Any], list[LintIssue]]:
@@ -1244,8 +1274,8 @@ async def inspect(runner: GraphPrimitives, ns: str, schema: Schema | None) -> tu
         "preferences": len(preferences),
         "decisions": len(in_effect),
         "sources": sum(row["source_id"] in live for row in sources),
-        "entity_types": _by_type(entities),
-        "relation_types": _by_type(relations),
+        "entity_types": _by_type(_entity_types(entities)),
+        "relation_types": _by_type(r.type for r in relations),
     }
     supported = {row["target_id"] for row in evidence}
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}

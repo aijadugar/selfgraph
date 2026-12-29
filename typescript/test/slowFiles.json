@@ -1,0 +1,17 @@
+{
+  "test/cli.test.ts": 147,
+  "test/codeAtCommit.test.ts": 25,
+  "test/codeCommits.test.ts": 16,
+  "test/codeIncremental.test.ts": 38,
+  "test/diagram.test.ts": 21,
+  "test/evidence.test.ts": 22,
+  "test/install.test.ts": 73,
+  "test/integration.test.ts": 134,
+  "test/kuzuSave.test.ts": 31,
+  "test/llm.test.ts": 15,
+  "test/localHydradb.test.ts": 22,
+  "test/search.test.ts": 41,
+  "test/snapshot.test.ts": 23,
+  "test/syncCli.test.ts": 31,
+  "test/trust.test.ts": 27
+}

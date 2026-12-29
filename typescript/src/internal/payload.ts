@@ -9,6 +9,17 @@ const ESCAPED = new RegExp(
 );
 
 /**
+ * Write each control, format, and invisible character as a code, keeping emoji sequences whole.
+ *
+ * @param text (string): the text.
+ * @param code ((point: number) => string): renders a code point, such as "\\u202e".
+ * @return (string): the text with those characters written as codes.
+ */
+export function escapeHidden(text: string, code: (point: number) => string): string {
+  return text.replace(ESCAPED, (c, emoji?: string) => emoji ?? code(c.codePointAt(0)!));
+}
+
+/**
  * Contain stored content before admitting it to an LLM prompt's SDK-owned structure.
  *
  * @param text (string): a source passage or assembled graph record, never its trust header.
@@ -21,9 +32,7 @@ export function contextPayload(text: string, header: string | null = null): stri
     if ([10, 13, 11, 12, 28, 29, 30, 133, 8232, 8233].includes(c.codePointAt(0)!)) rows.push("");
     else rows[rows.length - 1] += c;
   }
-  const rendered = rows.map((row) =>
-    row.replace(ESCAPED, (c, emoji?: string) => emoji ?? `\\u${c.codePointAt(0)!.toString(16).padStart(4, "0")}`),
-  );
+  const rendered = rows.map((row) => escapeHidden(row, (point) => `\\u${point.toString(16).padStart(4, "0")}`));
   return header ? rendered.map((row) => `${header} | ${row}`).join("\n") : rendered.join("\\n");
 }
 

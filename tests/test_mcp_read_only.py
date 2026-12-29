@@ -305,7 +305,9 @@ def test_pinned_server_does_not_name_similar_namespaces():
                 built = server.build_server()
                 ready = run(built.call_tool("check_readiness", {})).structured_content
                 assert ready.get("lint", []) == (
-                    [{"code": "similar_namespace", "count": 1, "sample": [held]}] if named else []
+                    [{"code": "similar_namespace", "severity": "warning", "count": 1, "sample": [held]}]
+                    if named
+                    else []
                 )
                 found = run(built.call_tool("retrieve", {"query": "Ann"})).structured_content
                 assert (found["reason"], found.get("similar")) == ("empty_graph", [held] if named else None)

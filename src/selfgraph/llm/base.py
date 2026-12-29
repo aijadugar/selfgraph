@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
 from urllib.parse import urlsplit
 
+from .._telemetry import _state as _telemetry_state
 from .._tracing import add_usage
 from ..errors import (
     _DANGLING,
@@ -39,7 +40,7 @@ EmbedderArg = LLMConfig | Mapping | Embedder | str
 
 T = TypeVar("T")
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _JSON_MODE_PROVIDERS = frozenset({"gemini", "vertex_ai"})
@@ -478,8 +479,9 @@ class _UnifiedLLMClient:
             from litellm import acompletion
         except ImportError as exc:  # pragma: no cover
             raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package") from exc
-        litellm.suppress_debug_info = True
-        litellm.set_verbose = False
+        if _telemetry_state["entrypoint"] != "api":
+            litellm.suppress_debug_info = True
+            litellm.set_verbose = False
         retry_logger = logging.getLogger("instructor.v2.retry")
         if _drop_reraised not in retry_logger.filters:
             retry_logger.addFilter(_drop_reraised)

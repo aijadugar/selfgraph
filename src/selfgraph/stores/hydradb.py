@@ -55,7 +55,7 @@ _SEEK_BATCH = 256
 _PROP_IN_KEYS = 512
 _PROP_IN_BATCH = 170
 _PARALLEL = 32
-_SEEK_CHUNK = 8
+_SEEK_CHUNK = 32
 _QUEUING: ContextVar[HydraDBStore | None] = ContextVar("selfgraph_hydradb_queuing", default=None)
 _SCALARS = (str, int, float, bool)
 _MAX_MESSAGE_BYTES = 2 * 1024 * 1024
@@ -937,6 +937,15 @@ class HydraDBStore(AutoCommitStore):
         async with self._session() as session:
             result = await session.run("MATCH (n:_SgInit) RETURN count(*) AS n", {})
             return (await result.consume()).server.agent
+
+    async def _server_version(self) -> str:
+        """The server's version as HydraDB/<version>, or the name and version it reports when it is another one.
+
+        @return (str): the version.
+        """
+        agent = str(await self._answer(self._server_agent()))
+        version = _SERVER_VERSION.search(agent)
+        return f"HydraDB/{version[1]}" if version else agent
 
     async def initialize(self) -> None:
         """Check connectivity, credentials, and the HydraDB version with one read.

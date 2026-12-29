@@ -10,7 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from . import _ops
 from ._payload import context_payload
 from ._serde import L_ENTITY, decode_entity
-from ._tracing import traced
+from ._tracing import llm_attributes, traced
 from .errors import ExtractionError, SelfGraphError
 from .llm.base import summarize_error
 from .models import InsertWarning, Relation
@@ -102,7 +102,7 @@ async def judge_contradictions(
         try:
             verdict = await traced(
                 "selfgraph.llm",
-                {"selfgraph.llm.task": "contradiction"},
+                llm_attributes("contradiction", llm),
                 llm.generate(system=_SYSTEM, user=user, output=Verdict),
             )
             verdict = Verdict.model_validate(verdict)

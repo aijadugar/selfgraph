@@ -114,7 +114,7 @@ def test_missing_provider_key_warns_when_the_graph_opens_and_fails_at_the_call(m
 
     with caplog.at_level("WARNING", logger="selfgraph"):
         run(scenario())
-    assert [r.getMessage() for r in caplog.records if r.name == "selfgraph"] == [message]
+    assert [r.getMessage() for r in caplog.records if r.name == "selfgraph.llm.base"] == [message]
     caplog.clear()
     with caplog.at_level("WARNING", logger="selfgraph"):
         resolve_llm(LLMConfig(provider="ollama", model="llama3"))

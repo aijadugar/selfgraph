@@ -179,7 +179,7 @@ function suite(spec: StoreSpec): void {
     const indexes = [6, 5, 4, 3, 2, 1].map(
       (i) => `CREATE INDEX "t${i}_name_trgm" ON "s"."t${i}" USING gin ("name" gin_trgm_ops);`,
     );
-    const issue = { code: "missing_trgm_index", count: 6, sample: [...indexes].sort().slice(0, 5) };
+    const issue = { code: "missing_trgm_index", severity: "info", count: 6, sample: [...indexes].sort().slice(0, 5) };
     const base = fresh();
     await base.insert.facts(FACTS);
     const inner = base.store;

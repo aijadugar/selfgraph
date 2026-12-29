@@ -11,6 +11,7 @@ from ..models import CodeNotice
 from ._go import satisfied
 from ._languages import tables
 from ._model import Binding, Declaration, FileModel, ModuleRef, ProjectModel, Request, ResolvedEdge
+from ._possible import possible_calls
 from ._projects import Projects, norm
 
 __all__ = ["PLACES", "clean_type", "resolve", "shape_type"]
@@ -2617,9 +2618,10 @@ def resolve(project: ProjectModel) -> list[ResolvedEdge]:
 
     A module reference is linked to the indexed files it names, and a call only when lexical scopes, imports, and
     declared or inferred types determine its target; any other call stays a call site. Nothing is matched by a name's
-    spelling alone.
+    spelling alone. A call through an event name or a struct field gives a MAY_CALL edge instead.
 
     @param project (ProjectModel): the parsed project, with entity ids assigned.
     @return (list[ResolvedEdge]): the resolved edges, each attributed to the file whose text states it.
     """
-    return _Resolver(project).edges()
+    resolver = _Resolver(project)
+    return [*resolver.edges(), *possible_calls(resolver)]

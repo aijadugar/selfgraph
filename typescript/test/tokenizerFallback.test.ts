@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { getEncoding } from "js-tiktoken";
 import { beforeAll, expect, it } from "vitest";
 import { loadTokenizer } from "../src/chunking.js";
-import { buildCli } from "./helpers.js";
+import { buildCli, CLI, tempDir } from "./helpers.js";
 
 const WARNING =
   "selfgraph: js-tiktoken is not installed; token counts and chunks fall back to a length estimate that differs from tiktoken; install js-tiktoken for exact counts";
@@ -27,6 +27,22 @@ console.log(JSON.stringify([first.exact, first.countTokens("abcdefgh")]));`;
 
 it("reports exact counts when js-tiktoken loads", async () => {
   expect((await loadTokenizer()).exact).toBe(true);
+});
+
+it("prints the missing js-tiktoken warning in the CLI only with -v", () => {
+  const hooks = pathToFileURL(join(import.meta.dirname, "fixtures/missingPackage.mjs")).href;
+  const file = join(tempDir("sg-tokenizer-cli-"), "graph.kuzu");
+  const run = (...flags: string[]) =>
+    spawnSync(
+      process.execPath,
+      [CLI, "--store", "kuzu", "--uri", file, ...flags, "upsert", "text", "Ada works at Acme.", "--force"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, NODE_OPTIONS: `--import ${hooks}`, SG_MISSING_PACKAGE: "js-tiktoken" },
+      },
+    ).stderr;
+  expect(run()).not.toContain(WARNING);
+  expect(run("-v")).toContain(WARNING);
 });
 
 it("counts a long unbroken word as js-tiktoken does, without quadratic time", async () => {

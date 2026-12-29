@@ -8,11 +8,11 @@ it("content upsert aliases preserve records", async () => {
   try {
     await g.initialize();
     expect(g.content).toBe(g.insert);
-    const first = await g.content.upsert_text("Ann works at Acme.", { source_id: "note" });
+    const first = await g.content.upsertText("Ann works at Acme.", { source_id: "note" });
     const second = await g.insert.text("Ann works at Acme.", { source_id: "note" });
     expect(first.source_version).toBe(second.source_version);
     const facts = { entities: [{ name: "Ann", type: "Person" }] };
-    const one = await g.content.upsert_facts(facts);
+    const one = await g.content.upsertFacts(facts);
     const two = await g.insert.facts(facts);
     expect(one.entities.map((e) => e.id)).toEqual(two.entities.map((e) => e.id));
   } finally {

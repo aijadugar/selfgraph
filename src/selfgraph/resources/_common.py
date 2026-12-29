@@ -13,7 +13,8 @@ from .._telemetry import counted
 from .._unicode import lower
 from ..errors import ValidationError
 from ..ids import _has_control, type_name
-from ..models import InsertWarning, Page
+from ..models import InsertWarning, Page, SchemaViolation
+from ..schema import unknown_type_hint
 
 if TYPE_CHECKING:
     from ..client import SelfGraph
@@ -185,21 +186,24 @@ class Resource:
         catalog = getattr(await self._c._reader(), "catalog", None)
         return None if catalog is None else await catalog(self._c.namespace)
 
-    def _type_warnings(self, kind: str, new: str, declared: bool, field: str) -> list[InsertWarning]:
+    def _type_warnings(self, kind: str, new: str, declared: bool, field: str, item: str) -> list[InsertWarning]:
         """Check a new type against the schema: warn when it is not declared, or fail in strict mode.
 
         @param kind (str): "entity" or "relation".
         @param new (str): the new type.
         @param declared (bool): whether the schema declares it.
         @param field (str): the argument at fault in strict mode.
+        @param item (str): the entity id or the type that would change.
         @return (list[InsertWarning]): an unknown_entity_type or unknown_relation_type warning, or none.
         """
         if declared or self._c._schema_mode == "off":
             return []
-        message = f"{kind} type {new!r} is not in the schema"
+        message = f"{kind} type {new!r} is not in the schema{unknown_type_hint(kind, new, self._c.schema)}"
+        code = "unknown_entity_type" if kind == "entity" else "unknown_relation_type"
         if self._c._schema_mode == "strict":
-            raise ValidationError(message, code="schema_violation", field=field)
-        return [InsertWarning(code=f"unknown_{kind}_type", message=message)]
+            violation = SchemaViolation(code=code, message=message, item=item, value=new)
+            raise ValidationError(message, code="schema_violation", field=field, violations=[violation])
+        return [InsertWarning(code=code, message=message)]
 
     @_store_call
     async def _page(

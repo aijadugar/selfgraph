@@ -39,7 +39,7 @@ export const descriptorPath = new Lazy<(fd: number) => string>(async () => {
   }
   const { default: koffi } = await loadOptional<typeof import("koffi")>(
     "koffi",
-    "sandboxed folder sync on macOS and Windows needs 'koffi'; npm install koffi",
+    "reading files inside one folder only, as MCP does, on macOS and Windows needs 'koffi'; npm install koffi",
     SelfGraphError,
   );
   if (process.platform === "darwin") {

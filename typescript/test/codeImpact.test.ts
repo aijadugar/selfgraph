@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { inTests } from "../src/code/languages.js";
 import { available } from "../src/code/parse.js";
 import {
+  type CodeImpactOptions,
   DEFAULT_SETTINGS,
   type Entity,
   type ImpactResult,
@@ -104,6 +105,92 @@ function suite(spec: StoreSpec): void {
     await g.insert.facts(FACTS);
     return g;
   };
+
+  it.runIf(PASSED_GRAMMARS && available("lua"))(
+    "notes a file or non-code start, a deleted one, and unresolved calls",
+    async () => {
+      const dir = mkdtempSync(join(CTOR_BASE, "notices"));
+      const a = "def used():\n    pass\n\n\ndef go(service):\n    used()\n    service.save()\n";
+      writeFileSync(join(dir, "a.py"), `def unused():\n    pass\n\n\n${a}`);
+      writeFileSync(join(dir, "b.py"), "class Store:\n    def save(self):\n        pass\n");
+      writeFileSync(join(dir, "C.py"), "def lost():\n    pass\n");
+      writeFileSync(join(dir, "d.lua"), "local M = {}\nfunction M:save() end\n");
+      const g = open();
+      await g.code.index(dir);
+      await g.entities.create("Bob", "Person");
+      await g.entities.create("lone", "Function");
+      writeFileSync(join(dir, "a.py"), a);
+      rmSync(join(dir, "C.py"));
+      writeFileSync(join(dir, "d.lua"), "local M = {}\n");
+      await g.code.index(dir);
+      const notices = async (id: string, options: CodeImpactOptions = {}) =>
+        (await g.code.impact(id, options)).notices.map((n) => [n.path, n.code, n.message]);
+      expect(await notices("method:b.py:store.save")).toEqual([
+        [
+          "b.py",
+          "unresolved_calls",
+          "1 call named 'save' could not be resolved, so it may also reach 'method:b.py:store.save'; impact does not follow them",
+        ],
+      ]);
+      expect([
+        await notices("method:b.py:store.save", { direction: "out" }),
+        await notices("function:a.py:used"),
+      ]).toEqual([[], []]);
+      expect(await notices("function:a.py:unused")).toEqual([
+        [
+          "a.py",
+          "not_in_code",
+          "'function:a.py:unused' is no longer in the code: the last index of a.py does not declare it",
+        ],
+      ]);
+      expect(await notices("function:c.py:lost")).toEqual([
+        [
+          "C.py",
+          "not_in_code",
+          "'function:c.py:lost' is no longer in the code: the last index of C.py does not declare it",
+        ],
+      ]);
+      expect((await notices("function:d.lua:m:save")).map((n) => n.slice(0, 2))).toEqual([["d.lua", "not_in_code"]]);
+      expect(await notices("function:lone")).toEqual([]);
+      expect(await notices("file:a.py")).toEqual([
+        [
+          "a.py",
+          "file_start",
+          "'file:a.py' is a file, and impact found no calls to follow from it; add IMPORTS to the relation types, or start from a declaration in it",
+        ],
+      ]);
+      expect(await notices("person:bob")).toEqual([
+        [
+          "",
+          "not_code",
+          "'person:bob' is a Person, not a declaration or a file, so impact found no calls to follow from it",
+        ],
+      ]);
+    },
+  );
+
+  it.runIf(PASSED_GRAMMARS && available("rust") && available("cpp"))(
+    "counts unresolved calls beside resolved ones and with type arguments",
+    async () => {
+      const dir = mkdtempSync(join(CTOR_BASE, "unresolved"));
+      const files = {
+        "a.py":
+          "from b import persist as save\n\n\ndef used():\n    pass\n\n\ndef go(service):\n" +
+          "    used(); service.save(); service.save()\n    save()\n    save(service.save())\n",
+        "b.py": "def persist(x=None):\n    pass\n\n\nclass Store:\n    def save(self):\n        pass\n",
+        "c.rs": "fn go(s: X) { s.save::<u8>(); save::<fn(u8) -> Vec<u8>>(); s.saved::<u8>(); s.load::<save>(); }\n",
+        "d.cpp": "void go(X x, X* p) { x.save<int>(); p->save<A::B>(); ns::save<std::vector<int>>(1); }\n",
+      };
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+      const g = open();
+      expect((await g.code.index(dir)).totals.calls).toEqual({ resolved: 3, unresolved: 10 });
+      const { notices } = await g.code.impact("method:b.py:store.save");
+      expect(notices.map((n) => [n.code, n.message.split(" could")[0]])).toEqual([
+        ["unresolved_calls", "8 calls named 'save'"],
+      ]);
+      expect((await g.code.impact("function:a.py:used")).notices).toEqual([]);
+    },
+  );
 
   it.runIf(GRAMMARS)("walks from a constructed class into its constructor", async () => {
     const walked = (result: ImpactResult) => result.reached.map((r) => [r.entity.id, r.distance, r.via.type]);
@@ -376,7 +463,7 @@ describe("code impact from the CLI and MCP", () => {
       truncated: boolean;
     };
     const out = cli(["code", "impact", "function:x"]).out as Bounded;
-    expect([out.reached.length, out.counts, out.truncated]).toEqual([50, { reached: 60 }, true]);
+    expect([out.reached.length, out.counts, out.truncated]).toEqual([50, { reached: 60, notices: 0 }, true]);
     const first = out.reached[0]!;
     expect(first.entity).toEqual({ id: "function:f00", name: "f00", type: "Function", path: "m.py", line: 0 });
     expect([first.distance, Object.keys(first.via).sort()]).toEqual([1, ["id", "type"]]);

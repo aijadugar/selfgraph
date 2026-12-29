@@ -106,6 +106,7 @@ def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeyp
         writes = _cut_at(g, m, 0)
         run(OPS[op](g))
     want = _state(g)
+    run(g.close())
     for k in range(1, writes[0] + 1):
         g = _graph()
         with monkeypatch.context() as m:
@@ -121,9 +122,11 @@ def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeyp
                 else:
                     assert cut[0] < k, f"cut at write {k} of {writes[0]} did not fire"
                     assert _state(g) == want, f"uncut run {k} of {writes[0]}"
+                    run(g.close())
                     continue
         run(OPS[op](g))
         assert _state(g) == want, f"cut at write {k} of {writes[0]}"
+        run(g.close())
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
@@ -147,7 +150,9 @@ def test_a_merge_run_again_does_not_count_a_relation_it_already_moved(monkeypatc
                 run(g.entities.merge("person:ann", "person:annie"))
         if k:
             run(g.entities.merge("person:ann", "person:annie"))
-        return writes[0], sorted(r.from_entity for r in run(g.relations.list()).items)
+        left = sorted(r.from_entity for r in run(g.relations.list()).items)
+        run(g.close())
+        return writes[0], left
 
     writes, kept = merged(0)
     assert kept == ["person:ann", "person:bob"]

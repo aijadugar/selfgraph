@@ -24,14 +24,33 @@ export const CYPHER_TIMEOUT = 30;
 export const CYPHER_MAX_ROWS = 10_000;
 
 export interface CypherLimits {
-  timeout?: number | null;
-  max_rows?: number | null;
+  timeout?: number | null | undefined;
+  max_rows?: number | null | undefined;
 }
+const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
 const OPENERS = new Map([
   ["(", ")"],
   ["[", "]"],
   ["{", "}"],
 ]);
+
+/**
+ * List the $name parameters a raw query references outside literals and comments, and check each is supplied.
+ *
+ * @param query (string): the raw Cypher statement.
+ * @param params (Record<string, unknown> | null | undefined): the supplied parameters.
+ * @return (string[]): the referenced names, in order; throws ValidationError naming any that is missing.
+ */
+export function referencedParams(query: string, params: Record<string, unknown> | null | undefined): string[] {
+  const given = params ?? {};
+  const referenced = [...new Set(Array.from(blankLexicalTokens(query).matchAll(PARAM_REF), (m) => m[1]!))];
+  const missing = referenced.filter((name) => !Object.hasOwn(given, name));
+  if (missing.length) {
+    const noun = missing.length === 1 ? "parameter" : "parameters";
+    throw new ValidationError(`missing ${noun} ${missing.map((name) => `$${name}`).join(", ")}`);
+  }
+  return referenced;
+}
 
 /**
  * Blank strings, quoted identifiers, and comments; leave an unterminated token visible.

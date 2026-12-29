@@ -51,11 +51,12 @@ def _plain_name(entity: Entity) -> str:
     return _called(entity.name) or entity.name.rpartition(".")[2]
 
 
-async def _unresolved(graph: SelfGraph, names: set[str]) -> Counter[str]:
+async def _unresolved(graph: SelfGraph, names: set[str], as_of: _ops.AsOf | None = None) -> Counter[str]:
     """Count the unresolved calls that use some names.
 
     @param graph (SelfGraph): the open graph.
     @param names (set[str]): the plain function names.
+    @param as_of (_ops.AsOf | None): the time to read the calls at.
     @return (Counter[str]): the unresolved calls by name.
     """
     ns = graph.namespace
@@ -74,7 +75,7 @@ async def _unresolved(graph: SelfGraph, names: set[str]) -> Counter[str]:
         for row in await _ops._read_prefixes(graph.store, ns, {}, prefixes, None, sys.maxsize, named)
     }
     count: Counter[str] = Counter()
-    for eid, rels in (await _neighbors(graph, ns, list(sites), None, "in")).items():
+    for eid, rels in (await _neighbors(graph, ns, list(sites), as_of, "in")).items():
         for rel in rels:
             held = rel.properties.get("unresolved") if rel.type == "CALL_SITE" else None
             count[sites[eid]] += held if type(held) is int else 0

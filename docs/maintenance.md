@@ -115,7 +115,7 @@ stays as history until an endpoint is pruned or `retired_before` passes it.
 Pruning a relation settles its `max_count` endpoints again as a delete does, and
 `deleted.restored_relations` counts the relations that came back. Each pruned
 entity and relation leaves a tombstone with cause `prune`, which
-[`diff`](retrieval.md#changes-between-known-times) lists. A relation version
+[`diff`](diffs.md) lists. A relation version
 that takes effect, or is retired, later than now is never pruned and keeps both
 its endpoints, so a [scheduled](retrieval.md#scheduled-facts) relation and the
 one it displaces stay. A preference version that takes effect, or is retired,
@@ -243,7 +243,7 @@ The `DedupeResult` lists each group's `survivor`, `duplicates`, `conflicts`,
 and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
 one INFO line. Each deleted duplicate leaves a tombstone with cause `dedupe`, which
-[`diff`](retrieval.md#changes-between-known-times) lists. Review `versions_lost` in the dry run before applying.
+[`diff`](diffs.md) lists. Review `versions_lost` in the dry run before applying.
 
 ## migrate_attributes
 
@@ -323,7 +323,7 @@ The rename rewrites history. Past versions of the moved relations,
 preferences, and decisions take the new ids too, so a `known_at` read from
 before the rename finds `organization:acme`, not `company:acme`, the old
 relation ids no longer resolve, and `diff` across the rename reports no change.
-Export a [snapshot](retrieval.md#snapshot-backup-and-restore) first to keep the
+Export a [snapshot](exports.md#snapshot-backup-and-restore) first to keep the
 old ids.
 
 To retype one entity, use [`entities.retype`](resources.md#changing-an-entitys-type).

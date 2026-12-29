@@ -36,6 +36,52 @@ HydraDBCloudStore("<database>", api_key="<api key>")
 Neo4j and Memgraph are tested on Bolt. The npm packages each store needs in
 TypeScript are listed in the [TypeScript README](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
 
+### What each store supports
+
+| Store | Kind | Raw Cypher | Opens read-only | All-or-nothing writes | Several writer processes | Python | TypeScript |
+|-------|------|------------|-----------------|-----------------------|--------------------------|--------|------------|
+| Neo4j | server | yes | yes | yes | yes | yes | yes |
+| Memgraph (`CypherStore`) | server | yes | yes | yes | yes | yes | yes |
+| FalkorDB | server | yes | yes | no | yes, one write at a time per graph | yes | yes |
+| HydraDB, local node or server | server | yes | no | no | yes, one write at a time per database | yes | yes |
+| Hosted HydraDB | hosted | yes, FalkorDB dialect | no | no | yes, one write at a time per database | yes | yes |
+| Kuzu | embedded | yes, Kuzu dialect | yes | no | no, one writing process per file | yes | yes |
+| LadybugDB | embedded | yes, Kuzu dialect | yes | no | no, one writing process per file | yes, Python 3.11+ | yes |
+| SQLite | embedded | no | yes | yes | yes, one write at a time per file | yes | yes, Node 22.13+ |
+| Postgres tables | server | no | always | no writes | no writes | yes | yes |
+
+- **Raw Cypher** is [`run_cypher`](#raw-cypher). Its dialect follows the store.
+- **Opens read-only** means the `read_only` setting opens the store so that every
+  write raises `read_only_store`. On a store without it, the MCP
+  [read-only mode](mcp.md#read-only-mode) still serves only the read tools.
+- **All-or-nothing writes** means a failed batch rolls back as one unit. The
+  others commit each statement, and running the same insert again completes it
+  ([concurrency](#concurrency)).
+- **Several writer processes** means separate processes, or machines, can write
+  the same graph at once ([concurrency](#concurrency)).
+
+### Running a server store
+
+Each of these starts a server for local testing. CI tests Neo4j 5.26, HydraDB
+0.6.0, and the latest Memgraph and FalkorDB images.
+
+```bash
+# Neo4j 5.26: --store neo4j --uri bolt://localhost:7687 --auth neo4j:<password>
+docker run -d --name neo4j -p 7687:7687 -e NEO4J_AUTH=neo4j/<password> neo4j:5.26
+
+# Memgraph: --store memgraph --uri bolt://localhost:7688
+docker run -d --name memgraph -p 7688:7687 memgraph/memgraph:latest
+
+# FalkorDB: --store falkordb --uri localhost:6379
+docker run -d --name falkordb -p 6379:6379 falkordb/falkordb:latest
+```
+
+For HydraDB, see [the local HydraDB node](#the-local-hydradb-node), which
+SelfGraph starts for you, and [Run HydraDB locally](quickstart.md#run-hydradb-locally).
+In production, give the server a real password, keep its port off the public
+network, and back it up with the server's own tools or
+[`selfgraph export snapshot`](exports.md#snapshot-backup-and-restore).
+
 `SelfGraph.close()`, or leaving `async with`, closes the store you passed in
 once no other open `SelfGraph` uses it. Several graphs, one per namespace, can
 share one store; it stays open until the last of them closes. A closed store
@@ -51,6 +97,20 @@ after `close()` starts fail with `graph_closed`, and so does any other write
 that was still in its first-use setup when `close()` started; it did not run. In
 TypeScript, an unclosed graph on a server store keeps the Node process alive
 ([differences](typescript.md#differences)).
+
+### What a namespace keeps apart
+
+| Separate per namespace | Shared by the whole store |
+|------------------------|---------------------------|
+| Entities, relations, preferences, decisions, and their ids: the same id in two namespaces is two objects | The file or database, its connection, and `read_only` |
+| Sources, source versions, passages, and evidence | Indexes and constraints |
+| History, merge records, and deletion records | The write lock: one per SQLite or Kuzu file, one per HydraDB database |
+| The stored schema and the write tokens | Raw Cypher, which is not scoped to a namespace |
+| `export_snapshot`, `drop_namespace`, and `readiness` | `namespaces()`, which lists every namespace in the store |
+
+A new namespace has no invisible character, is in Unicode NFC form (`café` written
+with one code point for `é`), and is at most 1024 bytes in UTF-8. A namespace that
+already holds data or a schema keeps working under its name.
 
 ## Kuzu is archived upstream
 
@@ -126,7 +186,7 @@ npm install @ladybugdb/core
   Node loads both.
 - `selfgraph migrate --to-store ladybug` copies a Kuzu or SQLite file into a
   new or empty LadybugDB file through
-  [snapshots](retrieval.md#snapshot-backup-and-restore), history and
+  [snapshots](exports.md#snapshot-backup-and-restore), history and
   timestamps included. `--from` names the source (default this project's
   SQLite file, else its Kuzu file) and `--to` the target (default this
   project's `.ladybug` file). It refuses a target that holds data and leaves
@@ -216,6 +276,19 @@ same ids and records as every other store.
   node table note each entity any writer adds, changes, or deletes, older
   releases included, and the next `check_answerable` updates their rows first.
   A read-only file with such notes pending reads every entity.
+- A word index (`passage_chunks_v1`, `passage_words_v1`, `passage_orders_v1`)
+  holds the word stems of each chunk, so `search` and `retrieve` without `as_of`
+  read only the words a question uses instead of every chunk. The ranking is the
+  same as a full read. Each stem is kept as a salted number, not as a readable
+  word. Triggers note each chunk any writer adds, changes, or deletes, and the
+  next `search` or `retrieve` indexes those first, 500 chunks per transaction.
+  Writes of the same process run between the batches of the chunks that waited
+  when the read began. They then wait for one last turn, which adds the chunks
+  written meanwhile. Another process can write between any two batches. The
+  first read after a large load, or on a file made before the index existed,
+  takes longer: about a minute for 25,000 chunks. A read-only file without the
+  index, or with such notes pending, reads every chunk. The index adds about 18%
+  to the file. Deleting a chunk takes its words out in the same transaction.
 - The file does not shrink after `maintenance.prune`, `drop_namespace`, or
   `sources.erase`: SQLite keeps the freed pages and reuses them for later
   writes. To give the space back, close every graph and process that has the
@@ -257,10 +330,10 @@ node:
 - Its Bolt port is `127.0.0.1:<port>`, with the port from 21000 to 29999. The
   port in `node.json` wins, so a project keeps the port it started on; with no
   `node.json`, for example on a project that has never started a node, the port
-  is taken from the SHA-256 of the folder path. Separate projects use separate
-  nodes and separate graphs, and a project whose port another node already holds
-  moves to the next free port, which nothing answers Bolt on and which SelfGraph
-  can bind, then records it.
+  is taken from the SHA-256 of the folder's real path, with symlinks resolved.
+  Separate projects use separate nodes and separate graphs, and a project whose
+  port another node already holds moves to the next free port, which nothing
+  answers Bolt on and which SelfGraph can bind, then records it.
 - The CLI, an MCP server, and scripts in one project all write to that node.
   Their writes take turns through HydraDB's write lease on the database, as
   [concurrency](#concurrency) describes, so `max_count` and merges hold across
@@ -269,7 +342,8 @@ node:
   handshake on that port. If none does, it raises
   [`store_not_started`](errors.md#store_not_started), and `readiness` reports
   the store unreachable with the same message. The message holds the
-  `docker run` command that starts the node with this project's folder and port.
+  `docker run` command that starts the node with this project's folder and port,
+  quoted for PowerShell on Windows and for a POSIX shell elsewhere.
   SelfGraph never falls back to SQLite.
 - With `start_local` on, the default (turn it off with `start_local=False`,
   `--no-start-local`, or `SELFGRAPH_START_LOCAL=0`), it starts a missing node in the background
@@ -371,7 +445,8 @@ project, a `.kuzu` file and then a `.sqlite` one. When no store is set and the
 project has not been migrated:
 
 - an existing project `.sqlite` file keeps opening as SQLite, with a warning that
-  names it and points to `selfgraph migrate`;
+  names it and points to `selfgraph migrate`. A file that holds no data, such as
+  one a single `--store sqlite` read created, does not count when there is a Kuzu file;
 - else an existing project `.kuzu` file, or with none `~/.selfgraph/default.kuzu`,
   makes SelfGraph refuse to open with
   [`store_migration_required`](errors.md#store_migration_required) rather than
@@ -391,9 +466,9 @@ appears later, for example from a one-off `--store sqlite` run. While a project 
 Both SDKs do the same. Then either:
 
 - run `selfgraph migrate` once in the project. It copies every namespace of the
-  project's SQLite file, else its Kuzu file, else `~/.selfgraph/default.kuzu`,
-  into the project's HydraDB node
-  through [snapshots](retrieval.md#snapshot-backup-and-restore), history and
+  project's SQLite file, else, or when that one is empty, its Kuzu file, else
+  `~/.selfgraph/default.kuzu`, into the project's HydraDB node
+  through [snapshots](exports.md#snapshot-backup-and-restore), history and
   timestamps included, so `as_of` and `known_at` reads answer as before. It
   refuses a node that holds data, and once every namespace copied it writes
   `migrated` in the node's folder, so the default store becomes HydraDB. `--from`
@@ -436,9 +511,9 @@ is opened. Both SDKs' CLIs do the same.
 
 In code, `migrate(source, target)` copies every namespace of one store into
 another, with the same checks and the same cleanup on failure, and returns the
-`namespace`, `nodes`, and `edges` of each one it copied. It refuses a target
-that holds data in a namespace it would copy, and closes both stores when done
-unless an open graph still holds them:
+`namespace`, `nodes`, `edges`, `entities`, and `relations` of each one it
+copied. It refuses a target that holds data in a namespace it would copy, and
+closes both stores when done unless an open graph still holds them:
 
 ```python
 from selfgraph import Neo4jStore, SQLiteStore, migrate
@@ -452,7 +527,7 @@ import { migrate, Neo4jStore, SQLiteStore } from "@hydradb/selfgraph";
 const copied = await migrate(new SQLiteStore("old.sqlite"), new Neo4jStore("bolt://localhost:7687", { auth: ["neo4j", "secret"] }));
 ```
 
-The [snapshot](retrieval.md#snapshot-backup-and-restore) route copies one
+The [snapshot](exports.md#snapshot-backup-and-restore) route copies one
 namespace at a time and also works between any two stores. HydraDB, FalkorDB,
 Kuzu, and LadybugDB do not roll a failed batch back, so an import into one of
 them that fails leaves what it wrote, and HydraDB refuses a row larger than
@@ -600,7 +675,24 @@ the whole connect, including the client's own retries.
   read-only instead, and its writes raise `read_only_store`. That works only
   while every holder reads: a process holding the file read-write blocks every
   other open with `store_locked`. Route writes through one long-lived process,
-  or use a server backend.
+  or use a server backend. To wait for a process that closes the file soon, pass
+  `busy_timeout` in Python (`KuzuStore(path, busy_timeout=30)`) or `busyTimeout`
+  in TypeScript, in seconds, or set `--kuzu-busy-timeout` /
+  `SELFGRAPH_KUZU_BUSY_TIMEOUT`. The Python store waits in its constructor and
+  blocks the event loop. A file that other processes only read opens read-only once
+  the wait ends. `lsof <file>` names the process on Linux and macOS.
+- The file stays locked until every graph on it in the process is closed.
+  Garbage collection does not release it. A notebook cell that opens
+  `SelfGraph(KuzuStore(path))` and runs twice leaves the first graph open, so
+  close the old graph first, or open it with `async with`:
+
+  ```python
+  from selfgraph import KuzuStore, SelfGraph
+
+  if "g" in globals():
+      await g.close()
+  g = SelfGraph(KuzuStore("graph.kuzu"))
+  ```
 - A Kuzu store opened before `os.fork()` cannot run in the child, since its
   engine threads stay in the parent. In the child, its calls raise
   `store_locked` at once instead of hanging. Open the store after the fork.
@@ -661,9 +753,20 @@ Each project has its own default file, the same for the CLI, the MCP server, and
 | In the home folder or the filesystem root | `~/.selfgraph/default.sqlite` |
 
 - A `.git` in the home folder itself does not make home the project.
+- The file is keyed by the folder's path, not by the repository in it: delete a clone,
+  clone another repository into the same folder, and the old graph opens. SelfGraph
+  keeps a hash of the repository's `origin` URL next to the default store, in
+  `~/.selfgraph/projects/<folder name>-<hash>.origin`, and logs a warning when the
+  folder later holds a repository with another origin. Set `uri` to keep the two graphs
+  apart, or delete that file to keep using the store. A store it creates in that moment
+  gives no such warning.
 - `store="kuzu"` uses `.kuzu`, and the local HydraDB node a `.hydradb` folder. With no
   project `.kuzu` file, `store="kuzu"` opens `~/.selfgraph/default.kuzu` from earlier
   releases when it exists ([switching](#switching-from-kuzu-or-sqlite)).
+- The name follows the folder's path. After the project moves, and in another worktree,
+  SelfGraph starts a new store and says where on stderr. When folders of the same name
+  already have stores, it lists them. To keep using one of the files, pass it as `--uri`
+  with its `--store`.
 - With `read_only`, an existing file opens read-only: writes raise `read_only_store`, and a
   Kuzu file does not block other readers. A store that does not exist is not created and
   fails with [`database_not_found`](errors.md#database_not_found).
@@ -959,6 +1062,34 @@ await graph.run_cypher(
     {"ns": graph.namespace},
 )
 ```
+
+### Cypher notes
+
+The MCP `run_cypher` tool and the CLI `query` command explain a query that
+returns no rows. `warnings` names:
+
+- each label or relationship type the namespace never stored, with the stored
+  ones;
+- each `name` literal no entity has exactly, when one differs only by letter
+  case or spacing;
+- on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
+  `RELATES`), each relationship type used in a pattern, with a note to match that
+  edge type and filter on `r.etype`. On those stores, each relation type that
+  an `r.etype` filter compares to (`=`, `IN [...]`, or `{etype: '...'}`) and the
+  namespace never stored gets the same "not stored" note;
+- each stored entity type used as a label on a store that keeps it out of
+  labels, with the pattern that matches it. Kuzu keeps every entity in table
+  `N`, so `MATCH (n:Person)` gets
+  `match (n:N) and filter on json_extract(n.doc, 'type') = '"Person"'`.
+  HydraDB does the same for a type that is not a valid HydraDB label, such as
+  `Big Co`: `match (n:Entity) and filter on n.type = 'Big Co'`.
+
+When the backend rejects the query instead (Kuzu does for an unknown label), the
+same notes are appended to the error. On a store with a catalog read the notes
+take the stored types from it and look name literals up by their match keys;
+other stores read every entity and relation. Either way they run only for an
+empty or failed query. `graph.run_cypher` in the SDK
+does not add them.
 
 ## Errors
 

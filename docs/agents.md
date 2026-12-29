@@ -1,6 +1,6 @@
 # Agent guide
 
-Set up SelfGraph as your memory, then recall and save with it.
+Set up SelfGraph, then read from its graph and save to it.
 
 ## Set up
 

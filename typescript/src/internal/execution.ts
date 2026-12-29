@@ -12,5 +12,5 @@ export const activeWrites = new AsyncLocalStorage<ReadonlySet<object>>();
 /** Log and collect write warnings. @param warnings (readonly InsertWarning[]): warnings. @return (void): nothing. */
 export function warnSchema(warnings: readonly InsertWarning[]): void {
   activeWriteWarnings.getStore()?.push(...warnings);
-  for (const w of warnings) log(`schema warning [${w.code}]: ${w.message}`);
+  for (const w of warnings) log(`schema warning [${w.code}]: ${w.message}`, "warning", w.code);
 }

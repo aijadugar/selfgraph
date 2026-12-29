@@ -653,6 +653,7 @@ def test_withdrawn_relations_do_not_trigger_supersede_or_lose_invalidation():
         )
     )
     run(g.insert.text("nothing happened.", source_id="src-withdrawn", replace_source=True))
+    run(g.entities.update(ann_smith, aliases=["Annie"]))
     insert(
         g,
         {"from_entity": ann_smith, "type": "WORKS_AT", "to_entity": "company:globex", "event_time": utc(2024)},

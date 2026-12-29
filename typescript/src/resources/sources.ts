@@ -11,20 +11,20 @@ import { checkOptions, keysOf, parseTime, requireBool, requireStr, typeName } fr
 import { Resource } from "./common.js";
 
 export interface SourceListOptions {
-  cursor?: string | null;
-  limit?: number;
+  cursor?: string | null | undefined;
+  limit?: number | undefined;
 }
 
 export interface SourceCheckQuotesOptions {
-  redact?: Redact | null;
+  redact?: Redact | null | undefined;
 }
 
 export interface SourceRetireOptions {
-  at?: DateTimeInput | null;
+  at?: DateTimeInput | null | undefined;
 }
 
 export interface SourceEraseOptions {
-  dry_run?: boolean;
+  dry_run?: boolean | undefined;
 }
 
 const LIST_KEYS = keysOf<SourceListOptions>({ cursor: true, limit: true });

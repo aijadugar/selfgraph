@@ -86,7 +86,6 @@ def test_documented_names_match_schema_facts_and_tiers():
     assert keys(" ".join(row(presets, "Capability"))) == names["Level"] == list(LEVELS)
     defaults = [PRESETS[level]["resolution"] for level in LEVELS]
     assert keys(" ".join(row(presets, "Resolution"))) == defaults
-    assert keys(" ".join(row(read("README.md"), "Entity resolution"))) == defaults
     ceilings = doc.split("## Cost cap", 1)[1]
     for level in LEVELS:
         label = f"`{level}`" + (" (default)" if level == "max" else "")

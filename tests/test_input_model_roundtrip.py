@@ -89,16 +89,12 @@ def test_input_model_accepts_its_default_dump(mode):
         assert model_type.model_validate(model.model_dump(mode=mode)) == model, model_type.__name__
 
 
-def _reference_unknown_key(model, value, label, path=""):
+def _reference_unknown_keys(model, value, path=""):
     if not isinstance(value, dict):
-        return None
+        return []
     fields = {field.alias or name: field for name, field in model.model_fields.items()}
     fields.update(model.model_fields)
-    unknown = sorted(str(k) for k in value if k not in fields)
-    if unknown:
-        where = f"{label}.{path}" if path else label
-        field = f"{path}.{unknown[0]}" if path else unknown[0]
-        return (f"unknown key {unknown[0]!r} in {where}{key_hint(unknown[0], list(fields))}", field)
+    found = [(path, key, list(fields)) for key in sorted(str(k) for k in value if k not in fields)]
     for key, field in fields.items():
         nested, many = _nested_input(field.annotation)
         if nested is None or key not in value:
@@ -108,10 +104,21 @@ def _reference_unknown_key(model, value, label, path=""):
             continue
         for i, item in enumerate(items):
             at = f"{path}.{key}" if path else key
-            found = _reference_unknown_key(nested, item, label, f"{at}[{i}]" if many else at)
-            if found:
-                return found
-    return None
+            found += _reference_unknown_keys(nested, item, f"{at}[{i}]" if many else at)
+    return found
+
+
+def _reference_unknown_key(model, value, label):
+    found = _reference_unknown_keys(model, value)
+    if not found:
+        return None
+    path, key, valid = found[0]
+    where = f"{label}.{path}" if path else label
+    message = f"unknown key {key!r} in {where}{key_hint(key, valid)}"
+    more = [f"{at}.{name}" if at else name for at, name, _ in found[1:]]
+    if more:
+        message += f"; also unknown: {', '.join(more[:8])}" + (f" and {len(more) - 8} more" if len(more) > 8 else "")
+    return (message, f"{path}.{key}" if path else key)
 
 
 def _sprinkle(rng, value):

@@ -15,7 +15,7 @@ import {
 } from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
 import { callTool, close, configure } from "../src/mcp.js";
-import { passageDocs, remember } from "../src/retrieval.js";
+import { passageDocs, passageWords, remember } from "../src/retrieval.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
 
@@ -434,6 +434,72 @@ function suite(spec: StoreSpec): void {
     expect((await g.retrieve("Ann", { numbered: true })).context).toBe(found.context);
   });
 
+  it("finds an emoji name and Arabic words with or without the article", async () => {
+    const g = open();
+    await g.entities.create("🚀🔥", "Project");
+    const none = { entities: [], relations: [] };
+    await g.insert.text("مدرسة كبيرة", { source_id: "bare", facts: none });
+    await g.insert.text("زرت المدرسة", { source_id: "article", facts: none });
+    expect((await g.search("🚀🔥", { kinds: ["entity"] })).hits.map((h) => h.id)).toEqual([
+      ids.entityId("Project", "🚀🔥"),
+    ]);
+    for (const query of ["مدرسة", "المدرسة", "بالمدرسة"]) {
+      const found = (await g.search(query, { kinds: ["passage"] })).hits;
+      expect(found.map((h) => h.passage!.source_id).sort()).toEqual(["article", "bare"]);
+    }
+  });
+
+  it("says a query of stopwords has no terms in search and retrieve", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    for (const query of ["where is it", "what is a", "I", "?!", "."]) {
+      const reasons = [(await g.search(query)).reason, (await g.retrieve(query)).reason];
+      expect(reasons, query).toEqual(["no_terms", "no_terms"]);
+    }
+    expect((await g.search("\u{1f680}")).reason).toBe("no_matches");
+    expect([(await g.search("zebra")).reason, (await g.retrieve("zebra")).reason]).toEqual([
+      "no_matches",
+      "no_seeds_matched",
+    ]);
+  });
+
+  it("numbers only the passages with number_passages_only", async () => {
+    const g = open();
+    const facts = {
+      entities: [
+        { type: "Person", name: "Ann Lee" },
+        { type: "Company", name: "Acme" },
+      ],
+      relations: [{ from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" }],
+    };
+    await g.insert.text("Ann Lee works at Acme.", { source_id: "note", facts });
+    const found = await g.retrieve("Ann Lee", { numbered: 3, number_passages_only: true });
+    expect(found.evidence!.map((e) => [e.n, e.kind])).toEqual([[3, "passage"]]);
+    const graph = found.context_records.filter((r) => r.kind !== "passage");
+    expect(graph.length > 0 && graph.every((r) => r.n === null)).toBe(true);
+  });
+
+  it("says the query matches only entities stored later", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    expect((await g.retrieve("Ann Lee", { as_of: "1999-01-01" })).reason).toBe("stored_later");
+    expect((await g.retrieve("zebra", { as_of: "1999-01-01" })).reason).toBe("no_seeds_matched");
+    await g.insert.facts({ decisions: [{ title: "Deploy on Fridays" }] });
+    await g.insert.text("Lunch is at noon.", { source_id: "note", facts: { entities: [], relations: [] } });
+    for (const query of ["deploy", "lunch"]) {
+      expect((await g.retrieve(query, { as_of: "1999-01-01" })).reason, query).toBe("stored_later");
+    }
+    const embed = async (texts: string[]) => texts.map((t) => (/Car|automobile/.test(t) ? [1, 0] : [0, 1]));
+    const cars = open({ embedder: { embed } });
+    await cars.entities.create("Car", "Thing");
+    for (const [query, reason] of [
+      ["automobile", "stored_later"],
+      ["zebra", "no_seeds_matched"],
+    ] as const) {
+      expect((await cars.retrieve(query, { seeds: "embeddings", as_of: "1999-01-01" })).reason).toBe(reason);
+    }
+  });
+
   it("search ranks entities and passages with code-aware words", async () => {
     const g = await codeGraph();
     const found = await g.search("charge card", { types: ["function", "File"] });
@@ -530,6 +596,7 @@ function suite(spec: StoreSpec): void {
 
   it("search and retrieve tokenize each passage once", async () => {
     const g = open();
+    Object.defineProperty(g.store, "passageIndex", { value: undefined });
     const texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."];
     for (const [i, text] of texts.entries()) await g.insert.text(text, { source_id: `s${i}` });
     passageDocs.clear();
@@ -539,10 +606,11 @@ function suite(spec: StoreSpec): void {
     const writes = vi.spyOn(passageDocs, "set");
     expect(await g.search("charge card", { kinds: ["passage"] })).toEqual(first);
     expect((await g.retrieve("Ann charges card")).context).toContain("Ann charges every card");
+    expect(writes).not.toHaveBeenCalled();
     const [ann, bob] = texts.map((text) => ids.contentHash(new TextEncoder().encode(`\n${text}`)));
     const read = (key: string): number => reads.mock.calls.filter(([k]) => k === key).length;
-    expect(read(ann)).toBeGreaterThan(read(bob));
-    expect(writes).not.toHaveBeenCalled();
+    expect(read(ann!)).toBe(read(bob!));
+    expect(cached.get(ann!)).toEqual(passageWords("", texts[0]!).slice(0, 3));
     expect(cached.size).toBe(texts.length);
     expect([...cached].every(([key, doc]) => passageDocs.get(key) === doc)).toBe(true);
     vi.restoreAllMocks();

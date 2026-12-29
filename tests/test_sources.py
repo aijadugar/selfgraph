@@ -14,6 +14,7 @@ from selfgraph import (
     preference_id,
     provenance,
     relation_id,
+    resolution,
 )
 
 PEOPLE = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Globex"}]
@@ -555,6 +556,167 @@ def test_an_incomplete_version_keeps_the_values_of_the_entities_a_dropped_item_n
     llm.responses = extracting_llm([("Service", "Billing")], []).responses
     run(g.insert.sync({"note": "Billing."}))
     assert run(g.entities.get("service:billing")).properties == {}
+
+
+@pytest.mark.parametrize("mode", ["retire", "replace", "sync"])
+def test_withdrawing_a_source_takes_back_the_aliases_only_it_added(mode):
+    g = fresh_graph(f"sources-alias-{mode}")
+    ann, bob = PEOPLE[0], {"type": "Person", "name": "Bob Stone"}
+    run(g.entities.create("Ann", "Person", aliases=["Annie"]))
+    named = {"entities": [{**ann, "aliases": ["Bob Stone", "Annie", "Nan"]}]}
+    run(g.insert.text("Ann, also Bob Stone, Annie or Nan.", source_id="crm", facts=named))
+    run(g.insert.facts({"entities": [{**ann, "aliases": ["nan"]}]}, source_id="wiki"))
+
+    if mode == "retire":
+        run(g.sources.retire("crm"))
+    elif mode == "sync":
+        run(g.insert.sync({"crm": ""}))
+    else:
+        result = run(g.insert.text("Ann.", source_id="crm", facts={"entities": [ann]}, replace_source=True))
+        assert (result.entities[0].aliases, result.entities[0].outcome) == (["Annie", "Nan"], "updated")
+    assert run(g.entities.get("person:ann")).aliases == ["Annie", "Nan"]
+    run(g.insert.facts({"entities": [bob, PEOPLE[1]], "relations": [{**WORKS, "from_entity": "person:bob-stone"}]}))
+    assert [rel.from_entity for rel in run(g.relations.list()).items] == ["person:bob-stone"]
+
+    run(g.sources.retire("wiki"))
+    assert run(g.entities.get("person:ann")).aliases == ["Annie"]
+
+
+@pytest.mark.parametrize("by", ["update", "insert"])
+@pytest.mark.parametrize("retired", [False, True])
+def test_an_alias_written_by_hand_stays_when_its_sources_are_retired(by, retired):
+    g = fresh_graph(f"sources-alias-hand-{by}-{retired}")
+    named = {"entities": [{**PEOPLE[0], "aliases": ["Annie"]}]}
+    run(g.insert.facts(named, source_id="crm"))
+    if retired:
+        run(g.sources.retire("crm"))
+        assert run(g.entities.get("person:ann")).aliases == []
+    run(g.entities.update("person:ann", aliases=["annie"]) if by == "update" else g.insert.facts(named))
+    run(g.insert.facts(named, source_id="wiki"))
+    for source in ("crm", "wiki"):
+        run(g.sources.retire(source))
+    assert [a.lower() for a in run(g.entities.get("person:ann")).aliases] == ["annie"]
+
+
+def test_an_alias_a_merged_entity_had_by_hand_stays_after_the_merge_is_undone():
+    g = fresh_graph("sources-alias-merged-hand")
+    named = {"entities": [{**PEOPLE[0], "aliases": ["Annie"]}]}
+    run(g.insert.facts(named, source_id="crm"))
+    run(g.entities.create("Bob", "Person", aliases=["Annie"]))
+    merge = run(g.entities.merge("person:ann", "person:bob")).merges[0]
+    run(g.sources.retire("crm"))
+    assert run(g.entities.get("person:ann")).aliases == ["Annie", "Bob"]
+    run(g.entities.unmerge(merge.id))
+    assert run(g.entities.get("person:bob")).aliases == ["Annie"]
+
+
+def test_replaying_a_replaced_text_does_not_bring_back_its_alias():
+    g = fresh_graph("sources-alias-replay")
+    run(g.entities.create("Ann", "Person"))
+    ann, bob = {**PEOPLE[0], "aliases": ["Annie"]}, {"type": "Person", "name": "Bob"}
+    for year, person in ((2020, ann), (2021, bob), (2020, ann)):
+        args = {"source_id": "crm", "event_time": f"{year}-01-01", "replace_source": True}
+        found = run(g.insert.text(f"About {person['name']}.", facts={"entities": [person]}, **args))
+    assert found.entities[0].aliases == run(g.entities.get("person:ann")).aliases == []
+
+
+def test_retiring_a_merged_entitys_source_keeps_the_aliases_it_brought():
+    g = fresh_graph("sources-alias-merge")
+    run(
+        g.insert.facts({"entities": [{"type": "Person", "name": "A Lee", "aliases": ["Annie", "Al"]}]}, source_id="crm")
+    )
+    run(g.entities.create("Ann", "Person", aliases=["Annie"]))
+    run(g.entities.merge("person:ann", "person:a-lee"))
+    run(g.sources.retire("crm"))
+    assert run(g.entities.get("person:ann")).aliases == ["Annie", "Al", "A Lee"]
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_retiring_a_source_keeps_an_alias_that_names_a_merged_entity(again):
+    g = fresh_graph("sources-alias-absorbed")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.create("Bob Stone", "Person", aliases=["Bobby"]))
+    bob = {"type": "Person", "name": "Bob Stone"}
+    named = {"entities": [{**PEOPLE[0], "aliases": ["Bob Stone", "Bobby", "Nan"]}, bob]}
+    run(g.insert.text("Ann, also Bob Stone.", source_id="crm", facts=named))
+    run(g.entities.merge("person:ann", "person:bob-stone"))
+    kept, names = "person:ann", ["Bob Stone", "Bobby"]
+    if again:
+        run(g.entities.create("Carol", "Person"))
+        run(g.entities.merge("person:carol", "person:ann"))
+        kept, names = "person:carol", ["Ann", "Bob Stone", "Bobby", "Nan"]
+    run(g.sources.retire("crm"))
+    assert sorted(run(g.entities.get(kept)).aliases) == names
+    later = run(g.insert.facts({"entities": [bob]}))
+    assert later.entities[0].id == kept
+
+
+def test_a_retry_of_an_insert_cut_off_before_its_evidence_still_marks_its_aliases(monkeypatch):
+    g = fresh_graph("sources-alias-retry")
+    run(g.entities.create("Ann", "Person"))
+    named = {"entities": [{**PEOPLE[0], "aliases": ["Annie"]}]}
+    monkeypatch.setattr(_ops, "_write_evidence", _raise_once(_ops._write_evidence))
+    with pytest.raises(RuntimeError):
+        run(g.insert.facts(named, source_id="crm"))
+    run(g.insert.facts(named, source_id="crm"))
+    assert run(g.entities.get("person:ann")).aliases == ["Annie"]
+    run(g.sources.retire("crm"))
+    assert run(g.entities.get("person:ann")).aliases == []
+
+
+def _raise_once(real):
+    failed = []
+
+    async def call(*args):
+        if not failed and args[2]:
+            failed.append(True)
+            raise RuntimeError("cut off")
+        return await real(*args)
+
+    return call
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("first", ["retire", "unmerge"])
+def test_an_undone_merge_gives_back_only_the_aliases_a_current_source_states(first, resolved):
+    g = fresh_graph(f"sources-alias-undone-{first}-{resolved}", resolver="default" if resolved else "exact")
+    bob = {"type": "Person", "name": "Bob"}
+    run(g.entities.create("Robert", "Person", aliases=["Al", "Bob"]))
+    for source, names in (("wiki", ["Lee"]), ("crm", ["Al", "Lee"])):
+        found = run(g.insert.facts({"entities": [{**bob, "aliases": names}]}, source_id=source))
+    merge = (found if resolved else run(g.entities.merge("person:robert", "person:bob"))).merges[0]
+    steps = [lambda: run(g.sources.retire("crm")), lambda: run(g.entities.unmerge(merge.id))]
+    for step in steps if first == "retire" else reversed(steps):
+        step()
+    assert run(g.entities.get("person:bob")).aliases == ["Lee"]
+    assert run(g.entities.get("person:robert")).aliases == ["Al", "Bob"]
+    run(g.sources.retire("wiki"))
+    assert run(g.entities.get("person:bob")).aliases == []
+
+
+def test_a_retry_of_an_unmerge_cut_off_before_its_end_drops_the_withdrawn_alias(monkeypatch):
+    g = fresh_graph("sources-alias-unmerge-retry", resolver="exact")
+    run(g.entities.create("Ann", "Person"))
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob", "aliases": ["Al"]}]}, source_id="crm"))
+    merge = run(g.entities.merge("person:ann", "person:bob")).merges[0]
+    run(g.sources.retire("crm"))
+    monkeypatch.setattr(resolution, "_write_merges", _raise_once(resolution._write_merges))
+    with pytest.raises(RuntimeError):
+        run(g.entities.unmerge(merge.id))
+    run(g.entities.unmerge(merge.id))
+    assert run(g.entities.get("person:ann")).aliases == run(g.entities.get("person:bob")).aliases == []
+
+
+def test_erasing_a_source_leaves_no_trace_of_the_aliases_it_gave():
+    g = fresh_graph("sources-alias-erased")
+    run(g.entities.create("Ann", "Person"))
+    for source, names in (("crm", ["Zelda", "Nan"]), ("wiki", ["Nan"])):
+        run(g.insert.facts({"entities": [{**PEOPLE[0], "aliases": names}]}, source_id=source))
+    run(g.sources.erase("crm"))
+    node = run(g.store.get_node(g.namespace, "Entity", "person:ann"))
+    assert node["aliases"] == ["Nan"] and "zelda" not in str(node).lower()
+    run(g.sources.retire("wiki"))
+    assert run(g.entities.get("person:ann")).aliases == []
 
 
 def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_the_source():

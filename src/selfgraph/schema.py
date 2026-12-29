@@ -2,6 +2,7 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from functools import cache, partial
 from typing import Any, ClassVar, Literal, NamedTuple, TypeVar, cast, get_args
 
 from pydantic import (
@@ -25,7 +26,18 @@ from ._serde import L_ENTITY, decode_entity
 from ._unicode import casefold
 from .errors import ValidationError
 from .ids import MAX_SAFE_INTEGER, _canonical_id, entity_id, normalize_rel_type, relation_id, slug
-from .models import Entity, Extraction, InputModel, InsertWarning, Relation, TopInputModel, as_input
+from .models import (
+    Entity,
+    Extraction,
+    InputModel,
+    InsertWarning,
+    Relation,
+    SchemaViolation,
+    TopInputModel,
+    as_input,
+    did_you_mean,
+    suggest_key,
+)
 from .protocols import GraphPrimitives
 
 __all__ = [
@@ -63,7 +75,7 @@ PropertyType = Literal["string", "integer", "float", "boolean", "datetime", "jso
 SchemaMode = Literal["off", "warn", "strict"]
 ContradictionMode = Literal["off", "warn", "supersede", "llm"]
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
@@ -117,6 +129,16 @@ class PropertySpec(InputModel):
         return {k: v for k, v in handler(self).items() if v is not None or k not in _RULE_TYPES}
 
 
+def _omit_open(self: InputModel, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    """Serialize an entity or relation type, leaving out closed when it is not set.
+
+    @param self (InputModel): the type.
+    @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+    @return (dict[str, Any]): the serialized type.
+    """
+    return {k: v for k, v in handler(self).items() if k != "closed" or v}
+
+
 class TermMapping(InputModel):
     input_label: ClassVar[str] = "mapping"
 
@@ -147,8 +169,10 @@ class EntityType(InputModel):
     mappings: list[TermMapping] = Field(default_factory=list)
     definitions: list[Definition] = Field(default_factory=list)
     certified: StrictBool = False
+    closed: StrictBool = False
 
     _non_blank = field_validator("name")(_non_blank_name)
+    _open = model_serializer(mode="wrap")(_omit_open)
 
 
 _COUNT_RANGE = "count_range"
@@ -224,8 +248,10 @@ class RelationType(InputModel):
     from_: RelationEndpoint = Field(default_factory=RelationEndpoint, alias="from")
     to: RelationEndpoint = Field(default_factory=RelationEndpoint)
     properties: list[PropertySpec] = Field(default_factory=list)
+    closed: StrictBool = False
 
     _non_blank = field_validator("type")(_non_blank_name)
+    _open = model_serializer(mode="wrap")(_omit_open)
 
 
 def _consistency_error(path: tuple[str | int, ...], message: str) -> PydanticValidationError:
@@ -674,6 +700,58 @@ def outdated_schema(ns: str, schema: Schema, stored: Mapping | None) -> str | No
     )
 
 
+def schema_changes(stored: Schema, schema: Schema) -> str:
+    """Name what differs between a stored schema and a new one: name, version, types, and their properties.
+
+    @param stored (Schema): the stored schema.
+    @param schema (Schema): the new schema.
+    @return (str): the differences joined with "; ", or "" when only the order differs.
+    """
+    parts = [
+        f"{key} {old!r} -> {new!r}"
+        for key, old, new in (("name", stored.name, schema.name), ("version", stored.version, schema.version))
+        if old != new
+    ]
+    for label, olds, news in (
+        ("entity type", {t.name: t for t in stored.entities}, {t.name: t for t in schema.entities}),
+        (
+            "relation type",
+            {normalize_rel_type(t.type): t for t in stored.relations},
+            {normalize_rel_type(t.type): t for t in schema.relations},
+        ),
+    ):
+        parts.extend(
+            f"{label}s {what} {names!r}"
+            for what, names in (
+                ("added", [k for k in news if k not in olds]),
+                ("removed", [k for k in olds if k not in news]),
+            )
+            if names
+        )
+        for key, new_type in news.items():
+            old_dump = olds[key].model_dump(by_alias=True) if key in olds else None
+            new_dump = new_type.model_dump(by_alias=True)
+            if old_dump is None or old_dump == new_dump:
+                continue
+            old_props = {p["name"]: p for p in old_dump.pop("properties")}
+            new_props = {p["name"]: p for p in new_dump.pop("properties")}
+            details = [
+                f"properties {what} {names!r}"
+                for what, names in (
+                    ("added", [k for k in new_props if k not in old_props]),
+                    ("removed", [k for k in old_props if k not in new_props]),
+                    ("changed", [k for k in new_props if k in old_props and new_props[k] != old_props[k]]),
+                )
+                if names
+            ]
+            fields = sorted(k for k in new_dump.keys() | old_dump.keys() if new_dump.get(k) != old_dump.get(k))
+            if fields:
+                details.append(f"fields changed {fields!r}")
+            if details:
+                parts.append(f"{label} {key!r}: {', '.join(details)}")
+    return "; ".join(parts)
+
+
 def require_schema_not_older(ns: str, schema: Schema, stored: Mapping | None) -> None:
     """Refuse to replace a namespace's stored schema with one of a lower version.
 
@@ -1059,23 +1137,26 @@ def _property_rules(spec: PropertySpec) -> list[tuple[str, Callable[[Any], bool]
 
 
 def _check_properties(
-    kind: str, ref: str, properties: Mapping[str, object], specs: list[PropertySpec]
-) -> list[InsertWarning]:
+    kind: str, ref: str, properties: Mapping[str, object], specs: list[PropertySpec], closed: bool = False
+) -> list[SchemaViolation]:
     """Check an instance's properties against its declared property specs.
 
     @param kind (str): the object kind for messages.
     @param ref (str): the instance identifier for messages.
     @param properties (Mapping[str, object]): the instance properties.
     @param specs (list[PropertySpec]): the declared specs.
-    @return (list[InsertWarning]): the warnings.
+    @param closed (bool): whether a property the specs do not declare is a violation.
+    @return (list[SchemaViolation]): the violations.
     """
-    warnings: list[InsertWarning] = []
+    warnings: list[SchemaViolation] = []
     for spec in specs:
         if spec.required and properties.get(spec.name) is None:
             warnings.append(
-                InsertWarning(
+                SchemaViolation(
                     code="missing_required_property",
                     message=f"{kind} {ref} is missing required property {spec.name!r}",
+                    item=ref,
+                    property=spec.name,
                 )
             )
     for spec in specs:
@@ -1084,20 +1165,58 @@ def _check_properties(
             continue
         if not _type_ok(value, spec.type):
             warnings.append(
-                InsertWarning(
+                SchemaViolation(
                     code="property_type_mismatch",
                     message=f"{kind} {ref} property {spec.name!r} should be {spec.type}",
+                    item=ref,
+                    property=spec.name,
+                    value=cast(Any, value),
                 )
             )
             continue
         warnings.extend(
-            InsertWarning(
-                code="property_rule_violation", message=f"{kind} {ref} property {spec.name!r} should be {text}"
+            SchemaViolation(
+                code="property_rule_violation",
+                message=f"{kind} {ref} property {spec.name!r} should be {text}",
+                item=ref,
+                property=spec.name,
+                value=cast(Any, value),
             )
             for text, holds in _property_rules(spec)
             if not holds(value)
         )
+    declared = {spec.name for spec in specs}
+    warnings.extend(
+        SchemaViolation(
+            code="undeclared_property",
+            message=f"{kind} {ref} property {name!r} is not declared",
+            item=ref,
+            property=name,
+            value=cast(Any, value),
+        )
+        for name, value in properties.items()
+        if closed and value is not None and name not in declared
+    )
     return warnings
+
+
+def unknown_type_hint(kind: str, name: str, schema: Schema | None) -> str:
+    """The suffix naming the declared entity or relation type closest to an unknown one, or "".
+
+    @param kind (str): "entity" or "relation".
+    @param name (str): the unknown type.
+    @param schema (Schema | None): the schema.
+    @return (str): such as "; did you mean 'Person'?".
+    """
+    if schema is None:
+        return ""
+    names = (
+        [t.name for t in schema.entities]
+        if kind == "entity"
+        else [normalize_rel_type(r.type) for r in schema.relations]
+    )
+    folded = {casefold(n): n for n in names}
+    return did_you_mean(folded.get(suggest_key(casefold(name), list(folded)) or ""))
 
 
 def validate_against_schema(
@@ -1117,9 +1236,31 @@ def validate_against_schema(
     @param max_count (bool): whether to report counts above max_count, which a contradiction check reports instead.
     @return (list[InsertWarning]): the warnings, entities first then relations then cardinality.
     """
+    found = _violations(facts, schema, graph_types=graph_types, cardinality=cardinality, max_count=max_count)
+    return [InsertWarning(code=v.code, message=v.message) for v in found]
+
+
+def _violations(
+    facts: Extraction,
+    schema: Schema,
+    *,
+    graph_types: Mapping[str, str] | None = None,
+    cardinality: bool = True,
+    max_count: bool = True,
+) -> list[SchemaViolation]:
+    """Check facts against a schema, as validate_against_schema does, keeping each violation's item and value.
+
+    @param facts (Extraction): the facts to check.
+    @param schema (Schema): the schema to check against.
+    @param graph_types (Mapping[str, str] | None): the stored type of each relation endpoint outside the facts.
+    @param cardinality (bool): whether to count relations per endpoint against min_count and max_count.
+    @param max_count (bool): whether to report counts above max_count.
+    @return (list[SchemaViolation]): the violations, in the order of validate_against_schema.
+    """
     entities = _entity_index(schema)
     relations = _relation_index(schema)
-    warnings: list[InsertWarning] = []
+    type_hint = cache(partial(unknown_type_hint, schema=schema))
+    warnings: list[SchemaViolation] = []
 
     type_of_id: dict[str, EntityType] = {}
     raw_type_of_id: dict[str, str] = dict(graph_types or {})
@@ -1133,12 +1274,17 @@ def validate_against_schema(
         raw_type_of_id[eid] = ent.type
         if matched is None:
             if entities:
-                warnings.append(
-                    InsertWarning(code="unknown_entity_type", message=f"entity {ref} has unknown type {ent.type!r}")
-                )
+                hint = type_hint("entity", ent.type)
+                if canonical_entity_type(ent.name, schema) in entities:
+                    hint = f"; its name {ent.name!r} is a schema type, so name and type look swapped"
+                message = f"entity {ref} has unknown type {ent.type!r}{hint}"
+                warnings.append(SchemaViolation(code="unknown_entity_type", message=message, item=ref, value=ent.type))
         else:
             type_of_id[eid] = matched
-            warnings.extend(_check_properties("entity", ref, ent.properties, _property_specs(matched, entities)))
+            closed = any(t.closed for t in _lineage(matched, entities))
+            warnings.extend(
+                _check_properties("entity", ref, ent.properties, _property_specs(matched, entities), closed)
+            )
 
     counts: dict[tuple[str, str, str], set[str]] = {}
     for rel in facts.relations:
@@ -1147,9 +1293,8 @@ def validate_against_schema(
         ref = rel.id or f"{rel.from_entity} -{rtype}-> {rel.to_entity}"
         if matched is None:
             if relations:
-                warnings.append(
-                    InsertWarning(code="unknown_relation_type", message=f"relation {ref} has unknown type {rtype!r}")
-                )
+                message = f"relation {ref} has unknown type {rtype!r}{type_hint('relation', rtype)}"
+                warnings.append(SchemaViolation(code="unknown_relation_type", message=message, item=ref, value=rtype))
             continue
         canonical = normalize_rel_type(matched.type)
         rid = rel.id or relation_id(rel.from_entity, canonical, rel.to_entity)
@@ -1162,13 +1307,15 @@ def validate_against_schema(
                 mismatch = eid in raw_type_of_id and canonical_entity_type(raw_type_of_id[eid], schema) not in allowed
             if endpoint.types and mismatch:
                 warnings.append(
-                    InsertWarning(
+                    SchemaViolation(
                         code="endpoint_type_violation",
                         message=f"relation {ref} {side} entity {eid} is not one of {endpoint.types}",
+                        item=ref,
+                        value=eid,
                     )
                 )
             counts.setdefault((canonical, side, eid), set()).add(rid)
-        warnings.extend(_check_properties("relation", ref, rel.properties, matched.properties))
+        warnings.extend(_check_properties("relation", ref, rel.properties, matched.properties, matched.closed))
 
     for relation in schema.relations if cardinality else ():
         rtype = normalize_rel_type(relation.type)
@@ -1186,9 +1333,11 @@ def validate_against_schema(
                 ):
                     if broken:
                         warnings.append(
-                            InsertWarning(
+                            SchemaViolation(
                                 code="cardinality_violation",
                                 message=f"{eid} has {n} {rtype} ({side}) in this insert, {bound} {limit}",
+                                item=eid,
+                                value=n,
                             )
                         )
     return warnings
@@ -1203,8 +1352,8 @@ def schema_violations(
     @param relations (Sequence[Relation]): every current relation.
     @param schema (Schema): the schema.
     @return (dict[str, list[str]]): missing_required_property, property_type_mismatch, property_rule_violation,
-        endpoint_type_violation, and cardinality_violation, each with the entity or relation ids that break it; for
-        cardinality, the entities over a max_count.
+        undeclared_property, endpoint_type_violation, and cardinality_violation, each with the entity or relation ids
+        that break it; for cardinality, the entities over a max_count.
     """
     index = _entity_index(schema)
     declared = _relation_index(schema)
@@ -1212,6 +1361,7 @@ def schema_violations(
         "missing_required_property": [],
         "property_type_mismatch": [],
         "property_rule_violation": [],
+        "undeclared_property": [],
         "endpoint_type_violation": [],
         "cardinality_violation": [],
     }
@@ -1222,7 +1372,8 @@ def schema_violations(
         types[ent.id] = canonical_entity_type(ent.type, schema)
         matched = index.get(types[ent.id])
         specs = _property_specs(matched, index) if matched is not None else []
-        for code in dict.fromkeys(w.code for w in _check_properties("entity", ent.id, ent.properties, specs)):
+        closed = matched is not None and any(t.closed for t in _lineage(matched, index))
+        for code in dict.fromkeys(w.code for w in _check_properties("entity", ent.id, ent.properties, specs, closed)):
             found[code].append(ent.id)
     counts: Counter[tuple[str, str, str]] = Counter()
     limits: dict[tuple[str, str, str], int] = {}
@@ -1245,7 +1396,7 @@ def schema_violations(
                 limits[key] = endpoint.max_count
         if broken:
             found["endpoint_type_violation"].append(rel.id)
-        warnings = _check_properties("relation", rel.id, rel.properties, matched_rel.properties)
+        warnings = _check_properties("relation", rel.id, rel.properties, matched_rel.properties, matched_rel.closed)
         for code in dict.fromkeys(w.code for w in warnings):
             found[code].append(rel.id)
     found["cardinality_violation"] = sorted({key[2] for key, n in counts.items() if n > limits[key]})
@@ -1324,8 +1475,8 @@ async def enforce_schema(
     if upsert:
         facts = await _merged_facts(runner, ns, facts, schema)
 
-    async def check(subject: Extraction) -> list[InsertWarning]:
-        return validate_against_schema(
+    async def check(subject: Extraction) -> list[SchemaViolation]:
+        return _violations(
             subject,
             schema,
             graph_types=await _stored_types(runner, ns, subject),
@@ -1338,8 +1489,8 @@ async def enforce_schema(
         known = {(w.code, w.message) for w in await check(before)}
         warnings = [w for w in warnings if (w.code, w.message) not in known]
     if mode == "strict" and warnings:
-        raise ValidationError("; ".join(w.message for w in warnings), code="schema_violation")
-    return warnings
+        raise ValidationError("; ".join(w.message for w in warnings), code="schema_violation", violations=warnings)
+    return [InsertWarning(code=w.code, message=w.message) for w in warnings]
 
 
 async def _stored_types(runner: GraphPrimitives, ns: str, facts: Extraction) -> dict[str, str]:
@@ -1434,7 +1585,7 @@ def log_schema_warnings(warnings: list[InsertWarning]) -> None:
     if pending is not None:
         pending.extend(warnings)
     for w in warnings:
-        _log.warning("schema warning [%s]: %s", w.code, w.message)
+        _log.warning("schema warning [%s]: %s", w.code, w.message, extra={"code": w.code})
 
 
 _RELATION_RULES = (

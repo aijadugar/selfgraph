@@ -384,11 +384,24 @@ export function checkSnapshot(rows: unknown): (SnapshotNode | SnapshotEdge)[] {
   if (!Array.isArray(rows)) {
     throw new ValidationError(`snapshot must be a list of rows, got ${typeName(rows)}`, { field: "snapshot" });
   }
+  if (!rows.length) {
+    throw new ValidationError(
+      `snapshot is empty; it starts with a header row with kind 'snapshot' and version ${SNAPSHOT_VERSION}`,
+      { field: "snapshot" },
+    );
+  }
   const head = isPlainObject(rows[0]) ? rows[0] : {};
-  if (head.kind !== "snapshot" || head.version !== SNAPSHOT_VERSION) {
-    throw new ValidationError(`snapshot row 0 must be a header with kind 'snapshot' and version ${SNAPSHOT_VERSION}`, {
-      field: "snapshot",
-    });
+  if (head.kind !== "snapshot") {
+    throw new ValidationError(
+      `snapshot row 0 is not a header; a snapshot starts with a row with kind 'snapshot' and version ${SNAPSHOT_VERSION}`,
+      { field: "snapshot" },
+    );
+  }
+  if (head.version !== SNAPSHOT_VERSION) {
+    throw new ValidationError(
+      `snapshot version ${pyRepr(head.version)} is not supported; this release reads version ${SNAPSHOT_VERSION}`,
+      { field: "snapshot" },
+    );
   }
   checkEnd(rows);
   rows.forEach((row, i) => {

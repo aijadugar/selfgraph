@@ -21,6 +21,18 @@ function cli(args: string[]) {
 
 beforeAll(buildCli);
 
+it("fails a raw query whose parameter is missing and names it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "selfgraph-params-missing-"));
+  const g = new SelfGraph(new KuzuStore(join(dir, "params.kuzu")));
+  try {
+    await expect(g.runCypher("MATCH (n:N) WHERE n.id = $id RETURN n.id")).rejects.toThrow(/^missing parameter \$id$/);
+    expect((await g.runCypher("RETURN '$id' AS x")).rows).toEqual([{ x: "$id" }]);
+  } finally {
+    await g.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe("empty Kuzu query parameters", () => {
   it("rejects empty containers through the SDK, naming the parameter and nested path", async () => {
     const dir = mkdtempSync(join(tmpdir(), "selfgraph-params-"));

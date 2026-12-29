@@ -33,6 +33,7 @@ SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "S
 MEMORY = (ROOT / ("skill/" if (ROOT / "skill").is_dir() else "") / "references/memory.md").read_text(encoding="utf-8")
 READ_ONLY_MEMORY = (ROOT / "skill/references/memory-read-only.md").read_text(encoding="utf-8")
 SKILL_FILES = [f".claude/skills/selfgraph/{rel}" for rel in _install._installed_skill()]
+URL = "https://graph.example.com/mcp"
 CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
 
 
@@ -168,6 +169,61 @@ def test_dry_run_masks_existing_credentials(capsys, dirs):
     assert any(line.startswith("-") and "host:7687" in line for line in out)
 
 
+def test_dry_run_marks_a_changed_credential(capsys, dirs):
+    neo4j = ["--store", "neo4j", "--uri", "bolt://h:7687"]
+    assert install(capsys, "cursor", "--global", *neo4j, "--auth", "neo4j:old")[0] == 0
+    code, out, _ = install(capsys, "cursor", "--global", *neo4j, "--auth", "neo4j:new", "--dry-run")
+    assert code == 0
+    assert [line.rstrip(",") for line in out if "SELFGRAPH_AUTH" in line] == [
+        '-        "SELFGRAPH_AUTH": "***"',
+        '+        "SELFGRAPH_AUTH": "*** (changed)"',
+    ]
+
+
+@pytest.mark.parametrize("agent", ["cursor", "codex"])
+@pytest.mark.parametrize(
+    ("flag", "value", "key"),
+    [
+        ("--auth", "neo4j:{}", "AUTH"),
+        ("--uri", "bolt://neo4j:{}@h:7687", "URI"),
+        ("--llm-api-key", "sk-{}", "LLM_API_KEY"),
+        ("--llm-base-url", "https://llm.example/v1?api_key={}", "LLM_BASE_URL"),
+        ("--llm-tasks", '{{"entities": {{"model": {{"base_url": "https://x.example/?token={}"}}}}}}', "LLM_TASKS"),
+    ],
+)
+def test_dry_run_marks_a_changed_credential_beside_an_added_or_dropped_setting(capsys, dirs, agent, flag, value, key):
+    def run(secret, *argv):
+        uri = [] if flag == "--uri" else ["--uri", "bolt://h:7687"]
+        flags = ["--store", "neo4j", *uri, flag, value.format(secret), *argv]
+        code, out, err = install(capsys, agent, "--global", *flags)
+        assert code == 0 and not {"old-secret", "a-longer-new-secret"} & set(re.findall(r"[\w-]+", " ".join(out + err)))
+        return [line for line in out if f"SELFGRAPH_{key}" in line]
+
+    for before, after in (
+        ([], ["--namespace", "b"]),
+        (["--namespace", "a"], ["--unset", "namespace"]),
+        (["--namespace", "a", "--database", "x"], ["--unset", "namespace", "--database", "y", "--resolver", "exact"]),
+    ):
+        run("old-secret", *before)
+        marked = [line for line in run("a-longer-new-secret", *after, "--dry-run") if line[0] == "+"]
+        assert len(marked) == 1 and marked[0].count("*** (changed)") == 1
+        assert not any("(changed)" in line for line in run("old-secret", *after, "--dry-run"))
+        assert install(capsys, agent, "--global", "--remove")[0] == 0
+
+
+def test_dry_run_marks_a_changed_credential_of_a_one_line_config(capsys, dirs):
+    _, home = dirs
+    env = {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://h:7687", "SELFGRAPH_AUTH": "neo4j:old"}
+    entry = {"command": "selfgraph", "args": ["mcp"], "env": env}
+    (home / ".cursor").mkdir()
+    (home / ".cursor/mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": entry}}, separators=(",", ":")))
+    neo4j = ["--store", "neo4j", "--uri", "bolt://h:7687", "--auth"]
+    for auth, mark in (("neo4j:new", "*** (changed)"), ("neo4j:old", "***")):
+        out = install(capsys, "cursor", "--global", *neo4j, auth, "--dry-run")[1]
+        [added] = [line for line in out if line[0] == "+" and "_AUTH" in line]
+        assert f'"SELFGRAPH_AUTH": "{mark}"' in added and added.count("(changed)") == (mark != "***")
+
+
 QUERY_CREDENTIALS = [
     ["--llm-base-url", "https://llm.example/v1?api_key=secret"],
     ["--llm-base-url", "https://llm.example/v1?%61pi_key=secret"],
@@ -197,7 +253,7 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
         assert (code, err[0]) == (
             2,
             f"error[credential_in_project]: {flag} holds a credential and .mcp.json may be committed; pass --global "
-            "to write the user config, or keep the credential in the agent's environment",
+            "to write it to the user config",
         )
         assert f"field: {key}" in err
         assert "secret" not in "\n".join(out + err)
@@ -457,7 +513,66 @@ def test_dry_run_reports_a_missing_final_newline(capsys, dirs):
     install(capsys, "cursor")
     path = project / ".cursor/mcp.json"
     path.write_text(path.read_text().rstrip("\n"))
-    assert "\\ No newline at end of file" in install(capsys, "cursor", "--dry-run")[1]
+    assert install(capsys, "cursor")[1][0] == "cursor: unchanged .cursor/mcp.json"
+    assert "\\ No newline at end of file" in install(capsys, "cursor", "--remove", "--dry-run")[1]
+
+
+@pytest.mark.parametrize("agent,rel", [("cursor", ".cursor/mcp.json"), ("codex", ".codex/config.toml")])
+def test_unset_drops_a_setting_an_earlier_install_wrote(capsys, dirs, agent, rel):
+    _, home = dirs
+    assert install(capsys, agent, "--global", "--store", "sqlite", "--namespace", "a")[0] == 0
+    assert install(capsys, agent, "--global", "--unset", "namespace")[0] == 0
+    text = (home / rel).read_text(encoding="utf-8")
+    assert "SELFGRAPH_NAMESPACE" not in text and "SELFGRAPH_STORE" in text
+    code, _, err = install(capsys, agent, "--global", "--namespace", "b", "--unset", "namespace")
+    assert code == 2 and err[0] == "error[invalid_argument]: --unset namespace and --namespace cannot be used together"
+    code, _, err = install(capsys, agent, "--global", "--unset", "tools")
+    assert code == 2 and err[0] == "error[invalid_argument]: --unset takes a setting such as namespace, got 'tools'"
+    for store in ("sqlite", "hydradb"):
+        assert install(capsys, agent, "--global", "--store", store)[0] == 0
+    assert "SELFGRAPH_START_LOCAL" in (home / rel).read_text(encoding="utf-8")
+    for given in ((), ("--store", "sqlite"), ("--store", "hydradb")):
+        assert install(capsys, agent, "--global", *given, "--unset", "start_local")[0] == 0
+        assert "SELFGRAPH_START_LOCAL" not in (home / rel).read_text(encoding="utf-8")
+
+
+def test_cursor_global_says_it_writes_no_memory_block(capsys, dirs):
+    code, _, err = install(capsys, "cursor", "--global", "--store", "sqlite")
+    assert code == 0
+    assert (
+        "note: cursor has no user-level rules file, so install wrote no memory block; run install cursor without "
+        "--global in a project to add one"
+    ) in err
+
+
+def test_remove_gives_back_an_instructions_file_without_a_final_newline(capsys, dirs):
+    project, _ = dirs
+    rules = project / "AGENTS.md"
+    rules.write_bytes(b"# My rules")
+    assert install(capsys, "codex", "--store", "sqlite")[0] == 0
+    assert "codex: unchanged AGENTS.md" in install(capsys, "codex", "--store", "sqlite")[1]
+    assert install(capsys, "codex", "--remove")[0] == 0
+    assert rules.read_bytes() == b"# My rules"
+
+
+@pytest.mark.parametrize(
+    "agent,variable,files",
+    [
+        ("codex", "CODEX_HOME", ["config.toml", "AGENTS.md"]),
+        ("claude", "CLAUDE_CONFIG_DIR", [".claude.json", "CLAUDE.md", "skills/selfgraph/SKILL.md"]),
+    ],
+)
+def test_global_install_writes_to_the_folder_the_agents_variable_names(
+    capsys, dirs, monkeypatch, agent, variable, files
+):
+    _, home = dirs
+    folder = home.parent / "config"
+    monkeypatch.setenv(variable, str(folder))
+    code, out, _ = install(capsys, agent, "--global", "--store", "sqlite")
+    assert code == 0
+    assert all((folder / name).is_file() for name in files)
+    assert f"{agent}: wrote {folder / files[0]}" in out
+    assert not (home / f".{agent}").exists() and not (home / ".claude.json").exists()
 
 
 def test_skill_directory_is_installed_repaired_and_removed(capsys, dirs):
@@ -906,6 +1021,8 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     for key in SETTING_KEYS:
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
+    for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
     monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
@@ -1002,7 +1119,7 @@ def test_doctor_names_a_config_it_cannot_use_and_check_needs_no_package(capsys, 
     (project / "shut").mkdir(mode=0o000)
     assert main(["doctor", "--store", "sqlite", "--uri", "shut/g.sqlite"]) == 1
     checks = json.loads(capsys.readouterr().out)["checks"]
-    assert [row["detail"] for row in checks if row["status"] == "fail"] == [
+    assert [row["detail"].partition(" at line ")[0] for row in checks if row["status"] == "fail"] == [
         f"cannot read {str(project / 'shut/g.sqlite')!r}",
         "claude: cannot update '.mcp.json': not valid JSON",
         "codex: the selfgraph entry in '~/.codex/config.toml' has no command",
@@ -1015,7 +1132,115 @@ def test_doctor_only_warns_about_a_config_with_comments_and_no_selfgraph_entry(c
     (project / ".vscode/mcp.json").write_text('{\n  // our servers\n  "servers": {}\n}\n')
     assert main(["doctor", "--store", "sqlite", "--uri", "g.sqlite"]) == 0
     [row] = [row for row in json.loads(capsys.readouterr().out)["checks"] if "vscode" in row["detail"]]
-    assert (row["status"], row["detail"]) == ("warn", "vscode: cannot update '.vscode/mcp.json': not valid JSON")
+    assert row["status"] == "warn"
+    assert row["detail"].startswith("vscode: cannot update '.vscode/mcp.json': not valid JSON at line 2, column 3: ")
+
+
+@pytest.mark.parametrize(
+    ("agent", "rel", "entry"),
+    [
+        (
+            "claude",
+            ".mcp.json",
+            {"type": "http", "url": URL, "headers": {"Authorization": "Bearer ${SELFGRAPH_MCP_TOKEN}"}},
+        ),
+        ("cursor", ".cursor/mcp.json", {"url": URL, "headers": {"Authorization": "Bearer ${env:SELFGRAPH_MCP_TOKEN}"}}),
+        (
+            "gemini",
+            ".gemini/settings.json",
+            {"httpUrl": URL, "headers": {"Authorization": "Bearer ${SELFGRAPH_MCP_TOKEN}"}},
+        ),
+        ("codex", ".codex/config.toml", None),
+    ],
+)
+def test_install_url_connects_to_a_running_server_without_writing_the_token(
+    capsys, dirs, monkeypatch, agent, rel, entry
+):
+    project, home = dirs
+    monkeypatch.setenv("SELFGRAPH_MCP_TOKEN", "a-long-random-secret")
+    assert install(capsys, agent, "--url", URL)[0] == 0
+    text = (project / rel).read_text()
+    assert "a-long-random-secret" not in text
+    if entry is None:
+        assert text == f'[mcp_servers.selfgraph]\nurl = "{URL}"\nbearer_token_env_var = "SELFGRAPH_MCP_TOKEN"\n'
+    else:
+        assert json.loads(text)["mcpServers"]["selfgraph"] == entry
+    user = home / (".claude.json" if agent == "claude" else rel)
+    assert install(capsys, agent, "--global", *NEO4J)[0] == 0
+    assert install(capsys, agent, "--global", "--url", URL)[0] == 0
+    text = user.read_text()
+    assert "command" not in text and "SELFGRAPH_URI" not in text and URL in text
+    assert install(capsys, agent, "--global", *NEO4J)[0] == 0
+    text = user.read_text()
+    assert URL not in text and "SELFGRAPH_URI" in text
+    code, _, err = install(capsys, agent, "--url", URL, "--store", "sqlite")
+    assert (code, err[0]) == (
+        2,
+        "error[invalid_argument]: --url connects to a running server, which reads its own settings; drop --store",
+    )
+    code, _, err = install(capsys, agent, "--url", "https://user:private-pw@graph.example.com/mcp")
+    assert code == 2 and err[0].startswith("error[credential_in_project]: --url holds a credential")
+    assert "private-pw" not in "\n".join(err)
+    code, _, err = install(capsys, agent, "--url", "graph.example.com")
+    assert (code, err[0]) == (
+        2,
+        "error[invalid_argument]: --url must be an http:// or https:// address, got 'graph.example.com'",
+    )
+
+
+def test_install_url_needs_no_server_package_or_store_and_guards_a_login_in_the_address(capsys, dirs, monkeypatch):
+    _, home = dirs
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: "the mcp package is missing")
+    monkeypatch.setenv("SELFGRAPH_STORE", "neo4j")
+    for agent, rel in (("claude", ".claude.json"), ("codex", ".codex/config.toml")):
+        path = home / rel
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("")
+        path.chmod(0o644)
+        assert install(capsys, agent, "--global", "--url", "https://user:private-pw@graph.example.com/mcp")[0] == 0
+        assert "private-pw" in path.read_text()
+        assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://:", "https://", "http://a b/mcp", "http://a/m cp", "http://a:0/", "http://a:99999/", "http://a:b/"]
+    + ["http://[::zz]/", "http://[1:2]/", "http://a\n", "ftp://a/", "https://user@/mcp", ""],
+)
+def test_install_url_refuses_an_address_that_is_no_http_url(capsys, dirs, url):
+    project, _ = dirs
+    code, _, err = install(capsys, "claude", "--url", url)
+    assert code == 2 and err[0].startswith("error[invalid_argument]: --url must be an http:// or https:// address")
+    assert not (project / ".mcp.json").exists()
+    for plain in ("http://graph.example.com/mcp", "HTTP://10.0.0.5:8765/mcp", "http://[2001:db8::1]/mcp"):
+        code, _, err = install(capsys, "claude", "--url", plain)
+        assert (code, err[0]) == (
+            2,
+            f"error[invalid_argument]: --url {plain!r} would send the token to another machine in plain text; "
+            "use an https:// address",
+        )
+    for good in (
+        "http://[::1]:8765/mcp",
+        "HTTPS://graph.example.com?a=1",
+        "http://localhost:8765",
+        "http://127.0.0.2/",
+    ):
+        assert install(capsys, "claude", "--url", good, "--dry-run")[0] == 0
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_a_new_login_replaces_the_one_an_earlier_install_wrote(capsys, dirs, agent):
+    _, home = dirs
+    path = home / (".claude.json" if agent == "claude" else ".codex/config.toml")
+    path.parent.mkdir(exist_ok=True)
+    assert install(capsys, agent, "--global", *NEO4J, "--auth-env", "OLD_LOGIN")[0] == 0
+    assert "OLD_LOGIN" in path.read_text()
+    assert install(capsys, agent, "--global", *NEO4J, "--auth", "neo4j:new")[0] == 0
+    text = path.read_text()
+    assert "neo4j:new" in text and "AUTH_ENV" not in text
+    assert install(capsys, agent, "--global", *NEO4J, "--auth-env", "NEXT_LOGIN")[0] == 0
+    text = path.read_text()
+    assert "NEXT_LOGIN" in text and "neo4j:new" not in text
 
 
 def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
@@ -1168,7 +1393,7 @@ def test_install_keeps_the_code_of_an_error_the_store_raises_on_read(capsys, dir
     monkeypatch.setattr(SelfGraph, "namespaces", refused)
     code, out, err = install(capsys, "claude", "--store", "sqlite")
     assert (code, out) == (1, [])
-    assert err[0] == (
+    assert err[1] == (
         "error[invalid_stored_data]: nothing was installed: the MCP server cannot open its sqlite store: "
         "stored document 'x' in namespace 'default' is malformed"
     )
@@ -1362,6 +1587,7 @@ def test_writes_each_agents_file_shape(capsys, dirs):
         "windsurf: wrote ~/.codeium/windsurf/mcp_config.json",
         "windsurf: wrote ~/.codeium/windsurf/memories/global_rules.md",
         "codex: wrote .codex/config.toml",
+        *[f"codex: wrote {f.replace('.claude/', '.agents/')}" for f in SKILL_FILES],
         "codex: wrote AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
@@ -1388,7 +1614,7 @@ def test_global_writes_user_files(capsys, dirs):
     assert out[:2] == ["claude: wrote ~/.claude.json", "claude: wrote ~/.claude/skills/selfgraph/SKILL.md"]
     assert out[-2] == "claude: wrote ~/.claude/CLAUDE.md"
     assert json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]["command"] == "selfgraph"
-    assert (home / ".claude/CLAUDE.md").read_text() == f"{NOTES[0]}\n{MEMORY}{NOTES[1]}\n"
+    assert (home / ".claude/CLAUDE.md").read_text() == f"{NOTES[0]}\n{KEEP}\n{MEMORY}{NOTES[1]}\n"
     assert not list(project.iterdir())
 
 
@@ -1423,6 +1649,7 @@ def test_merges_with_other_servers_idempotently_and_removes(capsys, dirs):
         "cursor: unchanged .cursor/mcp.json",
         "cursor: unchanged .cursor/rules/selfgraph.mdc",
         "codex: unchanged .codex/config.toml",
+        "codex: unchanged .agents/skills/selfgraph/SKILL.md",
         "codex: unchanged AGENTS.md",
     ]
     assert install(capsys, "--store", "kuzu")[1] == unchanged
@@ -1432,12 +1659,14 @@ def test_merges_with_other_servers_idempotently_and_removes(capsys, dirs):
         "cursor: wrote .cursor/mcp.json",
         "cursor: removed .cursor/rules/selfgraph.mdc",
         "codex: wrote .codex/config.toml",
+        "codex: removed .agents/skills/selfgraph/SKILL.md",
+        *[f"codex: removed {f.replace('.claude/', '.agents/')}" for f in [*SKILL_FOLDERS, ".claude/skills/"]],
         "codex: removed AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
     assert json.loads((project / ".cursor/mcp.json").read_text()) == cursor
     assert (project / ".codex/config.toml").read_bytes() == CODEX.encode()
-    assert install(capsys, "--remove")[1] == unchanged[::2]
+    assert install(capsys, "--remove")[1] == unchanged[:3:2]
 
 
 def test_remove_drops_the_skill(capsys, dirs):
@@ -1467,15 +1696,17 @@ def test_remove_deletes_files_and_only_the_skill_folders_left_empty(capsys, dirs
     before = tree(project)
     code, out, _ = install(capsys, "--remove", "--dry-run")
     assert code == 0 and [line for line in out if line.endswith("/")] == [
-        f"claude: would remove {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+        *[f"claude: would remove {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]],
+        *[f"codex: would remove {f.replace('.claude/', '.agents/')}" for f in [*SKILL_FOLDERS, ".claude/skills/"]],
     ]
     assert tree(project) == before
     code, out, _ = install(capsys, "--remove")
     assert code == 0 and [line for line in out if line.endswith("/")] == [
-        f"claude: removed {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+        *[f"claude: removed {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]],
+        *[f"codex: removed {f.replace('.claude/', '.agents/')}" for f in [*SKILL_FOLDERS, ".claude/skills/"]],
     ]
     assert install(capsys, "windsurf", "--global", "--remove")[0] == 0
-    kept = [".claude", ".codex", ".cursor", ".cursor/rules", ".gemini", ".github", ".github/workflows"]
+    kept = [".agents", ".claude", ".codex", ".cursor", ".cursor/rules", ".gemini", ".github", ".github/workflows"]
     assert tree(project) == [*kept, ".github/workflows/ci.yml", ".vscode"]
     assert tree(home) == [
         ".codeium",
@@ -1558,6 +1789,7 @@ def test_memory_block_with_crlf_line_endings_is_found(capsys, dirs, agent, rel, 
 
 
 NOTES = ("<!-- >>> selfgraph memory >>> -->", "<!-- <<< selfgraph memory <<< -->")
+KEEP = "<!-- selfgraph install rewrites this block; keep your own notes outside it -->"
 
 
 @pytest.mark.parametrize(
@@ -1634,7 +1866,7 @@ def test_memory_block_behind_an_unclosed_fence_or_a_bom_is_found(capsys, dirs, t
 )
 def test_memory_instructions_keep_the_users_text(capsys, dirs, agent, rel, head):
     project, _ = dirs
-    block = f"<!-- >>> selfgraph memory >>> -->\n{MEMORY}<!-- <<< selfgraph memory <<< -->\n"
+    block = f"<!-- >>> selfgraph memory >>> -->\n{KEEP}\n{MEMORY}<!-- <<< selfgraph memory <<< -->\n"
     assert install(capsys, agent)[0] == 0
     assert (project / rel).read_text() == head + block
     assert install(capsys, agent, "--remove")[0] == 0
@@ -1643,9 +1875,9 @@ def test_memory_instructions_keep_the_users_text(capsys, dirs, agent, rel, head)
     (project / rel).parent.mkdir(parents=True, exist_ok=True)
     (project / rel).write_text(mine + "\nMore rules.")
     assert install(capsys, agent)[0] == 0
-    assert (project / rel).read_text() == mine + "\nMore rules.\n" + block
+    assert (project / rel).read_text() == mine + "\nMore rules.\n" + block.removesuffix("\n")
     (project / rel).write_text(mine + block.replace("selfgraph`", "old`") + "\nMore rules.\n")
-    assert install(capsys, agent)[1][1] == f"{agent}: wrote {rel}"
+    assert install(capsys, agent)[1][-2] == f"{agent}: wrote {rel}"
     assert (project / rel).read_text() == mine + block + "\nMore rules.\n"
     assert install(capsys, agent, "--remove")[0] == 0
     assert (project / rel).read_text() == mine + "\nMore rules.\n"
@@ -1657,10 +1889,10 @@ def test_claude_memory_block_goes_in_claude_md(capsys, dirs):
     mine = "# Rules\n\nUse tabs.\n"
     path.write_text(mine)
     assert install(capsys, "claude")[0] == 0
-    assert path.read_text() == f"{mine}{NOTES[0]}\n{MEMORY}{NOTES[1]}\n"
+    assert path.read_text() == f"{mine}{NOTES[0]}\n{KEEP}\n{MEMORY}{NOTES[1]}\n"
     assert "claude: unchanged CLAUDE.md" in install(capsys, "claude")[1]
     assert install(capsys, "claude", "--read-only")[0] == 0
-    assert path.read_text() == f"{mine}{NOTES[0]}\n{READ_ONLY_MEMORY}{NOTES[1]}\n"
+    assert path.read_text() == f"{mine}{NOTES[0]}\n{KEEP}\n{READ_ONLY_MEMORY}{NOTES[1]}\n"
     assert install(capsys, "claude", "--remove")[0] == 0
     assert path.read_text() == mine
 
@@ -1737,7 +1969,12 @@ def test_credentials_stay_out_of_project_files(capsys, dirs, argv):
     assert code == 2
     assert err[0] == (
         f"error[credential_in_project]: {flag} holds a credential and .mcp.json may be committed; pass --global to write "
-        "the user config, or keep the credential in the agent's environment"
+        "it to the user config"
+        + (
+            f", or {flag}-env NAME to write only the name of the variable that holds it"
+            if key in ("auth", "llm_api_key")
+            else ""
+        )
     )
     assert f"field: {key}" in err
     assert "secret" not in "\n".join(err)
@@ -1777,7 +2014,7 @@ def test_global_creates_user_configs_that_only_the_user_can_read(capsys, dirs, m
     code, _, err = umasked(
         mask, capsys, "claude", "cursor", "gemini", "windsurf", "codex", "--global", *NEO4J, "--auth", "neo4j:secret"
     )
-    assert (code, err) == (0, [])
+    assert (code, [line[:46] for line in err]) == (0, ["note: cursor has no user-level rules file, so "])
     assert {rel: (home / rel).stat().st_mode & 0o777 for rel in USER_CONFIGS} == dict.fromkeys(USER_CONFIGS, 0o600)
     skill = home / ".claude/skills/selfgraph/SKILL.md"
     assert skill.stat().st_mode & 0o777 == 0o666 & ~mask
@@ -1890,7 +2127,26 @@ def test_global_closes_a_config_with_a_kept_credential_in_a_multi_line_toml_stri
 @pytest.mark.parametrize(
     ("rel", "text", "message"),
     [
-        (".cursor/mcp.json", "{nope", "cannot update '.cursor/mcp.json': not valid JSON"),
+        (
+            ".cursor/mcp.json",
+            '{\n  "mcpServers": {,}\n}\n',
+            "cannot update '.cursor/mcp.json': not valid JSON at line 2, column 18: Expecting property name enclosed in "
+            "double quotes",
+        ),
+        (
+            ".cursor/mcp.json",
+            '{\n  "\U0001f600": trux}',
+            "cannot update '.cursor/mcp.json': not valid JSON at line 2, column 8: Expecting value",
+        ),
+        *(
+            (".cursor/mcp.json", text, f"cannot update '.cursor/mcp.json': not valid JSON at line 1, column {at}")
+            for text, at in (
+                ('{"a":tru}', "6: Expecting value"),
+                ('{"a":nul,"b":1}', "6: Expecting value"),
+                ('{"a":-}', "6: Expecting value"),
+                ('{"a":1.}', "7: Expecting ',' delimiter"),
+            )
+        ),
         (".cursor/mcp.json", "[]", "cannot update '.cursor/mcp.json': not a JSON object"),
         (".cursor/mcp.json", '{"mcpServers": []}', "cannot update '.cursor/mcp.json': mcpServers is not an object"),
         (".codex/config.toml", 'a = "x\n', "cannot update '.codex/config.toml': not valid TOML at line 1"),
@@ -1920,9 +2176,98 @@ def test_unreadable_file_fails(capsys, dirs):
     (project / ".gemini/settings.json").write_text("{}", encoding="utf-8")
     (project / ".gemini/settings.json").chmod(0)
     try:
-        assert install(capsys, "gemini")[2][0] == "error[invalid_argument]: cannot read '.gemini/settings.json'"
+        err = install(capsys, "gemini")[2][0]
+        assert err == "error[invalid_argument]: cannot read '.gemini/settings.json': permission denied"
     finally:
         (project / ".gemini/settings.json").chmod(0o600)
+    (project / ".gemini/settings.json").write_bytes(b'{"a": "\xff"}')
+    err = install(capsys, "gemini")[2][0]
+    assert err == "error[invalid_argument]: cannot read '.gemini/settings.json': not valid UTF-8"
+
+
+def test_install_rewrites_only_the_selfgraph_entry_of_a_json_config(capsys, dirs):
+    project, _ = dirs
+    path = project / ".mcp.json"
+    flat = '{"mcpServers": {"other": {"command": "x", "args": ["a", "b"]}}}\n'
+    tabbed = '{\n\t"theme": "dark",\n\t"list": [1, 2, 3]\n}\n'
+    for text in (flat, tabbed):
+        path.write_text(text)
+        assert install(capsys, "claude")[0] == 0
+        new = path.read_text()
+        entry = {"type": "stdio", "command": "selfgraph", "args": ["mcp"], "env": {"SELFGRAPH_START_LOCAL": "1"}}
+        assert json.loads(new)["mcpServers"]["selfgraph"] == entry
+        if text == flat:
+            assert len(new.splitlines()) == 1
+        else:
+            assert new.startswith(text[:-3] + ',\n\t"mcpServers": {\n\t\t"selfgraph": {\n\t\t\t"type": "stdio",\n')
+        assert install(capsys, "claude", "--namespace", "x")[0] == 0
+        assert install(capsys, "claude", "--remove")[0] == 0
+        assert path.read_text() == (flat if text == flat else text[:-3] + ',\n\t"mcpServers": {}\n}\n')
+
+
+def test_install_fills_a_blank_json_config_and_removes_every_copy_of_its_entry(capsys, dirs):
+    project, _ = dirs
+    path = project / ".mcp.json"
+    for blank in ("", "\n", " \r\n\t"):
+        path.write_text(blank)
+        assert install(capsys, "claude")[0] == 0
+        assert list(json.loads(path.read_text())["mcpServers"]) == ["selfgraph"]
+    for text, left in (
+        ('"selfgraph": {}, "other": {"a": 1}, "selfgraph": {}', '"other": {"a": 1}'),
+        ('"selfgraph": {}, "selfgraph": {}, "other": {}', '"other": {}'),
+        ('"other": {}, "selfgraph": {}, "selfgraph": {}', '"other": {}'),
+        ('"selfgraph": {}, "a": {}, "selfgraph": {}, "b": {}, "selfgraph": {}', '"a": {}, "b": {}'),
+    ):
+        path.write_text(f'{{"mcpServers": {{{text}}}}}\n')
+        assert install(capsys, "claude", "--remove")[0] == 0
+        assert path.read_text() == f'{{"mcpServers": {{{left}}}}}\n'
+
+
+def test_install_pins_the_namespace_of_the_server_it_writes(capsys, dirs):
+    project, _ = dirs
+
+    def env():
+        return json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"]
+
+    assert install(capsys, "claude", "--namespace", "team", "--pin-namespace")[0] == 0
+    assert env()["SELFGRAPH_PIN_NAMESPACE"] == "1"
+    assert install(capsys, "claude", "--namespace", "team")[2] == [] and env()["SELFGRAPH_PIN_NAMESPACE"] == "1"
+    assert install(capsys, "claude", "--read-only", "--no-pin-namespace")[0] == 0
+    assert env()["SELFGRAPH_PIN_NAMESPACE"] == "0"
+
+
+def test_read_only_skill_says_the_server_cannot_write(capsys, dirs):
+    project, _ = dirs
+    skill = project / ".claude/skills/selfgraph/SKILL.md"
+    assert install(capsys, "claude", "--read-only")[0] == 0
+    head, rest = skill.read_text(encoding="utf-8").split("\n---\n", 1)
+    assert rest.startswith("\n**The `selfgraph` MCP server here is read-only.**") and "# SelfGraph" in rest
+    assert install(capsys, "claude", "--remove")[0] == 0
+    assert install(capsys, "claude")[0] == 0
+    assert skill.read_text(encoding="utf-8") == SKILL
+
+
+def test_codex_gets_the_skill_where_codex_reads_skills(capsys, dirs):
+    project, home = dirs
+    skill = [f".agents/skills/selfgraph/{rel}" for rel in _install._installed_skill()]
+    for root, flags in ((project, ()), (home, ("--global",))):
+        assert install(capsys, "codex", *flags)[0] == 0
+        assert (root / ".agents/skills/selfgraph/SKILL.md").read_text(encoding="utf-8") == SKILL
+        assert all((root / rel).is_file() for rel in skill)
+        assert install(capsys, "codex", *flags, "--remove")[0] == 0
+        assert not (root / ".agents/skills").exists()
+
+
+def test_project_install_notes_an_absolute_server_command(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    command = str(project / ".venv/bin/selfgraph")
+    monkeypatch.setattr("selfgraph.cli.server_command", lambda: (command, ["mcp"]))
+    assert install(capsys, "claude")[2] == [
+        "note: '.mcp.json' starts the server by its absolute path, so it works only on this machine; each teammate "
+        "runs selfgraph install"
+    ]
+    assert install(capsys, "claude")[2] == []
+    assert install(capsys, "claude", "--global")[2] == []
 
 
 def test_settings_given_as_flags_go_to_env(capsys, dirs, monkeypatch):
@@ -2313,3 +2658,112 @@ def test_analyze_shares_one_store_and_keeps_other_code_in_it(capsys, dirs):
     assert main([*flags, "analyze", "claude"]) == 0
     assert "what calls" not in capsys.readouterr().out
     assert main([*flags, "code", "impact", "function:old.py:kept"]) == 0
+
+
+def test_check_and_doctor_compare_a_running_server_entry_at_its_own_address(capsys, dirs, monkeypatch):
+    project, home = dirs
+    address = "https://graph.example.com/mcp"
+    assert install(capsys, "claude", "--url", address)[0] == 0
+    before = snapshot(project, home)
+    for flags in ((), ("--url", address)):
+        code, out, err = install(capsys, "claude", "--check", *flags)
+        assert (code, err) == (0, []) and all(line.startswith("claude: current ") for line in out)
+    code, out, _ = install(capsys, "claude", "--check", "--url", "https://other.example.com/mcp")
+    assert code == 1 and out[0] == "claude: outdated .mcp.json"
+    assert out[-1] == "next: selfgraph install claude --url https://other.example.com/mcp --dry-run"
+    assert snapshot(project, home) == before
+    assert install(capsys, "claude", "--global", "--url", "https://user:private-pw@graph.example.com/mcp")[0] == 0
+    path = home / ".claude.json"
+    path.write_text(path.read_text().replace("SELFGRAPH_MCP_TOKEN", "OTHER_TOKEN"))
+    code, out, err = install(capsys, "claude", "--global", "--check")
+    assert code == 1 and out[-1] == "next: selfgraph install claude --global --url URL --dry-run"
+    assert "private-pw" not in "\n".join([*out, *err])
+    assert main(["doctor", "--store", "sqlite", "--uri", "g.sqlite"]) == 0
+    printed = capsys.readouterr().out
+    assert "private-pw" not in printed
+    shared, stale = (row for row in json.loads(printed)["checks"] if row["name"] == "agents")
+    assert (shared["status"], shared["detail"].partition(",")[0]) == ("ok", "claude: .mcp.json current")
+    assert (stale["status"], stale["detail"].partition(",")[0]) == ("warn", "claude: ~/.claude.json outdated")
+    assert stale["fix"] == "selfgraph install claude --global --url URL --dry-run"
+    code, _, err = install(capsys, "claude", "--url", address, "--session-hook")
+    assert code == 2 and "drop --session-hook" in err[0]
+
+
+def test_session_hook_and_doctor_use_the_login_auth_env_names(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    neo4j = ("--store", "neo4j", "--uri", "bolt://127.0.0.1:1")
+    monkeypatch.delenv("GRAPH_LOGIN", raising=False)
+    code, _, err = install(capsys, "claude", *neo4j, "--auth-env", "GRAPH_LOGIN", "--session-hook")
+    assert code == 2 and "GRAPH_LOGIN" in err[0]
+    monkeypatch.setenv("SELFGRAPH_AUT", "neo4j:pw")
+    assert main(["doctor", *neo4j, "--auth-env", "SELFGRAPH_AUT"]) == 1
+    rows = json.loads(capsys.readouterr().out)["checks"]
+    assert not [row for row in rows if "rename SELFGRAPH_AUT " in str(row["fix"])]
+    assert main(["doctor", *neo4j, "--auth-env", "GRAPH_LOGIN"]) == 1
+    rows = json.loads(capsys.readouterr().out)["checks"]
+    assert [row for row in rows if row["name"] == "store" and "GRAPH_LOGIN" in row["detail"]]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_check_is_current_after_install_and_url_takes_no_pin(capsys, dirs, agent):
+    assert install(capsys, agent, "--store", "sqlite")[0] == 0
+    code, out, err = install(capsys, agent, "--check")
+    assert (code, err) == (0, []) and all(line.startswith(f"{agent}: current ") for line in out)
+    code, _, err = install(capsys, agent, "--url", URL, "--pin-namespace")
+    assert code == 2 and "drop --pin-namespace" in err[0]
+
+
+@pytest.mark.parametrize(("agent", "variable"), [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")])
+def test_url_check_and_doctor_follow_the_agents_config_folder(capsys, dirs, tmp_path, monkeypatch, agent, variable):
+    _, home = dirs
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    monkeypatch.setenv(variable, str(moved))
+    address = "https://user:private-pw@graph.example.com/mcp"
+    assert install(capsys, agent, "--global", "--url", address)[0] == 0
+    code, out, err = install(capsys, agent, "--global", "--check")
+    assert (code, err) == (0, []) and str(moved) in out[0]
+    assert all(line.startswith(f"{agent}: current ") for line in out)
+    path = next(p for p in moved.iterdir() if p.name in (".claude.json", "config.toml"))
+    path.write_text(path.read_text().replace("SELFGRAPH_MCP_TOKEN", "OTHER_TOKEN"))
+    code, out, _ = install(capsys, agent, "--global", "--check")
+    assert code == 1 and out[-1] == f"next: selfgraph install {agent} --global --url URL --dry-run"
+    code, out, err = install(capsys, agent, "--global", "--url", address, "--dry-run")
+    assert code == 0 and "private-pw" not in "\n".join([*out, *err]) and "OTHER_TOKEN" in "\n".join(out)
+    assert main(["doctor", "--store", "sqlite", "--uri", "g.sqlite"]) == 0
+    report = capsys.readouterr().out
+    assert "has no command" not in report and "private-pw" not in report
+    path.write_text("selfgraph {")
+    assert main(["doctor", "--store", "sqlite", "--uri", "g.sqlite"]) == 1
+    report = capsys.readouterr().out
+    assert str(path) in report and "private-pw" not in report
+    assert not [p for p in home.rglob("*") if p.suffix in (".json", ".toml") and ".agents" not in p.parts]
+
+
+def test_the_session_hook_follows_claude_config_dir(capsys, dirs, tmp_path, monkeypatch):
+    pytest.importorskip("tree_sitter_python")
+    moved = tmp_path / "moved"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(moved))
+    argv = ("claude", "--global", "--store", "sqlite", "--session-hook")
+    assert install(capsys, *argv)[0] == 0 and "selfgraph session hook" in (moved / "settings.json").read_text()
+    code, out, _ = install(capsys, *argv, "--check")
+    assert code == 0 and f"claude: current {moved / 'settings.json'}" in out
+    (moved / "settings.json").write_text("{}")
+    code, out, _ = install(capsys, *argv, "--check")
+    assert code == 1 and out[-1] == "next: selfgraph install claude --global --session-hook --dry-run"
+    assert install(capsys, "claude", "--global", "--url", URL, "--unset", "namespace")[0] == 2
+
+
+def test_dry_run_masks_every_credential_of_a_login_switch(capsys, dirs):
+    neo4j = ("--store", "neo4j", "--uri", "bolt://db:7687")
+    assert install(capsys, "claude", "--global", *neo4j, "--auth", "neo4j:old-pw")[0] == 0
+    for argv in (
+        (*neo4j, "--auth", "neo4j:new-pw"),
+        (*neo4j, "--auth-env", "GRAPH_LOGIN"),
+        ("--url", "https://user:new-pw@graph.example.com/mcp?token=new-pw"),
+        ("--unset", "auth"),
+        ("--remove",),
+    ):
+        code, out, err = install(capsys, "claude", "--global", *argv, "--dry-run")
+        text = "\n".join([*out, *err])
+        assert code == 0 and "old-pw" not in text and "new-pw" not in text

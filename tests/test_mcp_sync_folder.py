@@ -10,6 +10,19 @@ from selfgraph.mcp.server import bounded_sync
 from selfgraph.runtime import scan_folder, surfaced, sync_files, sync_glob, to_jsonable
 
 
+def test_mcp_sync_folder_refuses_an_empty_globs_list(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with mcp_session(prefix="mcp-sync-globs") as srv:
+        with pytest.raises(
+            ValidationError, match="^globs cannot be empty; leave it out to use the default patterns$"
+        ) as caught:
+            run(srv.sync_folder("notes", globs=[]))
+        assert caught.value.field == "globs"
+        assert run(srv.list_sources())["items"] == []
+
+
 def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, monkeypatch):
     root = tmp_path / "project"
     (root / "notes").mkdir(parents=True)
@@ -53,6 +66,19 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
         monkeypatch.chdir(os.path.expanduser("~"))
         with pytest.raises(ValidationError, match="^sync_folder reads only .* the home or filesystem root here"):
             run(srv.sync_folder("."))
+
+
+def test_mcp_sync_folder_moves_a_renamed_file(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "b.md").write_text("Alice works at Acme.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with mcp_session(prefix="mcp-sync-move") as srv:
+        run(srv.sync_folder("notes"))
+        (tmp_path / "notes" / "b.md").rename(tmp_path / "notes" / "moved.md")
+        for dry_run in (True, False):
+            out = run(srv.sync_folder("notes", remove_missing=True, dry_run=dry_run))
+            moved = [(s["source_id"], s["status"], s["moved_from"]) for s in out["sources"]]
+            assert (moved, out["warnings"]) == ([("notes/moved.md", "moved", "notes/b.md")], [])
 
 
 def test_mcp_sync_folder_sends_insert_ids_and_counts_unless_full_result(tmp_path, monkeypatch):
@@ -193,7 +219,10 @@ def test_scan_folder_reports_a_git_link_into_an_unreadable_folder(tmp_path, monk
         (tmp_path / "shut").chmod(0o755)
     assert scan.found == {}
     unread = ("the .git file", "the .git/commondir file", "the .git/config file", ".git/info/exclude")
-    assert scan.unreadable == [("", f"{name} above it is a link, over 64 KiB, or cannot be read") for name in unread]
+    assert scan.unreadable == [
+        ("", f"{name} above it is a link, over {'4 MiB' if 'config' in name else '64 KiB'}, or cannot be read")
+        for name in unread
+    ]
 
 
 def test_scan_folder_treats_a_dangling_global_excludes_link_as_absent(tmp_path, monkeypatch):
@@ -212,7 +241,64 @@ def test_scan_folder_reads_a_git_config_over_64_kib_and_fails_closed_over_4_mib(
     scan = scan_folder(repo / "notes", [sync_glob("**/*.md")])
     assert (sorted(scan.found), scan.unreadable) == (["a.md"], [])
     (home / ".gitconfig").write_text("#" * (4 << 20) + "\n", encoding="utf-8")
-    assert scan_folder(repo / "notes", [sync_glob("**/*.md")]).found == {}
+    scan = scan_folder(repo / "notes", [sync_glob("**/*.md")])
+    assert (scan.found, scan.unreadable) == (
+        {},
+        [("", "the ~/.gitconfig file above it is a link, over 4 MiB, or cannot be read")],
+    )
+
+
+def test_scan_folder_skips_a_link_to_a_file_it_also_finds(tmp_path):
+    (tmp_path / "notes" / "sub").mkdir(parents=True)
+    (tmp_path / "notes" / "a.md").write_text("Ann works at Acme.", encoding="utf-8")
+    (tmp_path / "notes" / "alias.md").symlink_to("a.md")
+    (tmp_path / "notes" / "sub" / "deep.md").symlink_to("../alias.md")
+    scan = scan_folder(tmp_path / "notes", [sync_glob("**/*.md")])
+    assert sorted(scan.found) == ["a.md"]
+    assert sorted(scan_folder(tmp_path / "notes", [sync_glob("alias.md")]).found) == ["alias.md"]
+
+
+def test_scan_folder_compares_a_link_target_in_any_letter_case_and_keeps_one_on_another_drive(tmp_path, monkeypatch):
+    (tmp_path / "a.md").write_text("Ann works at Acme.", encoding="utf-8")
+    (tmp_path / "alias.md").symlink_to("a.md")
+    (tmp_path / "far.md").symlink_to("a.md")
+    realpath, relpath = os.path.realpath, os.path.relpath
+    spelled = {str(tmp_path / "alias.md"): str(tmp_path / "A.md"), str(tmp_path / "far.md"): "D:/a.md"}
+    if not (tmp_path / "A.md").exists():
+        os.link(tmp_path / "a.md", tmp_path / "A.md")
+    listed = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda p: _Listing([e for e in listed(p) if e.name != "A.md"]))
+    monkeypatch.setattr(os.path, "realpath", lambda p, *a, **k: spelled.get(str(p)) or realpath(p, *a, **k))
+
+    def drives(path, start=os.curdir):
+        if str(path).startswith("D:"):
+            raise ValueError("path is on mount 'D:', start on mount 'C:'")
+        return relpath(path, start)
+
+    monkeypatch.setattr(os.path, "relpath", drives)
+    assert sorted(scan_folder(tmp_path, [sync_glob("**/*.md")]).found) == ["a.md", "far.md"]
+
+
+class _Listing(list):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+def test_sync_files_names_the_folder_as_the_file_system_stores_it(tmp_path, monkeypatch):
+    (tmp_path / "Notes").mkdir()
+    (tmp_path / "Notes" / "a.md").write_text("Ann works at Acme.", encoding="utf-8")
+    if not (tmp_path / "notes").exists():
+        (tmp_path / "notes").symlink_to("Notes")
+    typed, realpath, listdir = str(tmp_path / "notes"), os.path.realpath, os.listdir
+    monkeypatch.setattr(os.path, "realpath", lambda p, *a, **k: typed if str(p) == typed else realpath(p, *a, **k))
+    monkeypatch.setattr(os, "listdir", lambda p=".": [n for n in listdir(p) if n != "notes"])
+    g = fresh_graph("sync-case")
+    scan = scan_folder(tmp_path / "notes", [sync_glob("**/*.md")])
+    result = run(sync_files(g, tmp_path / "notes", scan, scan.found))
+    assert [s.source_id for s in result.sources] == ["Notes/a.md"]
 
 
 def test_mcp_sync_folder_warns_and_retires_nothing_when_the_folder_is_ignored(tmp_path, monkeypatch):

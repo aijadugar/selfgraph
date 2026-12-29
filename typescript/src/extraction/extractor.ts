@@ -5,7 +5,7 @@ import * as ids from "../ids.js";
 import { log } from "../internal/log.js";
 import { comparePy, cpLen, deepEqual, pyRepr, pySplit, pyStrip } from "../internal/py.js";
 import { epochMicros, parseIso, toIso } from "../internal/time.js";
-import { traced } from "../internal/tracing.js";
+import { llmAttributes, traced } from "../internal/tracing.js";
 import { LETTER_CLASS, lower } from "../internal/unicode.js";
 import { EDGE_TYPES, preferenceStanceOf } from "../labels.js";
 import { rateLimited, resolveLlm, summarizeError } from "../llm/index.js";
@@ -331,7 +331,8 @@ export function lenientTime(value: string | null | undefined): Date | null {
  */
 export function logPartialFailures(warnings: InsertWarning[]): void {
   for (const warning of warnings) {
-    if (warning.code === "extraction_partial_failure") log(`${warning.code}: ${warning.message}`);
+    if (warning.code === "extraction_partial_failure")
+      log(`${warning.code}: ${warning.message}`, "warning", warning.code);
   }
 }
 
@@ -760,16 +761,16 @@ export function assembleExtraction(
 }
 
 export interface LLMExtractorOptions {
-  llm_tasks?: Partial<Record<ObjectType, LLMTask>>;
-  prompts?: ExtractionPrompts | null;
-  instructions?: ExtractionInstructions | null;
-  call_prompts?: ExtractionPrompts | null;
-  call_instructions?: ExtractionInstructions | null;
-  schema?: ParsedSchema | null;
-  source_id?: string | null;
-  chunking?: Chunking;
-  sizes?: [number, number] | null;
-  stored?: ((names: string[]) => Promise<string[]>) | null;
+  llm_tasks?: Partial<Record<ObjectType, LLMTask>> | undefined;
+  prompts?: ExtractionPrompts | null | undefined;
+  instructions?: ExtractionInstructions | null | undefined;
+  call_prompts?: ExtractionPrompts | null | undefined;
+  call_instructions?: ExtractionInstructions | null | undefined;
+  schema?: ParsedSchema | null | undefined;
+  source_id?: string | null | undefined;
+  chunking?: Chunking | undefined;
+  sizes?: [number, number] | null | undefined;
+  stored?: ((names: string[]) => Promise<string[]>) | null | undefined;
 }
 
 const OPTION_KEYS = keysOf<LLMExtractorOptions>({
@@ -962,7 +963,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
       model: this.models[kind],
       run: async (text: string) => {
         const [system, user] = this.messages(kind, text);
-        const result = await traced("selfgraph.llm", { "selfgraph.llm.task": "extraction" }, () =>
+        const result = await traced("selfgraph.llm", llmAttributes("extraction", this.models[kind]), () =>
           this.models[kind]!.generate({ system, user, output: schema }),
         );
         const parsed = checked.safeParse(result);
@@ -1100,6 +1101,10 @@ export class LLMExtractor extends WarningSink implements Extractor {
     }
     logPartialFailures(this.warnings);
     if (this.heldFacts.length) log(`held ${this.heldFacts.length} extracted fact(s) whose quote failed the check`);
+    log(
+      `LLM extraction: ${entities.length} entities, ${relations.length} relations from ${chunks.length} chunks (${this.warnings.length} warnings)`,
+      "debug",
+    );
     return facts;
   }
 }

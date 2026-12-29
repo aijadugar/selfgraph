@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import functools
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from pathlib import Path
 from types import ModuleType
 from typing import Any, TypeVar, cast
 
@@ -11,6 +14,7 @@ from .errors import SelfGraphError
 from .models import (
     CodeIndexResult,
     InsertResult,
+    InsertWarning,
     NeighborsResult,
     PathResult,
     RetrievalResult,
@@ -22,17 +26,41 @@ __all__ = [
     "add_usage",
     "code_index_attributes",
     "insert_attributes",
+    "llm_attributes",
     "neighbors_attributes",
     "path_attributes",
     "retrieve_attributes",
     "search_attributes",
+    "span",
     "sync_attributes",
+    "trace_methods",
     "traced",
     "traced_method",
 ]
 
 T = TypeVar("T")
-Attributes = Mapping[str, str | bool | int]
+Attributes = Mapping[str, str | bool | int | Sequence[str]]
+
+_NAMESPACE: ContextVar[str | None] = ContextVar("selfgraph_log_namespace", default=None)
+
+
+class _LogFields(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Give each selfgraph log record a code and a namespace field, None when the record has none.
+
+        @param record (logging.LogRecord): the record.
+        @return (bool): True, so the record is kept.
+        """
+        record.code = getattr(record, "code", None)
+        record.namespace = getattr(record, "namespace", None) or _NAMESPACE.get()
+        return True
+
+
+_PACKAGE = Path(__file__).parent
+_FIELDS = _LogFields()
+for _path in _PACKAGE.rglob("*.py"):
+    _parts = (__name__.rpartition(".")[0], *_path.relative_to(_PACKAGE).with_suffix("").parts)
+    logging.getLogger(".".join(_parts).removesuffix(".__init__")).addFilter(_FIELDS)
 
 _usage: ContextVar[list[int] | None] = ContextVar("selfgraph_llm_usage", default=None)
 
@@ -73,6 +101,39 @@ def _api() -> ModuleType | None:
     return trace
 
 
+@contextlib.contextmanager
+def span(name: str, attributes: Attributes | None = None) -> Iterator[Callable[[Attributes], None]]:
+    """Run a block inside a span of the selfgraph tracer, or plainly when OpenTelemetry is not installed.
+
+    @param name (str): the span name.
+    @param attributes (Attributes | None): the attributes known before the block; a namespace also names the block's
+        log records.
+    @return (Iterator[Callable[[Attributes], None]]): a function that adds attributes to the span; an error or
+        cancellation sets the span status and its code and is raised unchanged.
+    """
+    attributes = attributes or {}
+    namespace = attributes.get("selfgraph.namespace")
+    token = _NAMESPACE.set(namespace) if isinstance(namespace, str) else None
+    try:
+        trace = _api()
+        if trace is None:
+            yield lambda _: None
+            return
+        with trace.get_tracer("selfgraph").start_as_current_span(
+            name, attributes=dict(attributes), record_exception=False, set_status_on_exception=False
+        ) as current:
+            try:
+                yield lambda more: current.set_attributes(dict(more))
+            except BaseException as exc:
+                code = exc.code if isinstance(exc, SelfGraphError) else "internal_error"
+                current.set_attributes({"selfgraph.error.code": code, "error.type": code})
+                current.set_status(trace.Status(trace.StatusCode.ERROR, code))
+                raise
+    finally:
+        if token is not None:
+            _NAMESPACE.reset(token)
+
+
 async def traced(
     name: str, attributes: Attributes, call: Awaitable[T], describe: Callable[[T], Attributes] | None = None
 ) -> T:
@@ -89,7 +150,14 @@ async def traced(
     outer, sink = _usage.get(), [0, 0, 0]
     token = _usage.set(sink)
     try:
-        result = await _spanned(name, attributes, call, describe, sink)
+        with span(name, attributes) as note:
+            try:
+                result = await call
+            finally:
+                if name == "selfgraph.llm":
+                    note({f"gen_ai.usage.{k}": v for k, v in _used(sink).items()})
+            if describe is not None:
+                note(describe(result))
     finally:
         _usage.reset(token)
         if outer is not None and sink[2]:
@@ -99,57 +167,51 @@ async def traced(
     return result
 
 
-async def _spanned(
-    name: str, attributes: Attributes, call: Awaitable[T], describe: Callable[[T], Attributes] | None, sink: list[int]
-) -> T:
-    """Await a call inside a span, as traced does, adding the tokens an LLM call reports to its span.
-
-    @param name (str): the span name.
-    @param attributes (Attributes): the attributes known before the call.
-    @param call (Awaitable[T]): the call to await.
-    @param describe (Callable[[T], Attributes] | None): the attributes of its result.
-    @param sink (list[int]): the token counts the call gathers.
-    @return (T): the call's result.
-    """
-    trace = _api()
-    if trace is None:
-        return await call
-    with trace.get_tracer("selfgraph").start_as_current_span(
-        name, attributes=dict(attributes), record_exception=False, set_status_on_exception=False
-    ) as span:
-        try:
-            result = await call
-        except BaseException as exc:
-            code = exc.code if isinstance(exc, SelfGraphError) else "internal_error"
-            span.set_attributes({"selfgraph.error.code": code, "error.type": code})
-            span.set_status(trace.Status(trace.StatusCode.ERROR, code))
-            raise
-        finally:
-            if name == "selfgraph.llm":
-                span.set_attributes({f"gen_ai.usage.{k}": v for k, v in _used(sink).items()})
-        if describe is not None:
-            span.set_attributes(dict(describe(result)))
-        return result
-
-
-def traced_method(name: str, describe: Callable[[Any], Attributes]) -> Callable[[F], F]:
+def traced_method(name: str, describe: Callable[[Any], Attributes] | None = None) -> Callable[[F], F]:
     """Wrap an async graph method in a span that carries the graph's namespace and the counts of its result.
 
     @param name (str): the span name.
-    @param describe (Callable[[Any], Attributes]): the attributes of the method's result.
+    @param describe (Callable[[Any], Attributes] | None): the attributes of the method's result, or None for a method
+        the usage report already counts.
     @return (Callable[[F], F]): the decorator.
     """
 
     def wrap(fn: F) -> F:
-        @counted(name.removeprefix("selfgraph."))
         @functools.wraps(fn)
         async def run(self: object, *args: object, **kwargs: object) -> object:
             graph: Any = getattr(self, "_c", self)
             return await traced(name, {"selfgraph.namespace": graph.namespace}, fn(self, *args, **kwargs), describe)
 
-        return cast(F, run)
+        return cast(F, run) if describe is None else counted(name.removeprefix("selfgraph."))(cast(F, run))
 
     return wrap
+
+
+def trace_methods(cls: type, names: Sequence[str]) -> None:
+    """Wrap some async methods of a resource class in spans named selfgraph.<resource>.<method>.
+
+    @param cls (type): the resource class, such as Entities.
+    @param names (Sequence[str]): the methods.
+    @return (None): the methods are wrapped in place.
+    """
+    for name in names:
+        setattr(cls, name, traced_method(f"selfgraph.{cls.__name__.lower()}.{name}")(getattr(cls, name)))
+
+
+def llm_attributes(task: str, client: object) -> Attributes:
+    """Name the LLM task, and the provider and model when the client has a model_id such as openai/gpt-4o-mini.
+
+    @param task (str): extraction, resolution, or contradiction.
+    @param client (object): the LLM client.
+    @return (Attributes): the attributes.
+    """
+    model_id = getattr(client, "model_id", None)
+    if not isinstance(model_id, str) or not model_id:
+        return {"selfgraph.llm.task": task}
+    provider, _, model = model_id.partition("/")
+    if not model:
+        return {"selfgraph.llm.task": task, "gen_ai.request.model": model_id}
+    return {"selfgraph.llm.task": task, "gen_ai.provider.name": provider, "gen_ai.request.model": model}
 
 
 def _tiers(tiers: Mapping[str, str]) -> dict[str, str]:
@@ -171,6 +233,25 @@ def _status_counts(prefix: str, statuses: list[str]) -> dict[str, int]:
     return {f"{prefix}.{s}": statuses.count(s) for s in ("added", "updated", "unchanged", "removed")}
 
 
+def _warnings(warnings: list[InsertWarning]) -> Attributes:
+    """Count the warnings and list their distinct codes.
+
+    @param warnings (list[InsertWarning]): the result's warnings.
+    @return (Attributes): selfgraph.warnings, and selfgraph.warning_codes in sorted order when there are any.
+    """
+    codes = sorted({w.code for w in warnings})
+    return {"selfgraph.warnings": len(warnings), **({"selfgraph.warning_codes": codes} if codes else {})}
+
+
+def _reason(reason: str | None) -> Attributes:
+    """Name why a read came back empty.
+
+    @param reason (str | None): the result's reason, such as no_seeds_matched, or None.
+    @return (Attributes): selfgraph.reason, or nothing when the result has no reason.
+    """
+    return {} if reason is None else {"selfgraph.reason": reason}
+
+
 def insert_attributes(result: InsertResult) -> Attributes:
     """Count what an insert wrote, with the tiers that ran.
 
@@ -183,7 +264,7 @@ def insert_attributes(result: InsertResult) -> Attributes:
         "selfgraph.preferences": len(result.preferences),
         "selfgraph.decisions": len(result.decisions),
         "selfgraph.merges": len(result.merges),
-        "selfgraph.warnings": len(result.warnings),
+        **_warnings(result.warnings),
         **_tiers(result.tiers),
     }
 
@@ -198,7 +279,8 @@ def sync_attributes(result: SyncResult) -> Attributes:
     return {
         "selfgraph.sources": len(statuses),
         **_status_counts("selfgraph.sources", statuses),
-        "selfgraph.warnings": len(result.warnings),
+        "selfgraph.sources.moved": statuses.count("moved"),
+        **_warnings(result.warnings),
     }
 
 
@@ -213,6 +295,8 @@ def retrieve_attributes(result: RetrievalResult) -> Attributes:
         "selfgraph.entities": len(result.subgraph.entities),
         "selfgraph.relations": len(result.subgraph.relations),
         "selfgraph.hubs": len(result.hubs),
+        "selfgraph.truncated": result.truncated,
+        **_reason(result.reason),
         **_tiers(result.tiers),
     }
 
@@ -228,6 +312,7 @@ def search_attributes(result: SearchResult) -> Attributes:
         "selfgraph.hits": len(result.hits),
         "selfgraph.entities": entities,
         "selfgraph.passages": len(result.hits) - entities,
+        **_reason(result.reason),
         **_tiers(result.tiers),
     }
 
@@ -265,5 +350,5 @@ def code_index_attributes(result: CodeIndexResult) -> Attributes:
         "selfgraph.files": len(statuses),
         **_status_counts("selfgraph.files", statuses),
         "selfgraph.skipped": len(result.skipped),
-        "selfgraph.warnings": len(result.warnings),
+        **_warnings(result.warnings),
     }

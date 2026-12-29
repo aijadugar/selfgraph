@@ -66,7 +66,7 @@ def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
     run(held.entities.create("Ada", "Person"))
     empty = SelfGraph(store=held.store, namespace=held.namespace.lower().replace(".", " "))
     assert [i.model_dump() for i in run(empty.readiness()).lint] == [
-        {"code": "similar_namespace", "count": 1, "sample": [held.namespace]}
+        {"code": "similar_namespace", "severity": "warning", "count": 1, "sample": [held.namespace]}
     ]
     result = run(empty.retrieve("Ada"))
     assert (result.reason, to_jsonable(result)["similar"]) == ("empty_graph", [held.namespace])

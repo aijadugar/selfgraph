@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
 import { normalizeSourceText } from "../ids.js";
+import { realTarget } from "../internal/filePath.js";
 import { comparePy, isPlainObject, pyRepr } from "../internal/py.js";
 import { CODE_LIMITS, type CodeLimits, type CodeNotice, type CodeSkip } from "../models.js";
 import { checkOptions, requireInt, typeName } from "../validate.js";
@@ -23,6 +24,7 @@ import type { SourceFile } from "./model.js";
 import { CONFIG_FILES, extended, namesCode } from "./projects.js";
 
 export const MAX_ROOTS = 8;
+const READ_BYTES = 1024 * 1024;
 export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
   ".git",
   ".hg",
@@ -45,6 +47,7 @@ export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
 const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
 export const SKIPPED_RULES = parseRules([...SKIPPED_NAMES].join("\n"), "");
 const GENERATED = /(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$/i;
+const CONFLICT = [/(?<![^\n])<{7}(?![^ \n])/g, /(?<![^\n])={7}(?![^\n])/g, /(?<![^\n])>{7}(?![^ \n])/g];
 const IGNORE_FILE_BYTES = 65_536;
 const GIT_CONFIG_BYTES = 4 << 20;
 const CONFIG_BYTES = 262_144;
@@ -130,27 +133,58 @@ export function limitsOf(value: unknown): CodeLimits {
   return out;
 }
 
+/** A directory's real path, and how to get the real path of an open descriptor. */
+export interface Inside {
+  base: string;
+  pathOf: (fd: number) => string;
+}
+
+/**
+ * Find the merge conflict markers git leaves in a file: <<<<<<<, then =======, then >>>>>>>, each at a line start.
+ *
+ * @param text (string): the file text, with LF line endings.
+ * @return (number | null): the line of the first <<<<<<< marker, or null when the file holds no conflict.
+ */
+function conflictLine(text: string): number | null {
+  let at = 0;
+  let first: number | null = null;
+  for (const marker of CONFLICT) {
+    marker.lastIndex = at;
+    const found = marker.exec(text);
+    if (found === null) return null;
+    at = found.index + found[0].length;
+    first ??= found.index;
+  }
+  return text.slice(0, first!).split("\n").length;
+}
+
 /**
  * Read a regular file without following a link or waiting on a pipe, or null when it is larger than the limit.
  *
  * @param path (string): the file path.
  * @param limit (number): the most bytes to read.
+ * @param inside (Inside | null): the directory the opened file must be in, or null for any.
  * @return (Uint8Array | null): the content, or null when the file holds more than limit bytes.
  */
-function readBounded(path: string, limit: number): Uint8Array | null {
+export function readBounded(path: string, limit: number, inside: Inside | null = null): Uint8Array | null {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error("not a regular file");
+    if (inside !== null && !inside.pathOf(fd).startsWith(inside.base.replace(/[\\/]+$/, "") + sep)) {
+      throw new Error("outside the directory");
+    }
     if (info.size > limit) return null;
-    const buffer = Buffer.alloc(limit + 1);
+    const chunks: Uint8Array[] = [];
     let size = 0;
     while (size <= limit) {
-      const bytesRead = readSync(fd, buffer, size, limit + 1 - size, null);
+      const chunk = Buffer.alloc(Math.min(limit + 1 - size, READ_BYTES));
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
       if (!bytesRead) break;
+      chunks.push(chunk.subarray(0, bytesRead));
       size += bytesRead;
     }
-    return size > limit ? null : buffer.subarray(0, size);
+    return size > limit ? null : Buffer.concat(chunks, size);
   } finally {
     closeSync(fd);
   }
@@ -321,7 +355,7 @@ function gitRules(root: string): [Rule[], string[], string[]] {
  * @return ([string, Rule[], boolean, string[], string[]]): the folder's path relative to the repository root ("" outside a repository or at its root); the global excludes, info/exclude, and ancestor ignore file rules with bases relative to that root; whether the folder or a directory above it is ignored; the ignore files that could not be read; and the path of each file the rules depend on, whether it exists or not.
  */
 export function outerRules(folder: string): [string, Rule[], boolean, string[], string[]] {
-  const real = realpathSync(folder);
+  const real = realTarget(resolve(folder));
   let root = real;
   while (!lexists(join(root, ".git"))) {
     if (dirname(root) === root) return ["", [], false, [], []];
@@ -607,6 +641,11 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         text = normalizeSourceText(UTF8.decode(data));
       } catch {
         skip(sourceId, "not_utf8", "the file is not valid UTF-8 text");
+        continue;
+      }
+      const line = conflictLine(text);
+      if (line !== null) {
+        skip(sourceId, "merge_conflict", `line ${line} starts a merge conflict; resolve it and index again`);
         continue;
       }
       addBytes(out, data.length, limits);

@@ -16,7 +16,7 @@ from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
-from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA, _TERMS
+from selfgraph.stores.sqlite import _KEY_SCHEMA, _PROPERTY_INDEXES, _SCHEMA, _TERMS, _WORDS
 
 
 def test_sqlite_store_persists_a_graph_across_reopen(tmp_path):
@@ -398,7 +398,7 @@ def test_sqlite_store_opens_a_new_file_while_another_process_creates_it_and_keep
             g = SelfGraph(store=SQLiteStore(path), namespace="sq")
             listed = asyncio.create_task(g.entities.list())
             await asyncio.sleep(0.3)
-            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, *_TERMS, "COMMIT", "BEGIN IMMEDIATE")
+            sql(*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA, *_TERMS, *_WORDS, "COMMIT", "BEGIN IMMEDIATE")
             try:
                 return (await listed).items
             finally:
@@ -801,7 +801,7 @@ def test_sqlite_search_and_retrieve_read_each_new_evidence_record_of_a_named_ent
 
 def test_sqlite_retrieve_reads_each_chunk_behind_a_named_entity_once(tmp_path):
     g = SelfGraph(store=SQLiteStore(str(tmp_path / "chunks.sqlite")), namespace="chunks")
-    for i in range(40):
+    for i in range(60):
         run(g.insert.text(f"Person {i} Lee works at Acme. Person {i} Lee likes topic {i}.", source_id=f"note-{i}"))
     real, seen = g.store.match_nodes, []
 
@@ -814,7 +814,8 @@ def test_sqlite_retrieve_reads_each_chunk_behind_a_named_entity_once(tmp_path):
     g.store.match_nodes = counted
     result = run(g.retrieve("Who works at Acme?"))
     assert "works at Acme" in result.context
-    assert len(seen) == len(set(seen)) >= 40
+    quoted = [r.id for r in result.context_records if r.kind == "passage"]
+    assert 20 < len(quoted) <= len(seen) == len(set(seen)) <= 40
     run(g.close())
 
 
@@ -845,3 +846,11 @@ def test_sqlite_retired_check_reads_each_evidence_record_once_and_stops_at_a_liv
     assert len(seen) == len(set(seen))
     assert 302 <= len(seen) < 302 + 300
     run(g.close())
+
+
+def test_read_only_store_on_a_missing_file_is_database_not_found(tmp_path):
+    path = tmp_path / "none.sqlite"
+    with pytest.raises(StoreError) as raised:
+        SQLiteStore(str(path), read_only=True)
+    assert (raised.value.code, raised.value.field) == ("database_not_found", "uri")
+    assert not path.exists()

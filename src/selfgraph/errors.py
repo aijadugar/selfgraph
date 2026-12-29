@@ -10,8 +10,11 @@ import sys
 import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote
+
+if TYPE_CHECKING:
+    from .models import SchemaViolation
 
 __all__ = [
     "ErrorCode",
@@ -103,8 +106,9 @@ HINTS: dict[ErrorCode, str] = {
         "value."
     ),
     "credential_in_project": (
-        "Keep raw credentials out of project files. Reference the LLM key with --llm-api-key-env NAME, "
-        "or use --global for a private user config."
+        "Keep raw credentials out of project files. Pass --global to write the entry, with the credential in its "
+        "`env`, to your private user config. For the login or the LLM key, --auth-env NAME or --llm-api-key-env NAME "
+        "writes only the name of the variable that holds it."
     ),
     "invalid_setting": (
         "A graph setting is missing or invalid. Correct the setting named by the message or `field` in the "
@@ -116,13 +120,14 @@ HINTS: dict[ErrorCode, str] = {
         "the LLM unless the user asks."
     ),
     "embedder_required": (
-        "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. "
-        "Do not switch to another tier unless the user asks."
+        "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. The CLI "
+        "and MCP server cannot take one: there, ask the user before you use the tier the message names instead."
     ),
     "schema_required": (
         "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the "
-        "`schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` "
-        "unless the user asks."
+        "`schema` option, or `--schema` when you start the CLI or MCP server. Or store one in the namespace, which "
+        "a graph or server opened later without a schema loads: the first write of a graph opened with a schema "
+        "stores it. Do not switch to schema mode `warn` unless the user asks."
     ),
     "schema_violation": (
         "The write contains facts that do not match the strict schema. Correct the types, properties, "
@@ -136,8 +141,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "
-        "and type, or a preference's subject, stance, key, and value. Create a new object instead of updating "
-        "this one."
+        "and type, or a preference's subject, stance, key, and value. Change an entity's type with `entities.retype` "
+        "(CLI `entity retype`, MCP `retype_entity`). For a relation or preference, create a new one instead of "
+        "updating this one."
     ),
     "external_id_conflict": (
         "Two mentions of one entity id carry different values for an external id key. External ids are an "
@@ -229,7 +235,11 @@ HINTS: dict[ErrorCode, str] = {
         "message; use the `did you mean` id when present, or list objects in that namespace to find the "
         "correct id. Do not create a placeholder to bypass the error."
     ),
-    "already_exists": "An object with this id already exists. Update it, or insert it, which upserts.",
+    "already_exists": (
+        "An object with this id already exists, or a property rename's new key is already set on an entity. Update "
+        "the object, or insert it, which upserts; for a property, pick a key no entity of the type has, or drop that "
+        "key first. When a retype or rename lands on a taken id, merge the two entities, or pick another type or name."
+    ),
     "extraction_failed": (
         "LLM extraction failed. The message carries the first failure. Check the LLM settings and the "
         "provider, then run the insert again."
@@ -277,9 +287,9 @@ HINTS: dict[ErrorCode, str] = {
         "retrying."
     ),
     "store_locked": (
-        "Another process has the embedded database open. Stop the process holding that database, or use a "
-        "different database path, then open the store again. Do not delete database files to release the "
-        "lock."
+        "Another process has the embedded database open. On Linux and macOS, `lsof` with the file's path lists that "
+        "process's id. Stop it, set `kuzu_busy_timeout` to wait for it, or use a different database path, then open "
+        "the store again. Do not delete database files to release the lock."
     ),
     "store_migration_required": (
         "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run "
@@ -347,6 +357,51 @@ HINTS: dict[ErrorCode, str] = {
         "keeps the original error with any credentials masked. Report it with the message if it persists."
     ),
 }
+WarningCode = Literal[
+    "unknown_entity_type",
+    "unknown_relation_type",
+    "endpoint_type_violation",
+    "missing_required_property",
+    "property_type_mismatch",
+    "property_rule_violation",
+    "undeclared_property",
+    "cardinality_violation",
+    "contradiction",
+    "contradiction_out_of_order",
+    "relation_superseded",
+    "relation_reasserted",
+    "preference_superseded",
+    "preference_value_changed",
+    "dropped_off_schema",
+    "entity_merged",
+    "merge_self_loop",
+    "certified_kept",
+    "certified_dropped",
+    "certified_deleted",
+    "fact_retired_by_source",
+    "placeholder_created",
+    "duplicate_name",
+    "rows_folded",
+    "extraction_partial_failure",
+    "dropped_reserved_relation",
+    "prompts_ignored",
+    "basic_extraction",
+    "ner_extraction",
+    "caseless_script",
+    "source_skipped",
+    "source_failed",
+    "folder_conflict",
+    "extraction_settings_changed",
+    "source_unchanged",
+    "grammar_missing",
+    "credential_file_readable",
+    "redacted",
+    "quote_not_in_source",
+    "outcome_in_alternatives",
+    "stored_kept",
+    "type_not_stored",
+    "code_root_changed",
+]
 WARNING_HINTS: dict[str, str] = {
     "unknown_entity_type": (
         "An entity's type is not in the schema. Use a type the schema lists, or ask the user to add the type "
@@ -367,6 +422,10 @@ WARNING_HINTS: dict[str, str] = {
     "property_rule_violation": (
         "A property value breaks a rule its schema declares: `enum`, `minimum`, `maximum`, or `pattern`. Write a "
         "value the message allows, or ask the user to change the rule."
+    ),
+    "undeclared_property": (
+        "A property is not declared on a type the schema marks `closed`. Use a declared property name, or ask the "
+        "user to declare the property."
     ),
     "cardinality_violation": (
         "An entity has fewer relations of a type in this insert than the schema's `min_count`. Add the "
@@ -449,7 +508,8 @@ WARNING_HINTS: dict[str, str] = {
     ),
     "extraction_partial_failure": (
         "Some extraction calls or items failed, and the rest was inserted. The message names the failure, the "
-        "source, and the chunk. Insert that chunk again once the cause is fixed."
+        "source, and the chunk. Once the cause is fixed, run the same insert again: it extracts the incomplete "
+        "version again, so the failed chunks are retried."
     ),
     "dropped_reserved_relation": (
         "A relation or decision step used a reserved type, so it was dropped. Use another relation type."
@@ -496,9 +556,14 @@ WARNING_HINTS: dict[str, str] = {
         "settings. Pass `force` to extract it again."
     ),
     "grammar_missing": (
-        "`code.index` parsed no file, because no grammar is installed for the languages of the files it found. "
-        'Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages '
-        "of your languages in TypeScript."
+        "`code.index` skipped files because no grammar is installed for their language. The message names each such "
+        'language with its file count. Install them with `pip install "selfgraph[code]"` in Python, or '
+        "`web-tree-sitter` and the grammar packages of your languages in TypeScript."
+    ),
+    "code_root_changed": (
+        "`code.index` retired every file an earlier run indexed, as happens when the same code is indexed from a "
+        "subfolder or as a `file://` URL, since paths are relative to the root. Index the root the earlier run used. "
+        "Nothing to fix if the old files are gone on purpose."
     ),
     "credential_file_readable": (
         "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on "
@@ -706,7 +771,31 @@ class SelfGraphError(Exception):
 
 
 class ValidationError(SelfGraphError):
-    pass
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: ErrorCode | None = None,
+        field: str | None = None,
+        violations: list[SchemaViolation] | None = None,
+    ) -> None:
+        """An error for input that fails validation, listing each schema violation of a strict write.
+
+        @param message (str): what happened, with the fix when one applies.
+        @param code (ErrorCode | None): the code, or None for the class default.
+        @param field (str | None): the argument, key, or setting at fault, when one is.
+        @param violations (list[SchemaViolation] | None): for schema_violation, each violation found.
+        """
+        super().__init__(message, code=code, field=field)
+        self.violations = violations or []
+
+    def to_dict(self) -> dict[str, Any]:
+        """The error as JSON-ready fields, with violations when a strict write found any.
+
+        @return (dict[str, Any]): the fields of SelfGraphError.to_dict, and violations.
+        """
+        violations = [violation.model_dump() for violation in self.violations]
+        return {**super().to_dict(), **({"violations": violations} if violations else {})}
 
 
 class NotFoundError(SelfGraphError):
@@ -798,7 +887,7 @@ CLOSED_WRITE_MESSAGE = (
 CLOSED_READ_MESSAGE = (
     "this SelfGraph was closed while a read was running and the read did not finish; run it again on a new SelfGraph"
 )
-LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
+LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL and use SelfGraph.from_env)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
 STORE_CLOSED_MESSAGE = (
@@ -811,6 +900,7 @@ STORE_SQLITE_HINT = 'pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
 RETYPE_HINT = "use entities.retype to change its type"
+FIND_HINT = "to look one up by name, use entities.find"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
@@ -970,8 +1060,10 @@ def setting_hint(key: str) -> str:
 
 _SURFACE_HINTS = (
     (LLM_HINT, "pass --llm-provider and --llm-model (or SELFGRAPH_LLM_*)"),
-    (RERANK_EMBEDDER_HINT, "which only the SDK can take; use --rerank lexical here"),
-    (EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"),
+    (RERANK_EMBEDDER_HINT, "the CLI cannot take one; use --rerank lexical"),
+    (EMBEDDER_HINT, "the CLI cannot take one; use --seeds bm25 or synonyms"),
+    (RETYPE_HINT, "run selfgraph entity retype ID TYPE to change its type"),
+    (FIND_HINT, "to look one up by name, run selfgraph entity find NAME"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
     (STORE_HYDRADB_HINT, "pass --store hydradb (or SELFGRAPH_STORE=hydradb)"),
@@ -981,12 +1073,24 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "auth", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
+        for key in (
+            "uri",
+            "auth",
+            "auth_env",
+            "llm_provider",
+            "llm_model",
+            "llm_api_key_env",
+            "llm_max_tokens",
+            "start_local",
+        )
     ),
 )
 _MCP_HINTS = (
     (DECAY_HINT, "call maintenance_decay with dry_run false first"),
     (RETYPE_HINT, "call retype_entity to change its type"),
+    (FIND_HINT, "to look one up by name, call find_entities"),
+    (RERANK_EMBEDDER_HINT, "the MCP server cannot take one; set rerank to lexical"),
+    (EMBEDDER_HINT, "the MCP server cannot take one; set seeds to bm25 or synonyms"),
 )
 
 _CONNECT_CODES = {

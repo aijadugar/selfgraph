@@ -335,13 +335,20 @@ export function toNeo4jOntology(raw: Schema | ParsedSchema): Obj {
     );
   const lostFields = (
     label: string,
-    spec: { synonyms: string[]; certified: boolean; mappings?: unknown[]; definitions?: unknown[] },
+    spec: {
+      synonyms: string[];
+      certified: boolean;
+      closed?: boolean | undefined;
+      mappings?: unknown[];
+      definitions?: unknown[];
+    },
   ) => {
     const fields: Array<[string, unknown]> = [
       ["synonyms", spec.synonyms],
       ["mappings", spec.mappings],
       ["definitions", spec.definitions],
       ["certified flag", spec.certified],
+      ["closed flag", spec.closed],
     ];
     for (const [field, value] of fields) {
       if (Array.isArray(value) ? value.length > 0 : value === true) dropped.push(`${label}.${field}`);

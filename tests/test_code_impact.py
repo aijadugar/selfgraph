@@ -117,7 +117,7 @@ def test_cli_impact_prints_short_entities_and_one_page_unless_full_result(capsys
     calls = [{"from_entity": f"function:f{i:02}", "type": "CALLS", "to_entity": "function:x"} for i in range(60)]
     run(g.insert.facts({"entities": [{"type": "Function", "name": "x"}, *callers], "relations": calls}))
     out = cli(g, ["code", "impact", "function:x"], capsys)
-    assert (len(out["reached"]), out["counts"], out["truncated"]) == (50, {"reached": 60}, True)
+    assert (len(out["reached"]), out["counts"], out["truncated"]) == (50, {"reached": 60, "notices": 0}, True)
     first = out["reached"][0]
     assert first["entity"] == {"id": "function:f00", "name": "f00", "type": "Function", "path": "m.py", "line": 0}
     assert (first["distance"], set(first["via"])) == (1, {"id", "type"})
@@ -125,6 +125,91 @@ def test_cli_impact_prints_short_entities_and_one_page_unless_full_result(capsys
     full = cli(g, ["code", "impact", "function:x", "--full-result"], capsys)
     assert (len(full["reached"]), full["truncated"], "counts" in full) == (60, False, False)
     assert full["reached"][0]["via"]["to_entity"] == "function:x"
+
+
+def test_impact_says_when_its_start_is_a_file_not_code_gone_or_has_unresolved_calls_named_like_it(tmp_path):
+    for language in ("python", "lua"):
+        pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
+    a = "def used():\n    pass\n\n\ndef go(service):\n    used()\n    service.save()\n"
+    (tmp_path / "a.py").write_text("def unused():\n    pass\n\n\n" + a)
+    (tmp_path / "b.py").write_text("class Store:\n    def save(self):\n        pass\n")
+    (tmp_path / "C.py").write_text("def lost():\n    pass\n")
+    (tmp_path / "d.lua").write_text("local M = {}\nfunction M:save() end\n")
+    g = fresh_graph("impact-notices")
+    run(g.code.index(str(tmp_path)))
+    run(g.entities.create("Bob", "Person"))
+    run(g.entities.create("lone", "Function"))
+    (tmp_path / "a.py").write_text(a)
+    (tmp_path / "C.py").unlink()
+    (tmp_path / "d.lua").write_text("local M = {}\n")
+    run(g.code.index(str(tmp_path)))
+
+    def notices(eid, **options):
+        return [(n.path, n.code, n.message) for n in run(g.code.impact(eid, **options)).notices]
+
+    save = "'method:b.py:store.save'"
+    assert notices("method:b.py:store.save") == [
+        (
+            "b.py",
+            "unresolved_calls",
+            f"1 call named 'save' could not be resolved, so it may also reach {save}; impact does not follow them",
+        )
+    ]
+    assert notices("method:b.py:store.save", direction="out") == notices("function:a.py:used") == []
+    assert notices("function:a.py:unused") == [
+        (
+            "a.py",
+            "not_in_code",
+            "'function:a.py:unused' is no longer in the code: the last index of a.py does not declare it",
+        )
+    ]
+    assert notices("function:c.py:lost") == [
+        (
+            "C.py",
+            "not_in_code",
+            "'function:c.py:lost' is no longer in the code: the last index of C.py does not declare it",
+        )
+    ]
+    [(path, code, _)] = notices("function:d.lua:m:save")
+    assert (path, code) == ("d.lua", "not_in_code")
+    assert notices("function:lone") == []
+    assert notices("file:a.py") == [
+        (
+            "a.py",
+            "file_start",
+            "'file:a.py' is a file, and impact found no calls to follow from it; add IMPORTS to "
+            "the relation types, or start from a declaration in it",
+        )
+    ]
+    assert notices("person:bob") == [
+        (
+            "",
+            "not_code",
+            "'person:bob' is a Person, not a declaration or a file, so impact found no calls to follow from it",
+        )
+    ]
+
+
+def test_impact_counts_unresolved_calls_beside_resolved_ones_and_with_type_arguments(tmp_path):
+    for language in ("python", "rust", "cpp"):
+        pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
+    files = {
+        "a.py": (
+            "from b import persist as save\n\n\ndef used():\n    pass\n\n\ndef go(service):\n"
+            "    used(); service.save(); service.save()\n    save()\n    save(service.save())\n"
+        ),
+        "b.py": "def persist(x=None):\n    pass\n\n\nclass Store:\n    def save(self):\n        pass\n",
+        "c.rs": "fn go(s: X) { s.save::<u8>(); save::<fn(u8) -> Vec<u8>>(); s.saved::<u8>(); s.load::<save>(); }\n",
+        "d.cpp": "void go(X x, X* p) { x.save<int>(); p->save<A::B>(); ns::save<std::vector<int>>(1); }\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("impact-unresolved")
+    calls = run(g.code.index(str(tmp_path))).totals.calls
+    assert calls == {"resolved": 3, "unresolved": 10}
+    (notice,) = run(g.code.impact("method:b.py:store.save")).notices
+    assert (notice.code, notice.message.split(" could")[0]) == ("unresolved_calls", "8 calls named 'save'")
+    assert run(g.code.impact("function:a.py:used")).notices == []
 
 
 def test_impact_from_the_sync_client_cli_and_mcp(capsys, tmp_path):

@@ -57,18 +57,34 @@ function fit(eid: string): string {
 }
 
 /**
+ * The canonical form of an id at its place among those that share a spelling: plain first, then "#2", "#3".
+ *
+ * @param eid (string): the raw id.
+ * @param count (number): its place, from 1.
+ * @return (string): the canonical id.
+ */
+function numbered(eid: string, count: number): string {
+  return canonicalEntityId(fit(count === 1 ? eid : `${eid}#${count}`));
+}
+
+/**
  * Give each raw id its canonical form, numbering later ones that collide with an earlier one: "#2", "#3".
  *
  * @param raw (string[]): the ids, in the order that decides which one keeps the plain form.
+ * @param taken (Iterable<string>): canonical ids none of them may get.
  * @return (string[]): the unique ids, in the same order.
  */
-function unique(raw: string[]): string[] {
+function unique(raw: string[], taken: Iterable<string> = []): string[] {
   const seen = new Map<string, number>();
+  const used = new Set(taken);
   return raw.map((eid) => {
-    const key = canonicalEntityId(fit(eid));
-    const count = (seen.get(key) ?? 0) + 1;
+    const key = numbered(eid, 1);
+    let count = (seen.get(key) ?? 0) + 1;
+    while (used.has(numbered(eid, count))) count += 1;
     seen.set(key, count);
-    return count === 1 ? key : canonicalEntityId(fit(`${eid}#${count}`));
+    const found = numbered(eid, count);
+    used.add(found);
+    return found;
   });
 }
 
@@ -115,13 +131,26 @@ function packageModules(project: ProjectModel): void {
 }
 
 /**
+ * The path a file's declaration and call site ids take: its source id, with the "#2" of a file id numbered apart.
+ *
+ * @param model (FileModel): the parsed file, with its file id assigned.
+ * @return (string): the path.
+ */
+function idPath(model: FileModel): string {
+  const path = model.source.source_id;
+  let place = 1;
+  while (numbered(`file:${path}`, place) !== model.id) place += 1;
+  return place === 1 ? path : `${path}#${place}`;
+}
+
+/**
  * Give a file's declarations their ids, numbering stubs such as @overload signatures after the others of a name, and CommonJS exports after those.
  *
  * @param model (FileModel): the parsed file.
  * @return (string[]): the ids, in declaration order.
  */
 function declarationIds(model: FileModel): string[] {
-  const path = model.source.source_id;
+  const path = idPath(model);
   const decls = model.declarations;
   const last = decls.map((decl) => Number(decl.exported ?? false) * 2 + Number(decl.stub));
   const order = decls.map((_, i) => i).sort((a, b) => last[a]! - last[b]! || a - b);
@@ -137,12 +166,16 @@ function declarationIds(model: FileModel): string[] {
  * Give every file, declaration, module reference, call site, and endpoint of a project its "<type>:<path>[:<name>]"
  * or "endpoint:<METHOD> <path>" id.
  *
- * @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case or spacing, in document or path order, gets a "#2" suffix.
+ * @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case or spacing, in document or path order, gets a "#2" suffix, which a file passes on to the ids of its contents.
+ * @param taken (Iterable<string>): the stored file ids of indexed files that this run neither parsed nor retires.
  */
-export function assignIds(project: ProjectModel): void {
+export function assignIds(project: ProjectModel, taken: Iterable<string> = []): void {
   packageModules(project);
   const files = [...project.files].sort((a, b) => comparePy(a.source.source_id, b.source.source_id));
-  const fileIds = unique(files.map((f) => `file:${f.source.source_id}`));
+  const fileIds = unique(
+    files.map((f) => `file:${f.source.source_id}`),
+    taken,
+  );
   files.forEach((model, i) => {
     model.id = fileIds[i]!;
   });
@@ -160,7 +193,7 @@ export function assignIds(project: ProjectModel): void {
   const endpointIds = unique(endpoints.map(([, [method, path]]) => `endpoint:${method} ${path}`));
   const endpointId = new Map(endpoints.map(([key], i) => [key, endpointIds[i]!]));
   for (const model of project.files) {
-    const path = model.source.source_id;
+    const path = idPath(model);
     const declIds = declarationIds(model);
     model.declarations.forEach((decl, i) => {
       decl.id = declIds[i]!;
@@ -220,9 +253,12 @@ export function fileFacts(model: FileModel, edges: ResolvedEdge[]): FileFacts {
   };
   const entities: EntityFact[] = [fileEntity];
   const relations = new Map<string, RelationFact>();
+  const quoted = new Set<string>();
   const relate = (fromId: string, type: string, toId: string, span: Span, quote: string, many: boolean, how = "") => {
-    const ev = evidence(path, span, quote);
     const key = `${fromId}\u0000${type}\u0000${toId}`;
+    const place = `${key}\u0000${span.start}\u0000${quote}`;
+    if (quoted.has(place)) return relations.get(key)!.properties;
+    const ev = evidence(path, span, quote);
     let rel = relations.get(key);
     if (rel === undefined) {
       rel = {
@@ -233,10 +269,11 @@ export function fileFacts(model: FileModel, edges: ResolvedEdge[]): FileFacts {
         evidence: [ev],
       };
       relations.set(key, rel);
-    } else if (!rel.evidence.some((e) => e.start_offset === ev.start_offset && e.quote === ev.quote)) {
+    } else {
       rel.evidence.push(ev);
-      if (many && !rel.properties.lines!.includes(span.line)) rel.properties.lines!.push(span.line);
+      if (many && !quoted.has(`${key}\u0000${span.line}`)) rel.properties.lines!.push(span.line);
     }
+    quoted.add(place).add(`${key}\u0000${span.line}`);
     return rel.properties;
   };
   for (const decl of model.declarations) {

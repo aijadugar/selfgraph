@@ -31,6 +31,27 @@ def test_nested_declarations_get_qualified_names_and_functions_in_classes_become
     assert out.lines == 10
 
 
+def test_object_literal_methods_are_named_by_what_holds_the_object():
+    pytest.importorskip("tree_sitter_javascript")
+    text = "const a = { act() {} }\nconst b = { act() {}, x: { y() {} } }\nmodule.exports = { q() {} }\nf({ z() {} })\n"
+    out = parse_file(SourceFile(0, "m.js", "m.js", "javascript", text))
+    assert [d.qualified for d in out.declarations] == ["a.act", "b.act", "b.x.y", "module.exports.q", "z"]
+    text = "module.\n  // the api\n  exports /* é */ = { q() {}, [\n'k'\n]: { r() {} } }\na\n  ?.b['x\\\n y'].c = { s() {} }\n"
+    out = parse_file(SourceFile(0, "m.js", "m.js", "javascript", text))
+    names = ["module.exports.q", "module.exports.[ 'k' ].r", "a?.b['x\\ y'].c.s"]
+    assert ([d.qualified for d in out.declarations], [n.code for n in out.notices if n.code == "invalid_name"]) == (
+        names,
+        [],
+    )
+
+
+def test_a_rust_use_list_names_one_module_per_path():
+    pytest.importorskip("tree_sitter_rust")
+    text = "use std::{fs, io::{self, Read as R}};\nuse crate::{a::b /* c */};\n"
+    out = parse_file(SourceFile(0, "m.rs", "m.rs", "rust", text))
+    assert [m.module for m in out.modules] == ["std::fs", "std::io", "std::io::Read", "crate::a::b"]
+
+
 def test_spans_count_code_points_not_bytes():
     text = "s = '\U0001f600\U0001f600'\nclass C: '\U0001f600'\ndef caf\u00e9():\n    return '\U0001f600'\n"
     out = parse(text)

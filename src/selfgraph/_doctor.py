@@ -118,7 +118,17 @@ async def _store_checks(settings: GraphSettings) -> list[dict[str, Any]]:
         else:
             rows.append(_check("store", "warn", f"{where} does not exist yet; the first write creates it", _INIT))
     else:
-        kept = ("store", "uri", "auth", "database", "tenant", "sub_tenant", "namespace", "sqlite_busy_timeout")
+        kept = (
+            "store",
+            "uri",
+            "auth",
+            "auth_env",
+            "database",
+            "tenant",
+            "sub_tenant",
+            "namespace",
+            "sqlite_busy_timeout",
+        )
         opened = GraphSettings(read_only=True, start_local=False, telemetry=False)
         opened = replace(opened, **{key: getattr(settings, key) for key in kept})
         try:
@@ -169,7 +179,7 @@ async def doctor_report(settings: GraphSettings) -> dict[str, Any]:
     """
     rows = [_check("version", "ok", f"selfgraph {__version__} on Python {platform.python_version()}")]
     settings = replace(settings, **dict.fromkeys(ignored_settings(settings)))
-    for name, meant in misspelt_env(settings.llm_api_key_env):
+    for name, meant in misspelt_env(settings.llm_api_key_env, auth_env=settings.auth_env):
         rows.append(_check("settings", "warn", misspelt_env_text(name, meant), f"rename {name} to {meant}"))
     try:
         valid = check_settings(settings)

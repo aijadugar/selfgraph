@@ -1,7 +1,7 @@
 import { SelfGraph } from "./client.js";
 import { ValidationError } from "./errors.js";
 import { comparePy, pyRepr } from "./internal/py.js";
-import { L_TOMBSTONE } from "./labels.js";
+import { L_SCHEMA, L_TOMBSTONE } from "./labels.js";
 import type { GraphStore } from "./protocols.js";
 import type { Reporting } from "./runtime.js";
 import { holdsRows, ImportReceipt, migrationReceipt, withSourceEvidence } from "./snapshot.js";
@@ -43,7 +43,7 @@ async function inNamespace<T>(
  * @param shared (boolean): refuse only the copied namespaces the target holds, not every one it holds.
  * @param options (Reporting): the telemetry settings for the graphs that read and write.
  * @param stoppable (boolean): undo the copy and end the process on SIGINT, for the CLI; a library call leaves signals to the application.
- * @return (Promise<Record<string, unknown>[]>): the nodes and edges written per namespace.
+ * @return (Promise<Record<string, unknown>[]>): the nodes and edges written, and the entities and relations held, per namespace.
  */
 export async function copyGraph(
   source: GraphStore,
@@ -66,6 +66,7 @@ export async function copyGraph(
   try {
     await reader.initialize();
     let names = (await reader.namespaces()).map((info) => info.namespace);
+    names = [...new Set([...names, ...(await source.countNodesByNs(L_SCHEMA)).keys()])].sort(comparePy);
     let deleted = [...(await source.countNodesByNs(L_TOMBSTONE)).keys()].filter((ns) => !names.includes(ns));
     if (only !== undefined) {
       if (!names.includes(only) && !deleted.includes(only)) {
@@ -83,7 +84,8 @@ export async function copyGraph(
     const held = new Set(
       (await writer.namespaces()).map((info) => info.namespace).filter((ns) => !shared || names.includes(ns)),
     );
-    for (const ns of names) if (await holdsRows(target, ns)) held.add(ns);
+    const schemas = await target.countNodesByNs(L_SCHEMA);
+    for (const ns of names) if (schemas.has(ns) || (await holdsRows(target, ns))) held.add(ns);
     if (held.size) {
       const listed = [...held]
         .sort(comparePy)
@@ -110,6 +112,11 @@ export async function copyGraph(
           inNamespace(target, ns, options, (g) => g.importSnapshot(rows)),
         );
         copied.push({ namespace: ns, ...counts });
+      }
+      const heldNow = new Map((await writer.namespaces()).map((info) => [info.namespace, info]));
+      for (const entry of copied) {
+        const info = heldNow.get(entry.namespace as string);
+        Object.assign(entry, { entities: info?.entities ?? 0, relations: info?.relations ?? 0 });
       }
     } catch (exc) {
       process.off("SIGINT", stop);

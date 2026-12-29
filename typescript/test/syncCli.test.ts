@@ -83,6 +83,33 @@ it("counts the files that gave a warning, not its copies", async () => {
   }
 });
 
+it("moves a renamed file, and only lists it with --dry-run", async () => {
+  const folder = join(dir, "renamed");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+  expect(cli(["sync", folder]).code).toBe(0);
+  renameSync(join(folder, "b.md"), join(folder, "moved.md"));
+  rmSync(join(folder, "a.md"));
+  for (const flags of [["--dry-run"], []]) {
+    const out = cli(["sync", folder, "--remove-missing", ...flags]).out as SyncResult;
+    expect(out.sources.map((s) => [s.source_id, s.status, s.moved_from])).toEqual([
+      ["renamed/a.md", "removed", null],
+      ["renamed/moved.md", "moved", "renamed/b.md"],
+    ]);
+  }
+  const g = open({ extraction: "regex" });
+  const lines = watchFolder(g, folder, { glob: [], watch: true, watchInterval: 0.01, removeMissing: true });
+  try {
+    expect((await lines.next()).value).toMatch(/^watching /);
+    expect((await lines.next()).value).toBe("added renamed/moved.md (1 added, 0 kept, 0 retired)");
+    renameSync(join(folder, "moved.md"), join(folder, "again.md"));
+    expect((await lines.next()).value).toBe("moved renamed/again.md from renamed/moved.md");
+  } finally {
+    await lines.return(undefined);
+  }
+});
+
 it("compiles globs where only ** spans directories", () => {
   const [deep, top] = [globPattern("**/*.md"), globPattern("*.md")];
   expect(["a.md", "x/y/a.md", "a.mdx", "a.txt"].map((p) => deep.test(p))).toEqual([true, true, false, false]);
@@ -284,12 +311,11 @@ it("writes nothing on a dry run and names the old sources that stay current", ()
   const removing = cli(["sync", folder, "--dry-run", "--remove-missing"]);
   expect((removing.out as SyncResult).sources.map((s) => [s.source_id, s.status])).toEqual([
     ["dry/a.md", "removed"],
-    ["dry/b.md", "removed"],
-    ["dry/c.md", "added"],
+    ["dry/c.md", "moved"],
   ]);
   expect(removing.err).not.toContain(note);
   const done = cli(["sync", folder, "--remove-missing"]).out as SyncResult;
-  expect(done.sources.map((s) => s.status)).toEqual(["removed", "removed", "added"]);
+  expect(done.sources.map((s) => s.status)).toEqual(["removed", "moved"]);
 });
 
 it("exits 1 after printing when a source failed", async () => {
@@ -360,7 +386,7 @@ it("rejects a missing directory and a bad interval", () => {
     2,
     cliError(
       "invalid_argument",
-      "--watch-interval expects a positive number of seconds, got '0'",
+      "--watch-interval expects a positive number of seconds, or one with a unit such as 5s or 1m, got '0'",
       "selfgraph sync",
       "watch_interval",
     ),
@@ -379,6 +405,25 @@ it("reads the word after --watch as the directory", () => {
     2,
     cliError("invalid_argument", `'${nope}' is not a directory`, "selfgraph sync", "directory"),
   ]);
+});
+
+it.skipIf(process.platform === "win32")("keeps watching a folder that is removed for a while", async () => {
+  const folder = join(dir, "watch-away");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  const lines = watchFolder(open({ extraction: "regex" }), folder, { glob: [], watch: true, watchInterval: 0.01 });
+  try {
+    expect((await lines.next()).value).toMatch(/^watching /);
+    expect((await lines.next()).value).toMatch(/^added watch-away\/a\.md/);
+    rmSync(folder, { recursive: true });
+    const next = lines.next();
+    await new Promise((done) => setTimeout(done, 60));
+    mkdirSync(folder);
+    writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+    expect((await next).value).toMatch(/^added watch-away\/b\.md/);
+  } finally {
+    await lines.return(undefined);
+  }
 });
 
 it("logs a failed sync while watching and keeps going", async () => {

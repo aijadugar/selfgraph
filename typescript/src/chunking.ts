@@ -162,6 +162,9 @@ function heapPop(heap: number[]): number {
   return top;
 }
 
+export const TOKENIZER_MISSING =
+  "js-tiktoken is not installed; token counts and chunks fall back to a length estimate that differs from tiktoken; install js-tiktoken for exact counts";
+
 /**
  * The token counter and chunker, after loading the cl100k_base tokenizer from js-tiktoken once; both estimate when it is absent, with one warning.
  *
@@ -179,9 +182,7 @@ export async function loadTokenizer(): Promise<Tokenizer> {
           throw exc;
         }
         encoder = null;
-        log(
-          "js-tiktoken is not installed; token counts and chunks fall back to a length estimate that differs from tiktoken; install js-tiktoken for exact counts",
-        );
+        log(TOKENIZER_MISSING);
       },
     );
     await loading;
@@ -268,7 +269,7 @@ function requireCount(field: string, value: unknown, minimum: number, named = fa
   }
 }
 
-type ChunkSizes = { max_tokens?: number; overlap_tokens?: number };
+type ChunkSizes = { max_tokens?: number | undefined; overlap_tokens?: number | undefined };
 
 /**
  * Validate the chunk size and overlap, defaulting the overlap to min(64, max_tokens / 4) rounded down.

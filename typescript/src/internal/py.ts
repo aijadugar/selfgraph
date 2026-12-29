@@ -330,3 +330,16 @@ export function deepEqual(a: unknown, b: unknown): boolean {
  */
 export const shellQuote = (part: string): string =>
   !part ? "''" : /[^\w@%+=:,./-]/.test(part) ? `'${part.replaceAll("'", `'"'"'`)}'` : part;
+
+/**
+ * Join a command into one line for this system's shell: PowerShell on Windows, else a POSIX shell.
+ *
+ * @param parts (string[]): the program and its arguments.
+ * @return (string): the command line.
+ */
+export function commandLine(parts: string[]): string {
+  if (process.platform !== "win32") return parts.map(shellQuote).join(" ");
+  return parts
+    .map((part) => (/^[\w%+=:./\\-]+$/.test(part) ? part : `'${part.replace(/['\u2018-\u201b]/g, "$&$&")}'`))
+    .join(" ");
+}

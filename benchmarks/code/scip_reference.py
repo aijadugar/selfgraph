@@ -5,7 +5,6 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,178 +12,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import resolve_accuracy as ra  # noqa: E402
 
-DEFINITION = 1
+from selfgraph.code._scip import (  # noqa: E402
+    DEFINITION,
+    Document,
+    Index,
+    constructed,
+    read_index,
+    symbol_name,
+)
+
 UTF8, UTF16, UTF32 = 1, 2, 3
 UTF16_TOOLS = ("scip-java", "scip-dotnet", "scip-typescript")
-CONSTRUCTORS = frozenset({"<init>", ".ctor", "__construct", "constructor", "initialize"})
-_NAME = r"(`(?:[^`]|``)+`|[^\s`#./:!()\[\]]+)"
-_METHOD = re.compile(_NAME + r"\([^()]*\)\.$")
-_TYPE = re.compile(_NAME + r"#$")
-_LAST = re.compile(_NAME + r"(?:\([^()]*\)\.|[#./:!])$")
 _WORD = re.compile(r"[A-Za-z_$@][\w$]*[?!]?")
-
-
-@dataclass
-class Document:
-    path: str
-    encoding: int = 0
-    occurrences: list[tuple[tuple[int, ...], str, int]] = field(default_factory=list)
-
-
-@dataclass
-class Index:
-    tool: str = ""
-    version: str = ""
-    documents: list[Document] = field(default_factory=list)
-
-
-def _varint(buf: bytes, pos: int) -> tuple[int, int]:
-    """Decode one protobuf varint.
-
-    @param buf (bytes): the message bytes.
-    @param pos (int): where the varint starts.
-    @return (tuple[int, int]): the value and the position after it.
-    """
-    value = shift = 0
-    while True:
-        byte = buf[pos]
-        pos += 1
-        value |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            return value, pos
-        shift += 7
-
-
-def _fields(buf: bytes, start: int, end: int) -> Any:
-    """Walk the fields of one protobuf message.
-
-    @param buf (bytes): the bytes holding the message.
-    @param start (int): where the message starts.
-    @param end (int): where it ends.
-    @return (Any): an iterator of (field number, wire type, value), the value an int or a (start, end) pair for
-        length-delimited fields.
-    """
-    pos = start
-    while pos < end:
-        key, pos = _varint(buf, pos)
-        number, wire = key >> 3, key & 7
-        if wire == 0:
-            value, pos = _varint(buf, pos)
-        elif wire == 2:
-            size, pos = _varint(buf, pos)
-            value, pos = (pos, pos + size), pos + size
-        elif wire == 1:
-            value, pos = int.from_bytes(buf[pos : pos + 8], "little"), pos + 8
-        elif wire == 5:
-            value, pos = int.from_bytes(buf[pos : pos + 4], "little"), pos + 4
-        else:
-            raise ValueError(f"unsupported protobuf wire type {wire} at byte {pos}")
-        yield number, wire, value
-
-
-def _text(buf: bytes, span: tuple[int, int]) -> str:
-    """Decode a length-delimited string field.
-
-    @param buf (bytes): the message bytes.
-    @param span (tuple[int, int]): the field's start and end.
-    @return (str): the string.
-    """
-    return buf[span[0] : span[1]].decode("utf-8")
-
-
-def _occurrence(buf: bytes, span: tuple[int, int]) -> tuple[tuple[int, ...], str, int]:
-    """Decode one SCIP Occurrence: its range, symbol, and roles.
-
-    @param buf (bytes): the index bytes.
-    @param span (tuple[int, int]): the message's start and end.
-    @return (tuple[tuple[int, ...], str, int]): the range as (start line, start character, end line, end character),
-        0-based, the symbol, and the role bits.
-    """
-    numbers: list[int] = []
-    typed: tuple[int, ...] | None = None
-    symbol, roles = "", 0
-    for number, wire, value in _fields(buf, *span):
-        if number == 1 and wire == 2:
-            pos = value[0]
-            while pos < value[1]:
-                item, pos = _varint(buf, pos)
-                numbers.append(item)
-        elif number == 1:
-            numbers.append(value)
-        elif number in (8, 9) and wire == 2:
-            parts = [0, 0, 0, 0] if number == 9 else [0, 0, 0]
-            for part, part_wire, part_value in _fields(buf, *value):
-                if part_wire == 0 and 1 <= part <= len(parts):
-                    parts[part - 1] = part_value
-            typed = tuple(parts)
-        elif number == 2 and wire == 2:
-            symbol = _text(buf, value)
-        elif number == 3 and wire == 0:
-            roles = value
-    if typed is not None:
-        numbers = list(typed)
-    if len(numbers) == 3:
-        numbers.insert(2, numbers[0])
-    return tuple(numbers[:4]), symbol, roles
-
-
-def read_index(path: str) -> Index:
-    """Read the parts of a SCIP index this benchmark needs, with no protobuf library.
-
-    @param path (str): the index.scip file.
-    @return (Index): the tool, its version, and each document's path, position encoding, and occurrences.
-    """
-    buf = Path(path).read_bytes()
-    index = Index()
-    for number, wire, value in _fields(buf, 0, len(buf)):
-        if wire != 2:
-            continue
-        if number == 1:
-            for meta_number, meta_wire, meta_value in _fields(buf, *value):
-                if meta_number == 2 and meta_wire == 2:
-                    for tool_number, tool_wire, tool_value in _fields(buf, *meta_value):
-                        if tool_number == 1 and tool_wire == 2:
-                            index.tool = _text(buf, tool_value)
-                        elif tool_number == 2 and tool_wire == 2:
-                            index.version = _text(buf, tool_value)
-        elif number == 2:
-            doc = Document(path="")
-            for doc_number, doc_wire, doc_value in _fields(buf, *value):
-                if doc_number == 1 and doc_wire == 2:
-                    doc.path = _text(buf, doc_value)
-                elif doc_number == 2 and doc_wire == 2:
-                    doc.occurrences.append(_occurrence(buf, doc_value))
-                elif doc_number == 6 and doc_wire == 0:
-                    doc.encoding = doc_value
-            index.documents.append(doc)
-    return index
-
-
-def constructed(symbol: str) -> str:
-    """Name the type a constructor symbol builds.
-
-    @param symbol (str): a SCIP symbol.
-    @return (str): the owning type's symbol for a constructor, else the symbol unchanged.
-    """
-    method = _METHOD.search(symbol)
-    if method is None:
-        return symbol
-    owner = symbol[: method.start()]
-    kind = _TYPE.search(owner)
-    name = method.group(1).strip("`")
-    if kind is not None and (name in CONSTRUCTORS or name == kind.group(1).strip("`")):
-        return owner
-    return symbol
-
-
-def symbol_name(symbol: str) -> str | None:
-    """The name a SCIP symbol's last descriptor declares.
-
-    @param symbol (str): a SCIP symbol.
-    @return (str | None): the name, unescaped, or None for a local symbol.
-    """
-    found = None if symbol.startswith("local ") else _LAST.search(symbol)
-    return found.group(1).strip("`").replace("``", "`") if found else None
 
 
 def pick(symbols: list[str], name: str) -> list[str] | None:

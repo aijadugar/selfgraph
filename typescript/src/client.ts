@@ -20,7 +20,7 @@ import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { log } from "./internal/log.js";
 import { cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { countMethods, telemetryOwners, usageReporter } from "./internal/telemetry.js";
-import { epochMicros, now } from "./internal/time.js";
+import { epochMicros, jsonIso, now } from "./internal/time.js";
 import {
   neighborsAttributes,
   pathAttributes,
@@ -54,6 +54,7 @@ import {
   type ExportFacts,
   ExtractionInstructions,
   ExtractionPrompts,
+  type Given,
   type GraphDiff,
   type JsonValue,
   type LintIssue,
@@ -153,26 +154,26 @@ import {
 } from "./validate.js";
 
 export interface CheckAnswerableOptions {
-  terms?: readonly string[] | null;
-  as_of?: DateTimeInput | null;
-  known_at?: DateTimeInput | null;
-  depth?: number;
+  terms?: readonly string[] | null | undefined;
+  as_of?: DateTimeInput | null | undefined;
+  known_at?: DateTimeInput | null | undefined;
+  depth?: number | undefined;
 }
 
 const LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the missing terms ask about";
 export interface DiffOptions {
-  entity?: string | null;
-  cursor?: string | null;
-  limit?: number | null;
+  entity?: string | null | undefined;
+  cursor?: string | null | undefined;
+  limit?: number | null | undefined;
 }
 
 const DIFF_KEYS = keysOf<DiffOptions>({ entity: true, cursor: true, limit: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
 
 export interface SuggestSchemaOptions {
-  extend?: boolean;
-  min_count?: number;
-  counts?: false;
+  extend?: boolean | undefined;
+  min_count?: number | undefined;
+  counts?: false | undefined;
 }
 
 export type SuggestSchemaCountsOptions = Omit<SuggestSchemaOptions, "counts"> & { counts: true };
@@ -180,41 +181,41 @@ export type SuggestSchemaCountsOptions = Omit<SuggestSchemaOptions, "counts"> & 
 const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true, counts: true });
 
 export interface DropNamespaceOptions {
-  dry_run?: boolean;
-  confirm?: string | null;
+  dry_run?: boolean | undefined;
+  confirm?: string | null | undefined;
 }
 
 const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
 
 export interface ImportSnapshotOptions {
-  replace?: boolean;
+  replace?: boolean | undefined;
 }
 
 export interface SelfGraphOptions {
-  telemetry?: boolean | null;
-  telemetry_url?: string | null;
-  llm?: LLMArg;
-  llm_tasks?: LLMTasks | null;
-  instructions?: ExtractionInstructions | null;
-  prompts?: ExtractionPrompts | null;
-  extractor?: Extractor | null;
-  namespace?: string;
-  schema?: Schema | ParsedSchema | null;
-  schema_mode?: SchemaMode;
-  resolver?: EntityResolver | ResolverMode | null;
-  contradiction?: ContradictionMode | null;
-  level?: Level;
-  max_tier?: Level;
-  extraction?: ExtractionTier | null;
-  seeds?: SeedTier | null;
-  embedder?: EmbedderArg | null;
-  rerank?: RerankTier | null;
-  reranker?: Reranker | null;
-  provider?: Provider | null;
-  cypher_timeout?: number;
-  cypher_max_rows?: number;
+  telemetry?: boolean | null | undefined;
+  telemetry_url?: string | null | undefined;
+  llm?: LLMArg | undefined;
+  llm_tasks?: LLMTasks | null | undefined;
+  instructions?: ExtractionInstructions | null | undefined;
+  prompts?: ExtractionPrompts | null | undefined;
+  extractor?: Extractor | null | undefined;
+  namespace?: string | undefined;
+  schema?: Schema | ParsedSchema | null | undefined;
+  schema_mode?: SchemaMode | undefined;
+  resolver?: EntityResolver | ResolverMode | null | undefined;
+  contradiction?: ContradictionMode | null | undefined;
+  level?: Level | undefined;
+  max_tier?: Level | undefined;
+  extraction?: ExtractionTier | null | undefined;
+  seeds?: SeedTier | null | undefined;
+  embedder?: EmbedderArg | null | undefined;
+  rerank?: RerankTier | null | undefined;
+  reranker?: Reranker | null | undefined;
+  provider?: Provider | null | undefined;
+  cypher_timeout?: number | undefined;
+  cypher_max_rows?: number | undefined;
   /** Mask private blocks and secrets in inserted text and evidence quotes before they are stored or sent to the LLM: true for the shared patterns (the default), false for none, or extra regular expressions. */
-  redact?: Redact;
+  redact?: Redact | undefined;
 }
 
 const OPTION_KEYS = keysOf<SelfGraphOptions>({
@@ -246,7 +247,7 @@ const CYPHER_KEYS = keysOf<CypherLimits>({ timeout: true, max_rows: true });
 
 /** An AbortSignal that stops a read: the read rejects with the signal's reason once it fires. */
 interface Abortable {
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -313,12 +314,6 @@ export class SelfGraph {
    *
    * @param store (GraphStore): the graph store.
    * @param options (SelfGraphOptions): the LLM, extraction instructions and prompts, a custom extractor, the namespace, an optional schema, the schema mode, the level that sets every capability's default tier, the max_tier cost cap, per-capability overrides (resolver, contradiction, extraction, seeds, rerank), an embedder for embedding seeds and reranking, and a reranker object that scores context records.
-   */
-  /**
-   * Configure a graph and its defaults for inserts and queries.
-   *
-   * @param store - Backend that holds the graph.
-   * @param options - Namespace, schema, and capability defaults for this graph.
    */
   constructor(store: GraphStore, options: SelfGraphOptions = {}) {
     checkOptions("SelfGraph", options, OPTION_KEYS);
@@ -494,24 +489,25 @@ export class SelfGraph {
   /**
    * Build a graph from SELFGRAPH_* environment variables.
    *
-   * @param overrides (Partial<GraphSettings>): settings that take precedence over the environment.
+   * @param overrides (Given<GraphSettings>): settings that take precedence over the environment.
    * @return (SelfGraph): the constructed graph.
    */
-  static fromEnv(overrides: Partial<GraphSettings> = {}): SelfGraph {
+  static fromEnv(overrides: Given<GraphSettings> = {}): SelfGraph {
     const settings = settingsFromEnv(overrides);
-    for (const [name, meant] of misspeltEnv(settings.llm_api_key_env)) log(misspeltEnvText(name, meant));
+    for (const [name, meant] of misspeltEnv(settings.llm_api_key_env, process.env, settings.auth_env ?? null))
+      log(misspeltEnvText(name, meant));
     return buildGraph(settings);
   }
 
   /**
    * Build a graph from store and LLM settings without importing a store class.
    *
-   * @param settings (Partial<GraphSettings>): store, uri, auth, database, namespace, llm_*, schema, and schema_mode settings.
+   * @param settings (Given<GraphSettings>): store, uri, auth, database, namespace, llm_*, schema, and schema_mode settings.
    * @return (SelfGraph): the constructed graph.
    */
-  static connect(settings: Partial<GraphSettings> = {}): SelfGraph {
+  static connect(settings: Given<GraphSettings> = {}): SelfGraph {
     checkOptions("connect", settings, SETTING_KEYS);
-    return buildGraph({ ...DEFAULT_SETTINGS, ...settings });
+    return buildGraph(settingsFromEnv(settings, {}));
   }
 
   /**
@@ -631,11 +627,16 @@ export class SelfGraph {
    * List the history stored in the known-time window (since, until], defaulting until to now.
    *
    * @param since (DateTimeInput): exclusive lower bound, with no offset read as UTC.
-   * @param until (DateTimeInput | null): inclusive upper bound, or now.
+   * @param until (DateTimeInput | DiffOptions | null): inclusive upper bound, or now; the options may come here instead.
    * @param options (DiffOptions): entity, to keep only the changes that involve this entity id; limit, the most changes in one page (1 to 1000) in timeline order; cursor, the next_cursor of a previous page of the same window and entity, whose until applies when until is null, and whose since and until replace a relative since or until so every page keeps one window.
    * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added, revised, and retired; decisions created and updated; merges and unmerges; source versions added; entities and relations deleted; next_cursor when a later page holds more.
    */
-  async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
+  async diff(
+    since: DateTimeInput,
+    until?: DateTimeInput | DiffOptions | null,
+    options: DiffOptions = {},
+  ): Promise<GraphDiff> {
+    if (isPlainObject(until)) [until, options] = [null, { ...until, ...options }];
     checkOptions("diff", options, DIFF_KEYS);
     const at = now();
     const start = parseTime(since, "since", at);
@@ -646,6 +647,9 @@ export class SelfGraph {
     const cursor = decodeDiffCursor(options.cursor, isRelativeTime(since) ? null : start, given, eid);
     const from = cursor?.since ?? start;
     const end = cursor?.until ?? given ?? at;
+    if (epochMicros(end) < epochMicros(from) && until == null && cursor === null) {
+      throw new ValidationError(`since ${jsonIso(from)} is in the future; pass a time before now`, { field: "since" });
+    }
     if (epochMicros(end) < epochMicros(from)) throw new ValidationError("until must be at or after since");
     const result = await this.graph.read((runner, ns) => graphDiff(runner, ns, from, end));
     if (eid !== null) aboutEntity(result, eid);
@@ -664,7 +668,7 @@ export class SelfGraph {
     return traced(
       "selfgraph.retrieve",
       { "selfgraph.namespace": this.graph.namespace },
-      () => abortable(options, (rest) => this.graph.tracked(() => retrieve(this.graph, query, rest), true)),
+      () => abortable(options ?? {}, (rest) => this.graph.tracked(() => retrieve(this.graph, query, rest), true)),
       retrieveAttributes,
     );
   }
@@ -746,7 +750,7 @@ export class SelfGraph {
     return traced(
       "selfgraph.search",
       { "selfgraph.namespace": this.graph.namespace },
-      () => abortable(options, (rest) => this.graph.tracked(() => search(this.graph, query, rest), true)),
+      () => abortable(options ?? {}, (rest) => this.graph.tracked(() => search(this.graph, query, rest), true)),
       searchAttributes,
     );
   }
@@ -761,7 +765,7 @@ export class SelfGraph {
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
-    const run = () => this.graph.tracked(() => listNeighbors(this.graph, entityId, options), true);
+    const run = () => this.graph.tracked(() => listNeighbors(this.graph, entityId, options ?? {}), true);
     return traced("selfgraph.neighbors", { "selfgraph.namespace": this.graph.namespace }, run, neighborsAttributes);
   }
 

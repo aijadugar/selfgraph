@@ -3,6 +3,7 @@ import type { Driver, Session, Transaction } from "neo4j-driver";
 import { errorMessage, escapeControls, maskUri, SelfGraphError, StoreError, TransientError } from "../errors.js";
 import { contentHash } from "../ids.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
+import { log } from "../internal/log.js";
 import { utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_EDGE_KEY, LABELS } from "../labels.js";
@@ -152,8 +153,8 @@ export function uniqueLabels(rows: Record<string, unknown>[]): Set<string> {
 }
 
 export interface CypherStoreOptions extends BoltStoreOptions {
-  read_only?: boolean;
-  read_timeout?: number | null;
+  read_only?: boolean | undefined;
+  read_timeout?: number | null | undefined;
 }
 
 class CypherWriter extends CypherPrimitives {
@@ -316,6 +317,27 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     }
   }
 
+  /**
+   * The name and version the server reports, such as Neo4j/5.26.0.
+   *
+   * @return (Promise<string>): the server agent.
+   */
+  async _serverVersion(): Promise<string> {
+    const uri = this.uri.getSecretValue();
+    const session = this.session();
+    let stalled = false;
+    try {
+      const { summary } = await within(session.run("RETURN 1").then(), this.deadline(null), maskUri(uri), () => {
+        stalled = true;
+      });
+      return String(summary.server.agent);
+    } catch (exc) {
+      throw exc instanceof SelfGraphError ? exc : translateCypherError(exc, uri, this.database);
+    } finally {
+      await settle(session.close(), stalled);
+    }
+  }
+
   override async runCypher(
     query: string,
     params?: Record<string, JsonValue> | null,
@@ -363,6 +385,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
         if (attempt < INIT_ATTEMPTS - 1) await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
       }
     }
+    log("skipping constraint setup: the store is busy with another client", "debug");
     return null;
   }
 

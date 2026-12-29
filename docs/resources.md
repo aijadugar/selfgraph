@@ -29,6 +29,16 @@ await graph.relations.update_many([{"id": r.id, "set_properties": {"title": "Cha
 await graph.relations.delete_many([r.id, other.id])   # one DeleteResult for the batch
 ```
 
+```typescript
+const [r, other] = (await graph.relations.list({ from_entity: "person:jane" })).items;
+await graph.entities.updateMany([
+  { id: "company:acme", name: "Acme Inc" },
+  { id: "person:jane", aliases: ["JD"] },
+]);
+await graph.relations.updateMany([{ id: r!.id, set_properties: { title: "Chair" } }]);
+await graph.relations.deleteMany([r!.id, other!.id]); // one DeleteResult for the batch
+```
+
 `update_many` reads every id and checks every update before it writes, so a
 missing record or a bad field writes nothing, and each id may appear once.
 `delete_many` skips ids that are not stored. On the auto-commit backends
@@ -83,11 +93,24 @@ await graph.entities.update("company:acme", name="Acme Inc")
 await graph.entities.delete("company:acme")
 ```
 
+```typescript
+import { entityId } from "@hydradb/selfgraph";
+
+entityId("Company", "Acme, Inc."); // 'company:acme'
+
+const acme = await graph.entities.create("Acme", "Company");
+const jane = await graph.entities.create("Jane Doe", "Person", { aliases: ["Jane"], properties: { role: "CEO" } });
+await graph.entities.get("company:acme");
+await graph.entities.evidence("company:acme", { limit: 50 }); // Page of Evidence
+await graph.entities.update("company:acme", { name: "Acme Inc" });
+await graph.entities.delete("company:acme");
+```
+
 A delete leaves a tombstone for the entity and for each relation it takes with
 it, and `relations.delete` one for the relation, so
-[`diff`](retrieval.md#changes-between-known-times) lists them as deleted.
+[`diff`](diffs.md) lists them as deleted.
 To erase every row of a namespace, tombstones included, use
-[`drop_namespace`](retrieval.md#dropping-a-namespace).
+[`drop_namespace`](exports.md#dropping-a-namespace).
 
 `entities.list(name=...)` is an exact, case-sensitive match on the current name.
 To find an entity from a variant, use `entities.get(entity_id(type, name))`. The
@@ -119,6 +142,9 @@ finds `person:jane`. Relation ids are matched exactly.
 When setting an id by hand, `{"id": "person:jane", "name": "Jane"}` derives
 `type="person"` from its prefix. If you also supply `type`, the agreement check
 still applies. An id without a non-empty prefix and slug is rejected.
+
+Ids are scoped to the namespace: the same id in two namespaces names two
+separate objects, each with its own versions and history.
 
 A derived entity id slugs both the type and name:
 
@@ -321,6 +347,11 @@ moved = await graph.entities.retype("person:paris", "City")
 await graph.entities.retype(moved.entity.id, moved.old_type)
 ```
 
+```typescript
+const moved = await graph.entities.retype("person:paris", "City");
+await graph.entities.retype(moved.entity.id, moved.old_type);
+```
+
 Deleting an entity removes its relations, preferences, evidence, merge records,
 and any decision trace that references it. Two exceptions:
 
@@ -394,6 +425,13 @@ await graph.relations.versions(rel.id)        # newest first
 await graph.relations.evidence(rel.id)        # Page of EvidenceRecord, all versions
 ```
 
+```typescript
+const rel = await graph.relations.create("person:jane", "WORKS_AT", "company:acme", { properties: { title: "CEO" } });
+await graph.relations.update(rel.id, { set_properties: { title: "Chair" } });
+await graph.relations.versions(rel.id); // newest first
+await graph.relations.evidence(rel.id); // Page of Evidence, all versions
+```
+
 - `create` asserts the fact now, with exactly the given properties. Both
   endpoints must exist, unless `placeholders=True` (TypeScript
   `{ placeholders: true }`), which stores a
@@ -453,6 +491,14 @@ fixed.relation   # the corrected version
 fixed.changed    # ids whose validity changed, such as the Acme relation
 ```
 
+```typescript
+// Ann's move to Globex was recorded as 2022, but she joined in 2025
+const globex = await graph.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2022-01-01" });
+const fixed = await graph.relations.correct(globex.id, { event_time: "2025-01-01" });
+fixed.relation; // the corrected version
+fixed.changed; // ids whose validity changed, such as the Acme relation
+```
+
 - It corrects the current version, or the one `revision=` names. A retired
   relation fails with `relation_invalidated`, as `update` does. A T at or
   after the next revision's start, or the version's own end, fails with
@@ -497,6 +543,15 @@ ended.invalidated_at   # 2004-03-01, with no invalidated_by
 ended.invalidated_reason   # "ended"
 ```
 
+```typescript
+const seat = await graph.relations.create("person:ann", "BOARD_MEMBER_OF", "org:acme", { event_time: "2001-03-01" });
+const ended = await graph.relations.end(seat.id, {
+  at: "2004-03-01",
+  evidence: [{ source_id: "doc:filing", quote: "Ann resigned from the board" }],
+});
+ended.invalidated_at; // 2004-03-01, with no invalidated_by
+```
+
 - `evidence` takes the same records as `update`, such as the quote saying it
   ended. They are added to the relation's evidence, listed by
   `relations.evidence(id)`, and counted in the ended version's `source_count`.
@@ -537,6 +592,20 @@ await graph.preferences.update(pref.id, clear=["strength", "about_entity"])
 await graph.preferences.versions(pref.id)   # every version, newest first
 async for item in graph.preferences.iterate("person:jane", key="database", stance="disinterest"):
     print(item.id)
+```
+
+```typescript
+const pref = await graph.preferences.create("person:jane", "database", "company:acme", {
+  stance: "preference",
+  strength: 0.9,
+});
+await graph.preferences.list("person:jane"); // one subject; no argument lists every subject
+await graph.preferences.update(pref.id, { strength: 0.5 });
+await graph.preferences.update(pref.id, { clear: ["strength", "about_entity"] });
+await graph.preferences.versions(pref.id); // every version, newest first
+for await (const item of graph.preferences.iterate("person:jane", { key: "database", stance: "disinterest" })) {
+  console.log(item.id);
+}
 ```
 
 `list` and `iterate` take the same filters: `key` and `stance` (`preference` or
@@ -608,6 +677,15 @@ await graph.decisions.create(
 )
 ```
 
+```typescript
+const step = await graph.relations.create("person:jane", "COMPARED", "company:acme");
+await graph.decisions.create("Picked the backend", {
+  steps: [step.id],
+  rationale: "best temporal support",
+  outcome_entity: "company:acme",
+});
+```
+
 - In Python every field after `title` is keyword-only.
 - `steps` defaults to `[]`. Each is the id of an existing relation, possibly
   retired. They are kept in order and not checked to form a path.
@@ -631,7 +709,7 @@ await graph.decisions.create(
   missing field or an empty `steps` or `alternative_entities` keeps the stored
   value, and a given one replaces it, except over MCP in the
   [`core` profile](mcp.md#argument-rules), and in an
-  [export](retrieval.md#export-as-facts) older than the stored decision. A new decision without a `status` is
+  [export](exports.md#export-as-facts) older than the stored decision. A new decision without a `status` is
   `"completed"`, and so is one without a `status` that was `reversed` only
   because its [source stopped stating it](inserting.md#replacing-a-source).
   `DecisionTraceInput.status` is therefore `None` until the insert fills it. To clear a field, use `decisions.update(clear=[...])`.
@@ -665,6 +743,22 @@ print(plan.erased, plan.passages)
 await graph.sources.erase("crm-export-2024")
 ```
 
+```typescript
+const page = await graph.sources.list({ limit: 50 });
+const crm = await graph.sources.get("crm-export-2024");
+console.log(crm?.source_version, crm?.entities, crm?.relations);
+
+const check = await graph.sources.checkQuotes("crm-export-2024", "Ann now advises Globex.");
+for (const drift of check.drifted) console.log(drift.relation_id, drift.status, drift.evidence.quote);
+
+const result = await graph.sources.retire("crm-export-2024");
+console.log(result.source_diff.retired, result.warnings);
+
+const plan = await graph.sources.erase("crm-export-2024", { dry_run: true });
+console.log(plan.erased, plan.passages);
+await graph.sources.erase("crm-export-2024");
+```
+
 - A `SourceInfo` holds the source node `id`, the `source_id`, its
   `source_version` (the newest current version, `None` once retired), every
   version oldest first in `versions`, `created_at` of its first version,
@@ -693,7 +787,8 @@ await graph.sources.erase("crm-export-2024")
 - `retire` does what `insert.sync` does for a removed file (see
   [Replacing a source](inserting.md#replacing-a-source)): a relation or
   preference only this source states is retired, a decision is marked reversed,
-  and shared facts drop it from `source_count` and lose the property values only it stated. Nothing is deleted, so `as_of`
+  and shared facts drop it from `source_count` and lose the property values only it stated.
+  Entities lose the aliases only it added. No fact is deleted, so `as_of`
   before `at` still reads them. `at` defaults to now and may not be in the
   future. The result's `source_diff.retired` lists the retired relations and
   `warnings` carries one `fact_retired_by_source` per retired fact. Retiring a
@@ -746,6 +841,13 @@ next_page = await graph.entities.list(type="Company", cursor=page.next_cursor)
 
 async for entity in graph.entities.iterate(type="Company"):
     print(entity.name)
+```
+
+```typescript
+const page = await graph.entities.list({ type: "Company", limit: 50 });
+const nextPage = await graph.entities.list({ type: "Company", cursor: page.next_cursor });
+
+for await (const entity of graph.entities.iterate({ type: "Company" })) console.log(entity.name);
 ```
 
 `list` returns one `Page`. Pass its `next_cursor` to read the next. `iterate`

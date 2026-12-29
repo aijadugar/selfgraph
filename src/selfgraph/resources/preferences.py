@@ -8,6 +8,7 @@ from typing_extensions import Unpack
 
 from .. import _ops
 from .._execution import _store_call
+from .._tracing import trace_methods
 from ..errors import NotFoundError
 from ..ids import _canonical_id, preference_key
 from ..models import (
@@ -240,3 +241,6 @@ class Preferences(Resource):
         _ops._validate_own_id("preference", id)
         counts: dict[str, Any] = dict(await self._c._write(_ops.delete_preference, id))
         return DeleteResult(**counts)
+
+
+trace_methods(Preferences, ("create", "list", "update", "delete"))

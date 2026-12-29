@@ -10,6 +10,7 @@ import {
   escapeControls,
   missingStore,
   StoreError,
+  selfgraphCommand,
   TransientError,
 } from "../errors.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
@@ -79,25 +80,25 @@ interface FalkorConnection {
 }
 
 export interface FalkorDBSocketOptions {
-  host?: string;
-  port?: number;
-  tls?: boolean;
-  connectTimeout?: number;
+  host?: string | undefined;
+  port?: number | undefined;
+  tls?: boolean | undefined;
+  connectTimeout?: number | undefined;
   [option: string]: unknown;
 }
 
 export interface FalkorDBStoreOptions {
-  graph?: string;
-  read_only?: boolean;
-  read_timeout?: number | null;
-  username?: string;
-  password?: string;
-  socket?: FalkorDBSocketOptions;
-  name?: string;
-  pingInterval?: number;
-  disableClientInfo?: boolean;
-  clientInfoTag?: string;
-  retryWritesOnConnectionLoss?: boolean;
+  graph?: string | undefined;
+  read_only?: boolean | undefined;
+  read_timeout?: number | null | undefined;
+  username?: string | undefined;
+  password?: string | undefined;
+  socket?: FalkorDBSocketOptions | undefined;
+  name?: string | undefined;
+  pingInterval?: number | undefined;
+  disableClientInfo?: boolean | undefined;
+  clientInfoTag?: string | undefined;
+  retryWritesOnConnectionLoss?: boolean | undefined;
 }
 
 const OPTION_KEYS = keysOf<FalkorDBStoreOptions>({
@@ -163,7 +164,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   private readonly connection = new Lazy<FalkorConnection>(async () => {
     const mod = await loadOptional<{ FalkorDB?: typeof FalkorDB; default?: { FalkorDB?: typeof FalkorDB } }>(
       "falkordb",
-      "the 'falkordb' package is required for FalkorDBStore; npm install falkordb, or rerun selfgraph install",
+      `the 'falkordb' package is required for FalkorDBStore; npm install falkordb, or rerun ${selfgraphCommand()} install`,
       StoreError,
     );
     const Client = (mod.FalkorDB ?? mod.default?.FalkorDB ?? mod.default) as typeof FalkorDB;

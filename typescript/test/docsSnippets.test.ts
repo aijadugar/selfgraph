@@ -13,7 +13,7 @@ const DOC_DIRS: Array<[string, boolean]> = [
 const BLOCK = /^( *)```(?:ts|typescript|javascript)\n(.*?)^\1```/gms;
 const PRELUDE = 'import type { SelfGraph as DocsGraph } from "@hydradb/selfgraph";\nexport {};\n';
 const GRAPH = "declare const graph: DocsGraph;\n";
-const NAME_CODES = new Set([2304, 2305, 2552, 2724, 2339, 2551]);
+const NAME_CODES = new Set([2304, 2305, 2552, 2724, 2339, 2551, 18004]);
 const MISSING_MODULE = 2307;
 
 /**

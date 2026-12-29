@@ -157,9 +157,9 @@ def test_duplicate_entities_follows_schema_type_compatibility_and_feeds_merge():
 @pytest.mark.parametrize(
     "kwargs, field",
     [
-        ({"threshold": 0}, None),
-        ({"threshold": 1.5}, None),
-        ({"threshold": True}, None),
+        ({"threshold": 0}, "threshold"),
+        ({"threshold": 1.5}, "threshold"),
+        ({"threshold": True}, "threshold"),
         ({"limit": 0}, "limit"),
         ({"max_comparisons": 0}, "max_comparisons"),
         ({"max_comparisons": 1.5}, "max_comparisons"),

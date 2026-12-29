@@ -67,14 +67,12 @@ export function checkGeneratedProperties(
 ): JsonObject {
   requireJsonMapping("properties", properties);
   const checked = properties ?? {};
-  const problems = checkProperties(kind, ref, checked, specs).map((warning) => warning.message);
-  if (closed) {
-    const declared = new Set(specs.map((spec) => spec.name));
-    for (const key of Object.keys(checked)) {
-      if (!declared.has(key)) problems.push(`${kind} ${ref} has undeclared property ${pyRepr(key)}`);
-    }
-  }
-  if (problems.length) throw new ValidationError(problems.join("; "), { code: "schema_violation" });
+  const warnings = checkProperties(kind, ref, checked, specs, closed);
+  if (warnings.length)
+    throw new ValidationError(warnings.map((warning) => warning.message).join("; "), {
+      code: "schema_violation",
+      violations: warnings,
+    });
   return checked;
 }
 

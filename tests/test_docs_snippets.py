@@ -25,10 +25,15 @@ QUICKSTART_CONTEXT = [
     "GRAPH | Jane Doe [Person]",
 ]
 EXPECTED = {
-    "README.md#facts-that-change": ["company:globex", "company:acme"],
-    "README.md#quickstart": QUICKSTART_CONTEXT,
+    "README.md#quickstart": [
+        "SOURCE | Jane Doe works at Acme.",
+        "GRAPH | Jane Doe -[RELATED_TO]-> Acme",
+        "GRAPH | Acme [Thing]",
+        "GRAPH | Jane Doe [Thing]",
+    ],
     "docs/inserting.md#client-protocol-models": ["person:ann"],
     "docs/quickstart.md#quickstart": ["Jane Doe Person", "Acme", *QUICKSTART_CONTEXT],
+    "docs/schema.md#facts-that-change": ["company:globex", "company:acme"],
     "docs/retrieval.md#raw-cypher": ["[{'n': 1}]"],
 }
 

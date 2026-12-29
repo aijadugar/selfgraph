@@ -277,11 +277,23 @@ def check_snapshot(rows: object) -> list[dict[str, Any]]:
     if not isinstance(rows, list | tuple):
         raise ValidationError(f"snapshot must be a list of rows, got {type_name(rows)}", field="snapshot")
     rows = [row.model_dump() if isinstance(row, BaseModel) else row for row in rows]
-    head = rows[0] if rows and isinstance(rows[0], dict) else {}
-    version = head.get("version")
-    if head.get("kind") != "snapshot" or isinstance(version, bool) or version != SNAPSHOT_VERSION:
+    if not rows:
         raise ValidationError(
-            f"snapshot row 0 must be a header with kind 'snapshot' and version {SNAPSHOT_VERSION}", field="snapshot"
+            f"snapshot is empty; it starts with a header row with kind 'snapshot' and version {SNAPSHOT_VERSION}",
+            field="snapshot",
+        )
+    head = rows[0] if isinstance(rows[0], dict) else {}
+    version = head.get("version")
+    if head.get("kind") != "snapshot":
+        raise ValidationError(
+            f"snapshot row 0 is not a header; a snapshot starts with a row with kind 'snapshot' and version "
+            f"{SNAPSHOT_VERSION}",
+            field="snapshot",
+        )
+    if isinstance(version, bool) or version != SNAPSHOT_VERSION:
+        raise ValidationError(
+            f"snapshot version {version!r} is not supported; this release reads version {SNAPSHOT_VERSION}",
+            field="snapshot",
         )
     _check_end(rows)
     for i, row in enumerate(rows[1:-1], 1):

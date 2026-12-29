@@ -12,29 +12,25 @@ from selfgraph.cli import build_parser, main
 from selfgraph.extraction.extractor import _lenient_event_time
 
 AT = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
-REJECTED = [
-    "0d",
-    "00m",
-    "-1d",
-    "+1d",
-    "7 d",
-    " 7d",
-    "7d ",
-    "7D",
-    "7M",
-    "7mo",
-    "1y",
-    "1.5d",
-    "7",
-    "d",
-    "7d\n",
-    "٧d",
-    "202",
-    "2021Z",
-    "2021-06T09",
-    "2021-13",
-    "0000",
-]
+REL = "is not a relative time, which is a positive whole number of m (minutes), h (hours), d (days), or w (weeks) before now, such as 7d"
+REJECTED = [" 7d", "7d ", "1.5d", "7", "d", "7d\n", "\u0667d", "202", "2021Z", "2021-06T09", "2021-13", "soon"]
+NAMED = {
+    "0d": "is not a relative time",
+    "00m": "is not a relative time",
+    "-1d": "is not a relative time",
+    "+1d": "is not a relative time",
+    "7 d": "is not a relative time",
+    "7D": "is not a relative time",
+    "7M": "is not a relative time",
+    "7mo": "is not a relative time",
+    "1y": "is not a relative time",
+    "now": "is not a relative time",
+    "0000": "has a year out of range; years run from 0001 to 9999",
+    "10000-01-01": "has a year out of range; years run from 0001 to 9999",
+    "2024-02-30": "names a day that does not exist; month 02 of 2024 has 29 days",
+    "2023-02-29": "names a day that does not exist; month 02 of 2023 has 28 days",
+    "1700000000": "looks like a Unix timestamp, which is not read",
+}
 
 
 def stepping_clock(monkeypatch):
@@ -76,6 +72,13 @@ def test_other_forms_stay_invalid_and_name_the_relative_form(text):
     assert str(exc.value) == (
         f"invalid since: {text!r} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)"
     )
+
+
+@pytest.mark.parametrize(("text", "reason"), NAMED.items())
+def test_bad_times_name_what_is_wrong(text, reason):
+    with pytest.raises(ValidationError) as exc:
+        parse_time(text, "since", AT)
+    assert (exc.value.field, str(exc.value).startswith(f"invalid since: {text!r} {reason}")) == ("since", True)
 
 
 def test_a_date_a_year_or_a_month_reads_as_midnight_utc_at_its_start():
@@ -172,8 +175,8 @@ def test_cli_time_flags_take_relative_times_and_say_so(capsys):
     assert cli(g, ["retrieve", "Ann", "--as-of", "1d"], capsys)["subgraph"]["relations"][0]["id"] == rel["id"]
     assert main(["--store", "kuzu", "--uri", ":memory:", "diff", "--since", "7D"]) == 2
     err = capsys.readouterr().err
-    assert err.startswith("error[invalid_argument]: invalid since: '7D' is not an ISO 8601 date or time")
-    assert "or a relative time (e.g. 7d)" in err and "field: since" in err
+    assert err.startswith(f"error[invalid_argument]: invalid since: '7D' {REL}")
+    assert "field: since" in err
     diff_help = build_parser()._subparsers._group_actions[0].choices["diff"].format_help()
     assert "relative such as 7d" in " ".join(diff_help.split())
 
@@ -189,5 +192,5 @@ def test_mcp_time_arguments_take_relative_times():
         ] == [rel["id"]]
         with pytest.raises(Exception, match="Entity 'person:ann' does not exist"):
             run(srv.neighbors("person:ann", known_at="1d"))
-        with pytest.raises(ValidationError, match="^invalid as_of: '7D' .* or a relative time \\(e.g. 7d\\)$"):
+        with pytest.raises(ValidationError, match="^invalid as_of: '7D' is not a relative time, .* such as 7d$"):
             run(srv.retrieve("Ann", as_of="7D"))

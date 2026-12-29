@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
-import math
 import os
 import pathlib
 import random
@@ -13,18 +13,26 @@ import time
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from functools import partial
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
-from .._serde import L_ENTITY
-from ..errors import StoreError, TransientError, mask_uri, split_scheme, stored_data_error
+from .._serde import L_CHUNK, L_ENTITY, L_SOURCE_VERSION, R_HAS_CHUNK
+from ..errors import (
+    StoreError,
+    TransientError,
+    ValidationError,
+    mask_uri,
+    missing_store,
+    split_scheme,
+    stored_data_error,
+)
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
 from ..protocols import StorePlan
-from ..retrieval import answer_keys, holds_spelling
-from ._cypher import AutoCommitStore, entity_keys, require_keys
-from ._docrows import docs, edge_row, first_doc, merged_current_edge
+from ..retrieval import PassageIndex, PassageRow, answer_keys, holds_spelling, passage_words
+from ._cypher import AutoCommitStore, check_busy_timeout, entity_keys, require_keys
+from ._docrows import docs, edge_row, first_doc, merged_current_edge, parse_doc
 from ._plans import render_plan
 
 _T = TypeVar("_T")
@@ -85,6 +93,50 @@ _TERM_NAMES = frozenset(
         "entity_terms_v5_delete",
     }
 )
+_WORD_DIRTY = (
+    "INSERT INTO passage_chunks_v1_dirty(ns, id) SELECT {0}.ns, {0}.{1} WHERE NOT EXISTS "
+    "(SELECT 1 FROM passage_chunks_v1_dirty WHERE ns = {0}.ns AND id = {0}.{1});"
+)
+_WORDS_WAIT = "SELECT count(*) AS n FROM passage_chunks_v1_dirty WHERE ns = ?"
+_WORD_DROP = (
+    "DELETE FROM passage_words_v1 WHERE (word, chunk) IN (SELECT w.value, o.chunk FROM passage_orders_v1 o, "
+    "json_each(o.words) w WHERE o.chunk IN (SELECT no FROM passage_chunks_v1 WHERE {0}))",
+    "DELETE FROM passage_orders_v1 WHERE chunk IN (SELECT no FROM passage_chunks_v1 WHERE {0})",
+    "DELETE FROM passage_chunks_v1 WHERE {0}",
+    "DELETE FROM passage_chunks_v1_dirty WHERE {0}",
+)
+_LIVE_VERSION = f"label = '{L_SOURCE_VERSION}' AND json_extract(doc, '$.replaced_at') IS NULL"
+_WORDS = (
+    f"CREATE INDEX passage_versions_v1 ON nodes(ns, id) WHERE {_LIVE_VERSION}",
+    "CREATE TABLE passage_chunks_v1(no INTEGER PRIMARY KEY, ns TEXT NOT NULL, id TEXT NOT NULL, version TEXT, "
+    "identity BLOB NOT NULL, quoted BLOB NOT NULL, body BLOB NOT NULL, length INTEGER NOT NULL, UNIQUE(ns, id))",
+    "CREATE TABLE passage_salt_v1(salt BLOB NOT NULL)",
+    "INSERT INTO passage_salt_v1 VALUES (randomblob(16))",
+    "CREATE TABLE passage_words_v1(word INTEGER NOT NULL, chunk INTEGER NOT NULL, n INTEGER NOT NULL, "
+    "first INTEGER NOT NULL, PRIMARY KEY(word, chunk)) WITHOUT ROWID",
+    "CREATE TABLE passage_orders_v1(chunk INTEGER PRIMARY KEY, words TEXT NOT NULL, stems BLOB NOT NULL)",
+    "CREATE TABLE passage_chunks_v1_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    f"CREATE TRIGGER passage_chunks_v1_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_CHUNK}' "
+    f"BEGIN {_WORD_DIRTY.format('NEW', 'id')} END",
+    f"CREATE TRIGGER passage_chunks_v1_update AFTER UPDATE ON nodes WHEN '{L_CHUNK}' IN (OLD.label, NEW.label) AND "
+    "(OLD.ns, OLD.id, OLD.label, OLD.doc) <> (NEW.ns, NEW.id, NEW.label, NEW.doc) "
+    f"BEGIN {_WORD_DIRTY.format('OLD', 'id')} {_WORD_DIRTY.format('NEW', 'id')} END",
+    f"CREATE TRIGGER passage_chunks_v1_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_CHUNK}' "
+    f"BEGIN {'; '.join(_WORD_DROP).format('ns = OLD.ns AND id = OLD.id')}; END",
+    f"CREATE TRIGGER passage_chunks_v1_link AFTER INSERT ON edges WHEN NEW.etype = '{R_HAS_CHUNK}' "
+    f"BEGIN {_WORD_DIRTY.format('NEW', 'to_id')} END",
+    f"CREATE TRIGGER passage_chunks_v1_unlink AFTER DELETE ON edges WHEN OLD.etype = '{R_HAS_CHUNK}' "
+    f"BEGIN {_WORD_DIRTY.format('OLD', 'to_id')} END",
+    "CREATE TRIGGER passage_chunks_v1_relink AFTER UPDATE OF ns, etype, from_id, to_id ON edges "
+    f"WHEN '{R_HAS_CHUNK}' IN (OLD.etype, NEW.etype) "
+    f"BEGIN {_WORD_DIRTY.format('OLD', 'to_id')} {_WORD_DIRTY.format('NEW', 'to_id')} END",
+    f"INSERT INTO passage_chunks_v1_dirty(ns, id) SELECT ns, id FROM nodes WHERE label = '{L_CHUNK}'",
+)
+_WORD_DROPS = tuple(
+    f"DROP {kind} IF EXISTS {name}"
+    for kind, name in re.findall(r"CREATE (TABLE|INDEX|TRIGGER) (\w+)", " ".join(_WORDS))
+)
+_WORD_NAMES = frozenset(re.findall(r"CREATE (?:TABLE|INDEX|TRIGGER) (\w+)", " ".join(_WORDS)))
 _KEYS_OF = (
     "SELECT DISTINCT {} j.key AS key FROM ({}) s LEFT JOIN json_each(CASE WHEN s.p <> '{{}}' AND json_valid(s.p) "
     "AND json_type(s.p) = 'object' THEN s.p ELSE '{{}}' END) j ON 1"
@@ -226,6 +278,19 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     return conn
 
 
+def holds_nodes(path: str) -> bool:
+    """Whether a SQLite file holds a graph; one that cannot be read counts as holding one.
+
+    @param path (str): the existing file.
+    @return (bool): False when it has no nodes table or no node.
+    """
+    try:
+        with closing(sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=rw", uri=True)) as conn:
+            return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM nodes)").fetchone()[0])
+    except sqlite3.Error as exc:
+        return "no such table" not in str(exc)
+
+
 def _order(alias: str, column: str, order_by: str) -> str:
     """The ORDER BY term for an id column or a document property, nulls last as Cypher sorts them.
 
@@ -256,40 +321,22 @@ class SQLiteStore(AutoCommitStore):
             0 waits not at all.
         @return (None): nothing.
         """
-        given = busy_timeout
-        if isinstance(busy_timeout, bool) or not isinstance(busy_timeout, int | float):
-            raise StoreError(
-                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
-                code="invalid_setting",
-                field="busy_timeout",
-            )
-        try:
-            busy_timeout = float(busy_timeout)
-        except OverflowError:
-            raise StoreError(
-                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
-                code="invalid_setting",
-                field="busy_timeout",
-            ) from None
-        if not math.isfinite(busy_timeout) or busy_timeout < 0:
-            raise StoreError(
-                f"busy_timeout must be a non-negative number of seconds, got {given!r}",
-                code="invalid_setting",
-                field="busy_timeout",
-            )
-        self.busy_timeout = busy_timeout
+        self.busy_timeout = check_busy_timeout(busy_timeout)
         if split_scheme(path)[0]:
             raise StoreError(
                 f"SQLiteStore takes a local path, not the server URI {mask_uri(path)!r}; pass a file path for SQLite",
                 code="invalid_setting",
                 field="uri",
             )
+        if "\x00" in path:
+            raise ValidationError("path cannot hold a NUL character", field="uri")
         path = os.path.expanduser(path) or ":memory:"
         self._read_only = read_only and path != ":memory:"
         self.path = path if path == ":memory:" else os.path.abspath(path)
         self._indexed: frozenset[str] = frozenset()
         self._keyed = False
         self._termed = False
+        self._worded = False
         self._vocabulary: tuple[tuple[str, int, int], tuple[list[dict], list[dict]]] | None = None
         self._pool()
         _LIVE.add(self)
@@ -300,6 +347,8 @@ class SQLiteStore(AutoCommitStore):
         @return (ThreadPoolExecutor): the worker.
         """
         if self._worker is None:
+            if self._conn is None and self._read_only and not os.path.exists(self.path):
+                raise missing_store(f"no store exists at {self.path!r}", "uri")
             worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-sqlite")
             try:
                 if self._conn is None:
@@ -466,7 +515,7 @@ class SQLiteStore(AutoCommitStore):
         @return (set[str]): the table and index names, read without the write lock when none is missing.
         """
         names = self._schema_names()
-        if names >= _SCHEMA_NAMES | _TERM_NAMES:
+        if names >= _SCHEMA_NAMES | _TERM_NAMES | _WORD_NAMES:
             return names
         with self._atomic():
             for stmt in _SCHEMA:
@@ -486,6 +535,13 @@ class SQLiteStore(AutoCommitStore):
             if _TERM_NAMES - self._schema_names():
                 try:
                     self._create_terms()
+                except StoreError as exc:
+                    if exc.code != "read_only_store":
+                        raise
+            if _WORD_NAMES - self._schema_names():
+                try:
+                    for stmt in (*_WORD_DROPS, *_WORDS):
+                        self._execute(stmt)
                 except StoreError as exc:
                     if exc.code != "read_only_store":
                         raise
@@ -513,6 +569,7 @@ class SQLiteStore(AutoCommitStore):
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
         self._keyed = "nodes_drop_keys" in names
         self._termed = names >= _TERM_NAMES
+        self._worded = names >= _WORD_NAMES
 
     def _create_terms(self) -> None:
         """Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities."""
@@ -579,6 +636,180 @@ class SQLiteStore(AutoCommitStore):
                 return False
             raise
         return True
+
+    def _drop_words(self, ns: str, ids: list[str]) -> None:
+        """Take some chunks and their words out of the word index and its table of changed chunks.
+
+        @param ns (str): namespace.
+        @param ids (list[str]): chunk ids, at most one batch.
+        @return (None): nothing.
+        """
+        for stmt in _WORD_DROP:
+            self._execute(stmt.format(f"ns = ? AND id IN ({_marks(ids)})"), [ns, *ids])
+
+    def _word_keys(self, words: Iterable[str]) -> dict[str, int]:
+        """Number word stems for the word index, so the file never holds a readable word there.
+
+        @param words (Iterable[str]): the word stems.
+        @return (dict[str, int]): each stem's 48-bit digest, salted per file; the same in both SDKs.
+        """
+        salted = hashlib.sha256(self._fetch("SELECT salt FROM passage_salt_v1")[0]["salt"])
+        keys = {}
+        for word in words:
+            digest = salted.copy()
+            digest.update(word.encode("utf-8", "surrogatepass"))
+            keys[word] = int.from_bytes(digest.digest()[:6], "big")
+        return keys
+
+    def _index_batch(self, ns: str) -> bool:
+        """Index the words of one batch of a namespace's new and changed chunks, in one transaction.
+
+        A batch rewrites pages all over the word table, so SQLite copies its log back to the file less often meanwhile.
+
+        @param ns (str): namespace.
+        @return (bool): False when changed chunks remain because the file is read-only or locked.
+        """
+        sql = (
+            "SELECT d.id AS id, n.doc AS doc, (SELECT e.from_id FROM edges e WHERE e.ns = d.ns AND e.to_id = d.id AND "
+            "e.etype = ? LIMIT 1) AS version FROM (SELECT ns, id FROM passage_chunks_v1_dirty WHERE ns = ? LIMIT ?) d "
+            "LEFT JOIN nodes n ON n.ns = d.ns AND n.id = d.id AND n.label = ?"
+        )
+        self._execute("PRAGMA wal_autocheckpoint = 16000")
+        try:
+            with self._atomic():
+                rows = self._fetch(sql, (R_HAS_CHUNK, ns, _BATCH, L_CHUNK))
+                self._drop_words(ns, [r["id"] for r in rows])
+                self._write_words(ns, [(r["id"], r["version"], r["doc"]) for r in rows if r["doc"] is not None])
+        except StoreError as exc:
+            if isinstance(exc, TransientError) or exc.code == "read_only_store":
+                return False
+            raise
+        finally:
+            if not self._closed:
+                self._execute("PRAGMA wal_autocheckpoint = 1000")
+        return True
+
+    def _write_words(self, ns: str, rows: list[tuple[str, str | None, str]]) -> None:
+        """Add chunks to the word index.
+
+        @param ns (str): namespace.
+        @param rows (list[tuple[str, str | None, str]]): each chunk's id, source version id, and stored document.
+        @return (None): nothing.
+        """
+        counted: list[tuple[int, dict[str, int], bytes]] = []
+        for id, version, doc in rows:
+            props = parse_doc({"doc": doc, "stored_id": id, "stored_ns": ns})
+            text = (props.get("text") or "").strip()
+            if not text:
+                continue
+            length, counts, order, digests = passage_words(props.get("section") or "", text)
+            row = self._execute(
+                "INSERT INTO passage_chunks_v1(ns, id, version, identity, quoted, body, length) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ns, id, version, *digests, length),
+            )
+            counted.append((cast(int, row.lastrowid), counts, order))
+        keys = self._word_keys({word for _, counts, _ in counted for word in counts})
+        words = ((keys[word], no, n, at) for no, counts, _ in counted for at, (word, n) in enumerate(counts.items()))
+        orders = ((no, _jv([keys[word] for word in counts]), order) for no, counts, order in counted)
+        self._sqlite(self._conn.executemany, "INSERT INTO passage_words_v1 VALUES (?, ?, ?, ?)", sorted(words))
+        self._sqlite(self._conn.executemany, "INSERT INTO passage_orders_v1 VALUES (?, ?, ?)", orders)
+
+    async def passage_index(self, ns: str, words: list[str]) -> PassageIndex | None:
+        """Read the chunks of the source versions no newer one replaced, and where some word stems stand in them.
+
+        Each batch waits its turn in the write queue, so it never joins a transaction of another task, whose rollback
+        would take the indexed rows along. Writes run between the batches of the chunks that waited at the start. One
+        last turn indexes what those writes added, so a busy writer cannot keep a search waiting. The read checks for
+        waiting chunks in the same job, so none is missing.
+
+        @param ns (str): namespace.
+        @param words (list[str]): the word stems.
+        @return (PassageIndex | None): the chunks and the counts, or None when the word index is missing or stale.
+        """
+        live = f"SELECT id FROM nodes INDEXED BY passage_versions_v1 WHERE ns = ? AND {_LIVE_VERSION}"
+
+        def batches() -> int:
+            return -(-self._fetch(_WORDS_WAIT, (ns,))[0]["n"] // _BATCH)
+
+        def read() -> PassageIndex | None:
+            if batches():
+                return None
+            here = f"FROM passage_chunks_v1 WHERE ns = ? AND version IN ({live})"
+            chunks = {
+                r["no"]: PassageRow(r["no"], r["id"], r["version"], r["identity"], r["quoted"], r["body"], r["length"])
+                for r in self._fetch(f"SELECT * {here}", (ns, ns))
+            }
+            held: dict[int, list[tuple[int, str, int]]] = {}
+            named = {key: word for word, key in self._word_keys(words).items()}
+            keys = list(named)
+            for i in range(0, len(keys), _BATCH):
+                batch = keys[i : i + _BATCH]
+                sql = (
+                    f"SELECT word, chunk, n, first FROM passage_words_v1 WHERE word IN ({_marks(batch)}) "
+                    f"AND +chunk IN (SELECT no {here})"
+                )
+                for r in self._fetch(sql, [*batch, ns, ns]):
+                    if r["chunk"] in chunks:
+                        held.setdefault(r["chunk"], []).append((r["first"], named[r["word"]], r["n"]))
+            return chunks, held
+
+        if not self._worded:
+            return None
+        if (index := await self._off(read)) is not None:
+            return index
+        for _ in range(await self._off(batches) - 1):
+            async with super().transaction():
+                if not await self._off(self._index_batch, ns):
+                    return None
+        async with super().transaction():
+            for _ in range(await self._off(batches)):
+                if not await self._off(self._index_batch, ns):
+                    return None
+            return await self._off(read)
+
+    async def passage_holders(self, ns: str, names: list[list[str]], most: int) -> list[set[int]]:
+        """Find the current chunks of the word index that hold every word of a name, from its rarest word's rows.
+
+        @param ns (str): namespace.
+        @param names (list[list[str]]): each name's word stems, at least one.
+        @param most (int): stop reading a name's chunks after one more than this.
+        @return (list[set[int]]): the chunk numbers per name.
+        """
+        counted = "SELECT count(*) AS n FROM (SELECT 1 FROM passage_words_v1 WHERE word = ? LIMIT 1000)"
+        current = (
+            "SELECT w.chunk AS chunk FROM passage_words_v1 w CROSS JOIN passage_chunks_v1 c ON c.no = w.chunk "
+            "WHERE w.word = ? AND c.ns = ? AND EXISTS (SELECT 1 FROM nodes INDEXED BY passage_versions_v1 "
+            f"WHERE ns = c.ns AND id = c.version AND {_LIVE_VERSION})"
+        )
+        also = " AND EXISTS (SELECT 1 FROM passage_words_v1 o WHERE o.word = ? AND o.chunk = w.chunk)"
+
+        def read() -> list[set[int]]:
+            keys = self._word_keys({w for name in names for w in name})
+            held = {word: self._fetch(counted, (key,))[0]["n"] for word, key in keys.items()}
+            found = []
+            for name in names:
+                rarest, *others = (keys[word] for word in sorted(name, key=lambda word: (held[word], word)))
+                sql = f"{current}{also * len(others)} LIMIT ?"
+                found.append({r["chunk"] for r in self._fetch(sql, (rarest, ns, *others, most + 1))})
+            return found
+
+        return await self._off(read)
+
+    async def passage_orders(self, chunks: list[int]) -> dict[int, bytes]:
+        """Read the stem order of some chunks of the word index.
+
+        @param chunks (list[int]): the chunk numbers, from passage_index.
+        @return (dict[int, bytes]): each chunk's stem ids in text order, as retrieval.passage_words packs them.
+        """
+        found: dict[int, bytes] = {}
+        for i in range(0, len(chunks), _BATCH):
+            batch = chunks[i : i + _BATCH]
+            rows = await self._rows(
+                f"SELECT chunk, stems FROM passage_orders_v1 WHERE chunk IN ({_marks(batch)})", batch
+            )
+            found.update((r["chunk"], r["stems"]) for r in rows)
+        return found
 
     async def initialize(self) -> None:
         await self._off(self._create_schema)

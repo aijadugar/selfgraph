@@ -108,6 +108,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       big: 1234567,
       neg: { code: "invalid_setting", field: "busy_timeout" },
       locked: { code: "write_conflict" },
+      kuzu_setting: { code: "invalid_setting", field: "kuzu_busy_timeout" },
     });
   });
 
@@ -217,6 +218,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect((result.readiness as Readiness).lint).toEqual([
       {
         code: "missing_trgm_index",
+        severity: "info",
         count: 1,
         sample: ['CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);'],
       },
@@ -318,8 +320,8 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = await codeFacts();
     expect(result[1]!.entities.map((e) => e.id)).toEqual([
       "file:app/a.py#2",
-      "function:app/a.py:go",
-      "function:app/a.py:go#2",
+      "function:app/a.py#2:go",
+      "function:app/a.py#2:go#2",
     ]);
     expect(result).toEqual(py("code_facts", "-", "-"));
   });
@@ -340,6 +342,16 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       expect(result.tokens[4]).toEqual(["мой", "дом", "мои", "книги", "the", "a", "la", "menthe"]);
       expect(result.tokens[5]).toEqual(["hydra", "labs"]);
       expect(result.hits[13]).toEqual(result.hits[14]);
+      expect(result.hits.slice(15, 18).map((found) => found.length)).toEqual([1, 1, 1]);
+      expect(result.hits[18]!.map((hit) => hit[1])).toEqual(["project:🚀🔥"]);
+      expect(result.reasons).toEqual([
+        ["no_terms", "no_terms"],
+        ["no_matches", "no_seeds_matched"],
+        ["no_terms", "no_terms"],
+        ["no_terms", "no_terms"],
+        ["no_matches", "no_seeds_matched"],
+        ["no_matches", "no_seeds_matched"],
+      ]);
       expect(result.hits[13]!.map((hit) => hit[0])).toEqual(["passage"]);
       expect((result.answerable as Array<{ missing: string[] }>).map((r) => r.missing)).toEqual([
         [],

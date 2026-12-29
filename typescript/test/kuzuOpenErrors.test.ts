@@ -3,11 +3,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { main } from "../src/cli.js";
 import { KuzuStore, SelfGraph, StoreError } from "../src/index.js";
 import { buildStore, DEFAULT_SETTINGS } from "../src/runtime.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import { buildCli, holdKuzuLock, runCli } from "./helpers.js";
 
+const sqlite = process.getBuiltinModule?.("node:sqlite");
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "selfgraph-ts-open-")));
 beforeAll(buildCli);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -156,6 +158,79 @@ describe("kuzu open failures", () => {
     await store.close();
   });
 
+  it("waits up to busyTimeout for another process to close the database", async () => {
+    const path = join(root, "wait.kuzu");
+    const release = await holdKuzuLock(path);
+    let released: Promise<void> | undefined;
+    try {
+      const early = await failure(() => new KuzuStore(path, { busyTimeout: 0.1 }).initialize());
+      expect(early.code).toBe("store_locked");
+      const settings = { store: "kuzu", uri: path, kuzu_busy_timeout: "30" };
+      const graphs = ["Ann", "Bob"].map((name) => [name, SelfGraph.connect(settings)] as const);
+      setTimeout(() => {
+        released = release();
+      }, 300);
+      await Promise.all(graphs.map(([, g]) => g.initialize()));
+      expect(released).toBeDefined();
+      for (const [name, g] of graphs) await g.entities.create(name, "Person");
+      for (const [, g] of graphs) await g.close();
+    } finally {
+      await (released ?? release());
+    }
+    expect(() => new KuzuStore(path, { busyTimeout: -1 })).toThrow(
+      "busy_timeout must be a non-negative number of seconds, got -1",
+    );
+  });
+
+  it("keeps later graphs on the path behind the one that waits for the lock", async () => {
+    const path = join(root, "queue.kuzu");
+    const waiting = new KuzuStore(path, { busyTimeout: 30 });
+    const later = new KuzuStore(path);
+    const release = await holdKuzuLock(path);
+    const opened = waiting.initialize();
+    let released: Promise<void> | undefined;
+    try {
+      const queue = waiting.writeQueueKey();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(later.writeQueueKey()).toBe(queue);
+      setTimeout(() => {
+        released = release();
+      }, 300);
+      await Promise.all([opened, later.initialize()]);
+    } finally {
+      await (released ?? release());
+    }
+    await waiting.close();
+    await later.close();
+  });
+
+  it.skipIf(sqlite === undefined)("migrate waits for another process to close the Kuzu source", async () => {
+    const path = join(root, "source.kuzu");
+    const seed = new SelfGraph(new KuzuStore(path));
+    await seed.initialize();
+    await seed.entities.create("Ann", "Person");
+    await seed.close();
+    const release = await holdKuzuLock(path);
+    const chunks: string[] = [];
+    const out = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown, ...rest: unknown[]) => {
+      chunks.push(String(chunk));
+      (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+      return true;
+    });
+    let released: Promise<void> | undefined;
+    setTimeout(() => {
+      released = release();
+    }, 300);
+    try {
+      const args = ["--kuzu-busy-timeout", "30", "migrate", "--from", path, "--to", join(root, "copy.sqlite")];
+      expect(await main(args)).toBe(0);
+    } finally {
+      out.mockRestore();
+      await (released ?? release());
+    }
+    expect(JSON.parse(chunks.join(""))).toMatchObject({ from: path, namespaces: [{ namespace: "default" }] });
+  });
+
   it("opens a database another process reads read-only, refusing writes, unless read_only is set", async () => {
     const path = join(root, "shared.kuzu");
     const seed = new SelfGraph(new KuzuStore(path));
@@ -230,9 +305,9 @@ describe("kuzu open failures", () => {
       expect(existsSync(expected)).toBe(false);
       const fresh = new SelfGraph(new KuzuStore(expected));
       await fresh.initialize();
-      expect([existsSync(expected), storePath(app, true).options]).toEqual([true, {}]);
+      expect([existsSync(expected), storePath(app, true).options]).toEqual([true, { busyTimeout: 0 }]);
       await fresh.close();
-      expect(storePath(app, "1").options).toEqual({ read_only: true });
+      expect(storePath(app, "1").options).toEqual({ read_only: true, busyTimeout: 0 });
     } finally {
       cwd.mockRestore();
       vi.unstubAllEnvs();
@@ -253,7 +328,7 @@ describe("kuzu open failures", () => {
 
   it("keeps read-only in-memory Kuzu writable and masks a server URI given to SQLite", () => {
     const memory = buildStore({ ...DEFAULT_SETTINGS, store: "kuzu", uri: ":memory:", read_only: true });
-    expect((memory as unknown as { options: object }).options).toEqual({});
+    expect((memory as unknown as { options: object }).options).toEqual({ busyTimeout: 0 });
     let wrong: unknown;
     try {
       buildStore({ ...DEFAULT_SETTINGS, store: "sqlite", uri: "bolt://user:hunter2@h:1/x", read_only: true });

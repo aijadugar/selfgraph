@@ -393,6 +393,7 @@ def test_a_merge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_move
         with suppress(NotFoundError):
             run(g.entities.merge(ACME, ACME_INC))
         assert _jobs(g) == whole, f"cut at write {cut}: {writes[cut]}"
+        run(g.close())
 
 
 def _known():
@@ -451,6 +452,7 @@ def test_an_unmerge_cut_off_at_any_write_keeps_the_retired_history_and_a_retry_f
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
         assert _histories(g) == whole, f"cut at write {cut}: {writes[cut]}"
+        run(g.close())
 
 
 def test_unmerge_refuses_to_overwrite_a_fact_written_since_under_a_moved_retired_id():
@@ -696,6 +698,7 @@ def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_
         with suppress(NotFoundError):
             run(g.entities.merge(ACME, ACME_INC))
         assert history(g, new) == [(ACME, ACME, False)], f"cut at write {cut}: {merging[cut]}"
+        run(g.close())
     for cut in range(len(undoing)):
         g = retired()
         merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
@@ -706,6 +709,7 @@ def test_a_merge_or_unmerge_cut_off_at_any_write_keeps_a_retired_preference_and_
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
         assert history(g, old) == [(ACME_INC, ACME_INC, False)], f"cut at write {cut}: {undoing[cut]}"
+        run(g.close())
 
 
 def test_unmerge_moves_nothing_back_when_the_moved_preference_was_deleted_and_stated_again():
@@ -759,6 +763,7 @@ def test_unmerge_leaves_a_retired_preference_stated_again_since_on_the_survivor(
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
         assert (history(g, old), history(g, new)) == (before, whole), f"cut at write {cut}: {writes[cut]}"
+        run(g.close())
 
 
 def _picked(explicit):
@@ -792,6 +797,7 @@ def test_an_unmerge_cut_off_at_any_write_keeps_the_decision_steps_after_a_retry(
         except ValidationError as exc:
             assert exc.code == "merge_reverted"
         assert _picks(g) == whole, f"cut at write {cut}: {writes[cut]}"
+        run(g.close())
 
 
 def _owned():

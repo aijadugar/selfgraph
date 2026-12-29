@@ -8,8 +8,10 @@ result = await graph.code.index("./myapp", languages=["python"], remove_missing=
 and `CallSite` entities linked by `CONTAINS`, `USES_MODULE`, and `CALL_SITE`, plus `IMPORTS` and `REEXPORTS`
 between files, `CALLS` and `CONSTRUCTS` where scopes, imports, and receiver types determine a call's target,
 `REFERENCES` to a function passed or assigned by name,
+`MAY_CALL` from an `emit` or a call through a C struct field to each function registered there (possible calls;
+`impact` follows them only with `types=["CALLS", "MAY_CALL"]`),
 and `EXTENDS` and `IMPLEMENTS` from a type to its bases (a Go type gets `IMPLEMENTS` to each interface its methods satisfy), and `EXPOSES` from an HTTP route's handler to its
-`Endpoint` (`endpoint:<METHOD> <path>`), and `REQUESTS` from a client call with a literal URL to the one
+`Endpoint` (`endpoint:<method>-<path>`, such as `endpoint:get-/users/{id}`), and `REQUESTS` from a client call with a literal URL to the one
 endpoint it matches, whose `resolution` (`route`, `host`, `method`, or `name`, best first) says how well the call
 settles it, each with evidence quoting the file. Ids look like `file:<path>` and
 `function:<path>:<qualified name>`. Each file is a source: a rerun writes only changed files (`unchanged`
@@ -18,7 +20,8 @@ costs nothing), and `remove_missing` retires deleted ones. CLI `selfgraph code i
 and MCP, or `--ref` on the CLI, fetch a fresh depth 1 checkout, prefix sources with the repository name, and
 clean up after indexing. MCP resolves file URLs before fetching and rejects sources outside its working
 directory, including symlink and `.git` pointer escapes. SDK and CLI file URLs remain user controlled. Local
-roots never fetch; `--watch` requires local roots. Walk it with `neighbors` and `find_path`. For the impact of
+roots never fetch; `--watch` requires local roots. `scip=["index.scip"]` (CLI `--scip FILE`) takes
+exact call targets, with `resolution` `scip`, from a SCIP index the user built with their own indexer; SelfGraph never runs one. Walk it with `neighbors` and `find_path`. For the impact of
 a change, `graph.code.impact(id)` follows `CALLS`, `CONSTRUCTS`, and `REFERENCES` inward to a fixpoint, past the 4 hop cap
 (`direction="out"` for callees, `types`, `max_depth`, `limit` 500, `as_of`, `known_at`, `tests=True` for only the tests that reach it); `reached` lists
 `{entity, distance, via}` nearest first, then by id. `graph.code.change_impact(diff_or_ranges)` starts from every

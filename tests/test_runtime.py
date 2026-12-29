@@ -7,8 +7,10 @@ import subprocess
 import sys
 import traceback
 import weakref
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from helpers import NEO4J_URI, DriverError, as_read, make_store, run, store_settings
@@ -114,6 +116,77 @@ def test_from_env_warns_about_a_misspelt_variable(monkeypatch, caplog):
     assert "SELFGRAPH_NAMESPCE is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_NAMESPACE'?" in (
         caplog.messages
     )
+    monkeypatch.setenv("SELFGRAPH_AUT", "neo4j:pw")
+    monkeypatch.setenv("SELFGRAPH_AUTH_ENV", "SELFGRAPH_AUT")
+    SelfGraph.from_env(store="sqlite", uri=":memory:")
+    assert not [text for text in caplog.messages if text.startswith("SELFGRAPH_AUT ")]
+
+
+def test_choice_settings_from_the_environment_ignore_letter_case(monkeypatch):
+    for key, value in [("LEVEL", "MAX"), ("MAX_TIER", "Balanced"), ("SCHEMA_MODE", "Strict"), ("RESOLVER", "Fuzzy")]:
+        monkeypatch.setenv(f"SELFGRAPH_{key}", value)
+    monkeypatch.setenv("SELFGRAPH_CONTRADICTION", "WARN")
+    s = settings_from_env()
+    assert (s.level, s.max_tier, s.schema_mode, s.resolver, s.contradiction) == (
+        "max",
+        "balanced",
+        "strict",
+        "fuzzy",
+        "warn",
+    )
+    assert settings_from_env(level="MAX").level == "MAX"
+    monkeypatch.setenv("SELFGRAPH_LEVEL", "HUGE")
+    with pytest.raises(ValidationError, match=r"got 'huge' \(from SELFGRAPH_LEVEL\)$"):
+        check_settings(settings_from_env(store="sqlite", uri=":memory:"))
+
+
+def test_default_store_warns_when_another_repository_takes_its_folder(monkeypatch, tmp_path, caplog):
+    repo = tmp_path / "app"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(repo)
+    (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/a.git\n')
+    settings = GraphSettings(store="sqlite")
+    run(SelfGraph(store=runtime._build_store(settings)).close())
+    marker = runtime._default_store_path("origin")
+    assert os.path.exists(marker)
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        run(SelfGraph(store=runtime._build_store(settings)).close())
+        assert "another repository" not in caplog.text
+        (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/b.git\n')
+        run(SelfGraph(store=runtime._build_store(settings)).close())
+    assert (
+        f"was made for another repository at this path; set the uri to a new file to keep the two graphs apart, or delete {marker!r}"
+        in caplog.text
+    )
+    origins = []
+    for host in ("2001:db8::1", "2001:db8::2"):
+        (repo / ".git" / "config").write_text(
+            f'[remote "origin"]\n\turl = ssh://git@[{host}]/a.git\n[branch "x"]\n\turl = y\n'
+        )
+        origins.append(runtime._repo_origin(str(repo)))
+    assert origins == ["ssh://git@[2001:db8::1]/a.git", "ssh://git@[2001:db8::2]/a.git"]
+
+
+def test_a_new_default_store_in_a_folder_another_repository_had_gives_no_warning(monkeypatch, tmp_path, caplog):
+    pytest.importorskip("kuzu")
+    repo = tmp_path / "app"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(repo)
+    settings = GraphSettings(store="sqlite")
+    (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/a.git\n')
+    run(SelfGraph(store=runtime._build_store(settings)).close())
+    (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/b.git\n')
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        run(SelfGraph(store=runtime._build_store(GraphSettings(store="kuzu"))).close())
+        assert "stores of folders named 'app' exist" in caplog.text and "another repository" not in caplog.text
+        for kind in ("sqlite", "kuzu"):
+            os.unlink(runtime._default_store_path(kind))
+        caplog.clear()
+        for _ in range(2):
+            run(SelfGraph(store=runtime._build_store(settings)).close())
+    assert "another repository" not in caplog.text
 
 
 def test_a_given_llm_key_ignores_both_key_variables(monkeypatch):
@@ -126,6 +199,35 @@ def test_a_given_llm_key_ignores_both_key_variables(monkeypatch):
     assert pick(settings_from_env(llm_api_key="sk-fake-flag")) == ("sk-fake-flag", None)
     assert pick(settings_from_env(llm_api_key_env="MY_KEY")) == (None, "MY_KEY")
     assert pick(settings_from_env(llm_api_key="sk-fake-flag", llm_api_key_env="MY_KEY")) == ("sk-fake-flag", "MY_KEY")
+
+
+def test_auth_env_names_the_variable_that_holds_the_store_login(monkeypatch, capsys):
+    from selfgraph.cli import main
+
+    monkeypatch.setenv("SELFGRAPH_AUTH", "neo4j:from-env")
+    monkeypatch.setenv("SELFGRAPH_AUTH_ENV", "TEAM_DB_LOGIN")
+    monkeypatch.setenv("TEAM_DB_LOGIN", "neo4j:named")
+    pick = lambda s: (s.auth, s.auth_env)  # noqa: E731
+    assert pick(settings_from_env()) == ("neo4j:from-env", "TEAM_DB_LOGIN")
+    assert pick(settings_from_env(auth="neo4j:flag")) == ("neo4j:flag", None)
+    settings = settings_from_env(store="neo4j", uri="bolt://127.0.0.1:1")
+    assert runtime._store_login(settings).auth == "neo4j:named"
+    assert runtime._store_login(replace(settings, store="sqlite", uri=None)).auth == "neo4j:from-env"
+    with pytest.raises(ValidationError) as bad:
+        runtime.check_settings(replace(settings, auth_env="bad name"))
+    assert (bad.value.code, bad.value.field) == ("invalid_setting", "auth_env")
+    monkeypatch.setenv("TEAM_DB_LOGIN", " ")
+    with pytest.raises(StoreError) as exc:
+        runtime._store_login(settings)
+    assert (exc.value.code, exc.value.field) == ("store_auth_failed", "auth_env")
+    assert main(["--store", "neo4j", "--uri", "bolt://127.0.0.1:1", "entity", "list"]) == 1
+    err = capsys.readouterr().err
+    assert "no store login: TEAM_DB_LOGIN, named by --auth-env (or SELFGRAPH_AUTH_ENV), is unset" in err
+    assert "from-env" not in err
+    monkeypatch.setenv("SELFGRAPH_AUTH_ENV", "SELFGRAPH_AUT")
+    monkeypatch.setenv("SELFGRAPH_AUT", "neo4j:named")
+    main(["--store", "sqlite", "--uri", ":memory:", "drop-namespace", "--yes"])
+    assert "SELFGRAPH_AUT is not a selfgraph setting" not in capsys.readouterr().err
 
 
 def test_a_given_llm_key_ignores_the_key_variable_in_from_env_and_the_cli(monkeypatch, capsys, tmp_path):
@@ -440,6 +542,10 @@ def test_store_errors_are_plain_and_actionable():
         build_graph(GraphSettings(store="falkordb", uri="nonsense:abc"))
     with pytest.raises(StoreError, match="is not a Bolt URI; use bolt://host:port"):
         HydraDBStore("http://127.0.0.1:1")
+    with pytest.raises(StoreError, match=r"^'localhost:7687' has no scheme; add bolt://, as in bolt://host:port$"):
+        Neo4jStore("localhost:7687")
+    with pytest.raises(StoreError, match=r"^port 99999 in 'bolt://\*\*\*@localhost:99999' is outside 1 to 65535$"):
+        Neo4jStore("bolt://u:secret@localhost:99999")
     expected = "mismatched input 'RETURN' expecting {" + ", ".join(f"'T{i}'" for i in range(80)) + "}"
     syntax = DriverError("Memgraph.ClientError.MemgraphError.MemgraphError", f"parsing error is {expected}\nmore")
     message = str(query_error(syntax, "bolt://h:1", None, "Cypher", lambda _: False))
@@ -761,6 +867,18 @@ def test_bolt_initialize_with_read_only_only_checks_server_and_writes_nothing():
         assert queries == ["RETURN 1"]
         assert seen_databases == ["ro_db"]
         run(store.close())
+
+
+def test_bolt_stores_report_the_server_agent_as_their_version():
+    summary = SimpleNamespace(server=SimpleNamespace(agent="Neo4j/5.26.0"))
+    session = MagicMock()
+    session.__aenter__.return_value.run = AsyncMock(return_value=MagicMock(consume=AsyncMock(return_value=summary)))
+    settings = GraphSettings(store="neo4j", uri="neo4j://127.0.0.1:1")
+    store = Neo4jStore(settings.uri)
+    run(store._driver.close())
+    store._driver = SimpleNamespace(session=lambda: session)
+    expected = {"uri": "neo4j://127.0.0.1:1", "server_version": "Neo4j/5.26.0"}
+    assert run(runtime.store_place(store, settings)) == expected
 
 
 def test_kuzu_paths_settings_and_errors(caplog, monkeypatch, tmp_path):

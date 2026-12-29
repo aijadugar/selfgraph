@@ -45,6 +45,7 @@ namespace.
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`; one that an earlier run indexed is still read, so edges to what is stored of it stay, and `files` and `total_bytes` bound these files apart from the selected ones. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory. See [Incremental runs](#incremental-runs). |
+| `scip` | none | SCIP index files built for the roots beforehand. See [Exact references from a SCIP index](#exact-references-from-a-scip-index). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Remote repositories
@@ -131,7 +132,17 @@ npm, so the two SDKs could not build the same graph. Their files are skipped wit
 the reason `no_grammar`.
 
 Parsing works on syntax alone. A file with a syntax error is still indexed with
-what the parser recovered, and each error line is reported as a notice.
+what the parser recovered, and each error line is reported as a notice. A file
+that holds merge conflict markers, `<<<<<<<`, `=======`, and `>>>>>>>` at the
+start of a line, is skipped as `merge_conflict` and keeps what an earlier run
+indexed for it.
+
+The TypeScript grammar misreads some valid code. It reports a syntax error, and
+can lose declarations, for a type argument that holds `typeof import(...)`, as in
+`const b = () => load<typeof import("x")>()`, which loses the declaration after
+it, and for a value named `using` followed by `!`, as in
+`(using: any) => go(using!)`, which can lose its own function and the next one.
+A value named `unique` after `<` only gives the notice.
 
 ## The graph
 
@@ -142,7 +153,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `Module` | `module:<language>:<name>` | the module as imported; a Python relative import inside a package that sits at the top of a root or of `src/` is named by its dotted module name, so `from .core import x` and `import pkg.core` share one module, and any other relative import by the path it leads to | `language`, `relative` |
 | `Table` | `table:<path>:<model qualified name>` | the mapped table name | `path`, `language` |
 | `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get`; a chained call leaves out the arguments and comments of the calls before it, such as `fetch().then`, and further chains in the file with the same name get `#2`, `#3` in their ids, in document order | `path`, `language` |
-| `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
+| `Endpoint` | `endpoint:<method>-<path>`, such as `endpoint:get-/users/{id}` | the method and path, such as `GET /users/{id}` | `method`, `path` |
 
 | Relation | From | To | Properties |
 |----------|------|----|------------|
@@ -153,6 +164,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines`, and `unresolved`, the number of these calls with no `CALLS` or `CONSTRUCTS` relation, when there are any |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
+| `MAY_CALL` | the caller, as for `CALL_SITE` | a function the call may reach, see [Possible calls](#possible-calls) | `lines`, `resolution` (`event` or `field`) |
 | `REFERENCES` | the innermost declaration around a function passed as an argument or assigned by name, as in `map(helper, xs)` or `p.then(helper)`, or the file for top-level code | the function or method the name resolves to | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
@@ -165,15 +177,27 @@ A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
 that type: `func (s *Store) Read()` is `Store.Read`. A Julia method of another
 module's function keeps its qualifier, so `Base.show(io, c) = ...` is named
-`Base.show`, and a Julia macro is named as it is called, `@twice`. Lines and
+`Base.show`, and a Julia macro is named as it is called, `@twice`. A method
+written in an object literal is qualified by the variable, assignment, or keys
+that hold the object, so the method in `const a = { act() {} }` is `a.act`. A
+Rust `use std::{fs, io::Read};` names one module per path, `std::fs` and
+`std::io::Read`, so `std::fs` is the module a plain `use std::fs;` names. Lines and
 columns count from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
+
+Each language's own kinds map to these types: a Rust or PHP trait, a Scala
+trait, and a Java annotation type are an `Interface`; a Rust, C, or C++ union is
+a `Struct`; a Java or C# record, a Kotlin or Scala object, and a Solidity
+contract or library are a `Class`; and a Ruby module, a Rust `mod`, and a Julia
+module are a `Namespace`.
 
 ## Resolution
 
 Resolution never guesses: a call or import is linked only when what the source
 and the project files say settles its target, and `resolution` records how
-(`scope`, `import`, `member`, `path`, or `methods`; client calls have [their own](#client-calls)). Anything else stays a call site or a
+(`scope`, `import`, `member`, `path`, or `methods`, and `scip` for a call that a
+[SCIP index](#exact-references-from-a-scip-index) settled; client calls have
+[their own](#client-calls)). Anything else stays a call site or a
 module. Nothing is matched by a name's spelling alone.
 
 ### Imports
@@ -187,6 +211,8 @@ a Java class or a Rust function, links to the file that declares it.
   standard library name such as `import json` is looked up only at the top of the roots,
   so a sibling `json.py` does not capture it.
 - **JavaScript and TypeScript** try the usual extensions and `index` files.
+- `from . import b` links the file to `b.py` and also to the package's
+  `__init__.py`, since the import reads `b` from that package.
 - An `unresolved_import` notice means a Python import names an indexed top-level package
   but reaches no indexed file, so calls through it are not linked. A stub-only folder such
   as `typings/requests` does not count as a package.
@@ -281,6 +307,52 @@ A call on a value whose declared type is an interface links to the interface's m
 `CALLS`, not to the methods of the types that satisfy it, since the source does not say which
 one runs. The `IMPLEMENTS` links into the interface list the candidates.
 
+### Possible calls
+
+Some calls run whatever was registered before. They are stored as `MAY_CALL`,
+apart from `CALLS`, from the code that triggers the call to each function it may
+run. The evidence quotes the trigger, and a link is retired when the trigger or
+the registration is gone, also when they are in different files.
+
+```ts
+import { EventEmitter } from "node:events";
+
+const bus = new EventEmitter();
+function onSave() {}
+bus.on("save", onSave);
+export function fire() { bus.emit("save") } // fire MAY_CALL onSave
+```
+
+| Trigger | Links to | `resolution` |
+|---------|----------|--------------|
+| `emit("name")` in JavaScript and TypeScript | Each named function passed to `on`, `once`, or `addListener` for the same literal name on the same emitter | `event` |
+| `p->fn(...)` or `t.fn(...)` in C and C++ | Each function stored in that field of that struct type | `field` |
+
+- **The same emitter** is the same variable where it is declared, also through an import
+  of it, or the same field of the same class, such as `this.bus`. A field that a base
+  class sets is shared with its subclasses, except a private `#field`. An `emit` on it reaches the handlers registered
+  in the same class, in the classes it extends, and in the classes that extend it, never those of another subclass of
+  the same base. Two emitters never mix, whatever they are called.
+- **Nothing checks that the object is an emitter.** The `emit` of a socket client sends to
+  the other side, but still links to the handlers of that name on the same variable.
+- **`off` and `removeListener` are not read**, so a handler that is removed again keeps its
+  link. Inline functions, `handler.bind(this)`, chained `.on(...).on(...)` calls after the
+  first, and `on` or `emit` on `this` itself give no link.
+- **A struct type** comes from declared types: of variables, parameters, fields, casts, and
+  typedefs, in the file and the headers it includes. Structs that share a field name, or
+  even their own name in different files, stay apart. `auto` and the result of a call have
+  no declared type here, and fields inherited from a C++ base class are not followed, nor taken for a variable of the same name.
+- **A field is filled** by a designated initializer, by position, or by an assignment such as
+  `p->fn = add`. Position counts only while each value surely fills one field. It stops at a
+  macro call, a macro that holds a comma, a nested struct without its own braces, or a value
+  for a field whose type is not indexed, and is not used when an `#if` sits inside the struct
+  or its initializer.
+- One call links to at most 64 functions. A `possible_calls_cut` notice gives the line and
+  the full count when there are more.
+
+`impact` does not follow `MAY_CALL` unless `types` names it. `neighbors` and `find_path`
+walk every relation type unless you give them `types`, and `retrieve` always reads them all.
+
 ### Other languages
 
 | Language | How an import finds its file |
@@ -360,6 +432,58 @@ a `go.mod` with no module path or a `Cargo.toml` with neither a crate name nor a
 files read count toward `total_bytes`. When only a project file changes, the next run updates the links in the
 files it affects.
 
+### Exact references from a SCIP index
+
+[SCIP](https://github.com/scip-code/scip) is a file format in which a compiler or
+type checker records what each name in a project refers to. Pass such a file and
+the calls it settles are linked as it says, also those on an untyped parameter.
+SelfGraph only reads the file. Build it first with the indexer for your language,
+in the folder you index or one above it, for example `scip-python index .`,
+`scip-typescript index`, `scip-go`, or `rust-analyzer scip .`.
+
+```bash
+selfgraph code index . --scip index.scip
+```
+
+```python
+result = await graph.code.index(".", scip=["index.scip"])
+```
+
+```ts
+const result = await graph.code.index(".", { scip: ["index.scip"] });
+```
+
+- A call whose name the index ties to one function or type declared in the roots
+  links to it with `resolution` `scip`, whatever the usual rules say. A
+  constructor call links to its type.
+- When the index names several declarations and the usual rules chose none of
+  them, or it names a function of the same name in another package, the call gets
+  no link.
+- In every other case, and in every file the index does not cover, the usual rules
+  decide: the index has no entry for the call, it names a variable or a macro, or
+  it has no definition for the symbol. A callee of 200 characters or more is not
+  looked up.
+- Only `CALLS` and `CONSTRUCTS` change. Entities, ids, evidence, and lines stay
+  the same. The next run without `scip` retires the links only the index gave.
+- Pass several files for several projects. Paths are matched by the index's
+  `project_root`, or, for an index built in a copy elsewhere such as a container,
+  by the folder names around the roots. A path that fits files of two roots is not
+  used. An index that names no indexed file gives a `scip_unmatched` notice.
+
+An index describes the text it was built from. Each document is checked against
+its file: the text at every position has to fit the symbol recorded there. When
+one does not, as after an edit that moves or renames something, the document is
+left out, the file is resolved as usual, and a `scip_stale` notice names it. The
+check cannot see an edit that leaves the recorded names in place, such as a
+changed string, a new type for a variable, or in TypeScript the same import from
+another module, and it cannot see that an edit in another file changed what a call
+reaches. Build the index again after changing code.
+
+A SCIP file that is missing, damaged, or not a regular file fails with
+`invalid_argument` and `field="scip"` before anything is written. So do files over
+128 MiB, 100,000 documents, or 2,000,000 occurrences together. SelfGraph never
+opens a path the file names.
+
 ## Impact
 
 `graph.code.impact` follows `CALLS`, `CONSTRUCTS`, and `REFERENCES` from a code
@@ -394,7 +518,7 @@ const callees = await graph.code.impact("function:src/app/main.py:main", { direc
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `direction` | `"in"` | `"in"` for what reaches the entity, `"out"` for what it reaches. |
-| `types` | `CALLS`, `CONSTRUCTS`, `REFERENCES` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
+| `types` | `CALLS`, `CONSTRUCTS`, `REFERENCES` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. Add `MAY_CALL` to follow [possible calls](#possible-calls) too: `["CALLS", "CONSTRUCTS", "REFERENCES", "MAY_CALL"]`. |
 | `max_depth` | none | The most hops. Without it the walk goes on until nothing new is reached. |
 | `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
 | `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |
@@ -408,6 +532,16 @@ from the level before. The walk is breadth first, so entries come nearest
 first, then by id, and the same graph always gives the same result. It reads
 one batched adjacency per hop and stops once `limit` entities are reached, and
 skips deleted entities. A missing start raises `NotFoundError`.
+
+`notices` says why the list may be short, each with a `path` (the start's, or
+empty), a `code`, and a `message`:
+
+| Code | When |
+|------|------|
+| `file_start` | The start is a file and nothing was reached, without `IMPORTS` in `types` or `tests`. |
+| `not_code` | The start is neither a declaration nor a file, such as a `Person`, and nothing was reached. |
+| `not_in_code` | The start is an indexed declaration that its file no longer declares at the time read. |
+| `unresolved_calls` | With `direction="in"` and `CALLS` or `CONSTRUCTS` followed, the count of unresolved calls whose callee ends in the start's name, such as `service.save()` or `service.save::<u8>()` for `Store.save`. They may reach the start; the walk does not follow them. |
 
 From the CLI, run `selfgraph code impact ID`, with `--out` for callees
 ([CLI](cli.md#code-impact)). The MCP tool is the read-only `code_impact`.
@@ -557,6 +691,8 @@ From the CLI, pass `--at-commit SHA` to `code impact`, `neighbors`, and
 
 `graph.code.unused` lists the functions and methods in the index with no
 incoming `CALLS`, `CONSTRUCTS`, or `REFERENCES`, by id.
+A [possible call](#possible-calls) does not count, so a function that only a
+table or an event runs is listed too.
 
 ```python
 result = await graph.code.unused(skip_handlers=True, skip_tests=True, skip_exported=True)
@@ -844,12 +980,22 @@ benchmark's README has the method and the commits measured.
 ## Ids
 
 Ids follow the usual [id rules](resources.md#ids): they are canonical, so they are
-lowercase with whitespace turned into `-`. An id does not depend on line numbers,
+lowercase with whitespace turned into `-`, so the path in an id is lowercase too:
+read the path as written from `properties.path`. An id does not depend on line numbers,
 so moving a function within its file keeps its id. Two declarations that would
 share an id, such as overloads or names that differ only in case, are told apart
 in document order: the second gets `#2`, the third `#3`. A Python `@overload`
 signature is numbered after the other declarations of its name, so the
-implementation keeps the plain id. An id longer than 1000
+implementation keeps the plain id. Two files whose paths differ only in case,
+such as `Widget.ts` and `widget.ts`, are told apart in path order, and the
+second file's `#2` goes into the ids of what it holds, as in
+`function:widget.ts#2:widget`.
+
+```python
+page = await graph.entities.list(type="Function")
+paths = sorted({f.properties["path"] for f in page.items})
+```
+ An id longer than 1000
 bytes is cut and ends with `~` and a digest of the whole.
 
 The number follows document order on every run, so adding a declaration with the
@@ -883,9 +1029,10 @@ because their name holds a control character, Python imports of an indexed
 package that reach no indexed file, unreadable ignore files, and
 nested `go.mod` and `Cargo.toml` files that resolution does not read,
 `ignored` counts the paths the ignore rules excluded, `totals` counts the run
-(`files` by status, `skipped`, the `entities` and `relations` the indexed files
-state, and the relations `retired`), and `skipped` lists each file that was not
-indexed with its `reason`:
+(`files` by status, `skipped`, `skipped_by_reason`, `calls` of the indexed files
+as `resolved` to a `CALLS` or `CONSTRUCTS` edge and `unresolved`, the `entities`
+and `relations` the indexed files state, and the relations `retired`), and
+`skipped` lists each file that was not indexed with its `reason`:
 
 | Skip reason | Meaning |
 |-------------|---------|
@@ -899,6 +1046,7 @@ indexed with its `reason`:
 | `not_utf8` | The file is not valid UTF-8. |
 | `unreadable` | The file cannot be read. |
 | `unparsable` | The parser could not read the file. |
+| `merge_conflict` | The file holds git conflict markers, lines starting with `<<<<<<<`, `=======`, and `>>>>>>>` in that order; the message names the line. |
 | `source_taken` | Another insert, such as `insert.text`, stored a source under the file's path. [Retire it](resources.md#sources) or store it under another id. |
 
 ## Incremental runs
@@ -923,8 +1071,8 @@ Run `graph.code.index` again after an edit and only what changed is written:
   `removed`: its source is retired like a replaced source with no facts. Its
   entities stay, but no current relation reaches them through it, and `search`,
   `retrieve`, and `entities.find` leave out one that nothing else still states.
-- A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`, or
-  `unreadable`, or any file under a directory that raised `unreadable_directory`,
+- A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`,
+  `unreadable`, or `merge_conflict`, or any file under a directory that raised `unreadable_directory`,
   keeps what an earlier run indexed for it.
 - A file whose path is the id of a source another insert wrote, such as a note, is
   skipped as `source_taken`. The run neither replaces nor retires that source, and
@@ -938,21 +1086,43 @@ them over the run.
 
 A renamed file shows as `removed` under its old path and `added` under its new
 one, also when only letter case changed, which retires the old path even with
-`remove_missing=False`. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
+`remove_missing=False`. Nothing is deleted, so [`diff`](diffs.md)
 and `as_of` still show the old code. Pass `remove_missing=False` to keep the
 files a run did not find.
 
 Index the same root each time, since paths are relative to it. After indexing
-`myapp`, indexing `myapp/src` on its own stores `src/util.py` a second time as
-`util.py`, and a later edit updates only one of the two.
+`myapp`, indexing `myapp/src` on its own adds `src/util.py` again as `util.py`
+and, with `remove_missing`, retires every file of `myapp`. A `file://` URL of a
+local repository names its paths after the repository, as a remote URL does, so
+indexing the path and then the URL retires every file and adds it again. A run
+that retires every file an earlier run indexed warns
+[`code_root_changed`](errors.md#code_root_changed).
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
 a file changes, including an ignore file above the root
 ([CLI](cli.md#code-index)), and `selfgraph code hook install`
 writes git hooks that index this working tree again after each commit, merge, and checkout
-([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
+([CLI](cli.md#code-hook-install)). `git reset --hard`, `git stash pop`, and
+`git rebase --abort` run none of those hooks, so run `code index` after them. The MCP `index_code` tool runs the same
 index on local directories inside the server's working directory or, when the server is started with
 `--allow-remote-code`, remote git URLs ([MCP](mcp.md#indexing-code)).
+
+## Code and notes in one store
+
+The git hooks and the MCP server both use the namespace `default` unless told
+otherwise, so indexed code and saved notes share one graph. `retrieve` ranks both
+together, and code that matches the question's words can push a note out of the
+context. Give the code its own namespace in the same store:
+
+```bash
+selfgraph --namespace code code hook install      # commits index into "code"
+selfgraph install claude                          # notes stay in "default"
+selfgraph --namespace code retrieve "who calls parse_config"
+```
+
+An agent reads the code graph after `use_namespace("code")` and returns to its notes with
+`use_namespace("default")`. Code that was indexed into `default` before stays there. To
+retire it, run `code index` on an empty folder, which removes the files it no longer finds.
 
 ## Several roots
 
@@ -1051,9 +1221,9 @@ versions above, for example:
 npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-javascript@0.25.0
 ```
 
-A missing grammar package skips its files as `grammar_missing`. When no file is
-parsed because of that, the result also carries a
-[`grammar_missing`](errors.md#grammar_missing) warning with the install command.
+A missing grammar package skips its files as `grammar_missing`, and the result
+carries a [`grammar_missing`](errors.md#grammar_missing) warning that names each
+such language with its file count and gives the install command.
 Resolving
 TypeScript and TSX also reads the scope queries the JavaScript grammar package
 ships, so install `tree-sitter-javascript` alongside `tree-sitter-typescript`;

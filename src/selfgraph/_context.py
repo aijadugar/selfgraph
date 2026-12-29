@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from itertools import count as count_from
 from typing import Literal, get_args
 
 from pydantic import TypeAdapter
 
 from ._payload import context_payload, quote_fence
-from .errors import ValidationError
+from .errors import SelfGraphError, ValidationError
 from .extraction.chunking import context_tokens
 from .models import ContextData, ContextRecord
 
@@ -85,36 +86,76 @@ def render_context(renderer: ContextFormat | ContextRenderer, data: ContextData,
         return "\n".join(map(_markdown_line, data.records))
     if renderer == "json":
         return _RECORDS.dump_json(data.records, exclude={"__all__": _PLACE}).decode()
-    rendered = renderer(data)
+    try:
+        rendered = renderer(data)
+    except SelfGraphError:
+        raise
+    except Exception as exc:
+        raise ValidationError(f"context renderer failed: {exc}", field="context_format") from exc
     if not isinstance(rendered, str):
         raise ValidationError("context renderer must return a string", field="context_format")
     return rendered
 
 
-def fit_context(
-    renderer: ContextFormat | ContextRenderer, data: ContextData, prompt: str, budget: int
-) -> tuple[str, list[ContextRecord]]:
-    """Render admitted context, keeping the longest prefix of records whose built-in rendering fits the budget.
+def _most(limit: int, fits: Callable[[int], bool]) -> int:
+    """Find the largest count that fits, when every smaller one does too.
 
-    @param renderer (ContextFormat | ContextRenderer): chosen renderer.
-    @param data (ContextData): subgraph and admitted records.
-    @param prompt (str): cached budgeted prompt text.
-    @param budget (int): the token budget.
-    @return (tuple[str, list[ContextRecord]]): the rendered context and the records it holds.
+    @param limit (int): the largest count to try.
+    @param fits (Callable[[int], bool]): whether a count fits; zero is taken to.
+    @return (int): the count.
     """
-    records = data.records
-
-    def render(m: int) -> str:
-        return render_context(renderer, ContextData(subgraph=data.subgraph, records=records[:m]), prompt)
-
-    text = render(len(records))
-    if renderer == "prompt" or callable(renderer) or context_tokens(text) <= budget:
-        return text, records
-    lo, hi = 0, len(records) - 1
+    lo, hi = 0, limit
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if context_tokens(render(mid)) <= budget:
+        if fits(mid):
             lo = mid
         else:
             hi = mid - 1
-    return render(lo), records[:lo]
+    return lo
+
+
+def fit_context(
+    renderer: ContextFormat | ContextRenderer,
+    data: ContextData,
+    prompt: str,
+    budget: int,
+    passage_budget: int,
+    spare: Collection[str],
+) -> tuple[str, list[ContextRecord]]:
+    """Render admitted context, cutting records until its built-in rendering fits the budget.
+
+    The last passages go first, until the facts fit or the passages are within their own share. Then the last
+    records go. Numbered records are numbered again without a gap.
+
+    @param renderer (ContextFormat | ContextRenderer): chosen renderer.
+    @param data (ContextData): subgraph and admitted records, passages first.
+    @param prompt (str): cached budgeted prompt text.
+    @param budget (int): the token budget.
+    @param passage_budget (int): the tokens passages may take when the graph records need the rest.
+    @param spare (Collection[str]): the ids of the graph records that leave their space to passages.
+    @return (tuple[str, list[ContextRecord]]): the rendered context and the records it holds.
+    """
+
+    def render(records: list[ContextRecord]) -> str:
+        return render_context(renderer, ContextData(subgraph=data.subgraph, records=records), prompt)
+
+    def fits(records: list[ContextRecord], tokens: int = budget) -> bool:
+        return context_tokens(render(records)) <= tokens
+
+    text = render(data.records)
+    if renderer == "prompt" or callable(renderer) or context_tokens(text) <= budget:
+        return text, data.records
+    passages = sum(record.kind == "passage" for record in data.records)
+    start = next((r.n for r in data.records if r.n is not None), 1)
+
+    facts = [record for record in data.records[passages:] if record.id not in spare]
+
+    def keep(count: int, graph: list[ContextRecord]) -> list[ContextRecord]:
+        numbers = count_from(start)
+        records = [*data.records[:count], *graph]
+        return [r if r.n is None else r.model_copy(update={"n": next(numbers)}) for r in records]
+
+    count = _most(passages, lambda n: fits(keep(n, facts)) or fits(data.records[:n], passage_budget))
+    kept = keep(count, data.records[passages:])
+    kept = kept[: _most(len(kept), lambda n: fits(kept[:n]))]
+    return render(kept), kept

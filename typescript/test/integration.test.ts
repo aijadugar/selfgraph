@@ -455,7 +455,9 @@ function suite(spec: StoreSpec) {
     await g.entities.create("X", "T", { id: "t:x" });
     await g.entities.create("Y", "T", { id: "t:y" });
     const rel = await g.relations.create("t:x", "KNOWS", "t:y");
-    const stance = new ValidationError("preference stance must be one of ['disinterest', 'preference'], got 'meh'");
+    const stance = new ValidationError("preference stance must be one of ['disinterest', 'preference'], got 'meh'", {
+      field: "stance",
+    });
     await expect(g.preferences.create("t:x", "likes", "t:y", { stance: "meh" as never })).rejects.toThrow(stance);
     await expect(g.preferences.list({ stance: "meh" as never })).rejects.toThrow(stance);
     const status = new ValidationError(
@@ -2165,7 +2167,8 @@ function suite(spec: StoreSpec) {
       const g = fresh({ extractor: annExtractor });
       await g.insert.text("Ann\n\n[][]", { source_id: "layout" });
       counter(fallback);
-      expect((await g.retrieve("Ann", { budget_tokens: 12 })).context).toBe("GRAPH | Ann [Person]");
+      expect((await g.retrieve("Ann", { budget_tokens: 7 })).context).toBe("GRAPH | Ann [Person]");
+      expect((await g.retrieve("Ann", { budget_tokens: 12 })).context).toBe("SOURCE | Ann\nSOURCE | \nSOURCE | [][]");
       await g.insert.text("Ann ".repeat(100), { source_id: "too-long" });
       expect((await g.retrieve("Ann", { budget_tokens: 5 })).context).toBe("GRAPH | Ann [Person]");
       const h = fresh();
@@ -2180,6 +2183,26 @@ function suite(spec: StoreSpec) {
       expect(context).not.toContain("GRAPH | A [P]");
       expect(context).not.toContain("GRAPH | B [P]");
       expect(fallback(context)).toBeLessThanOrEqual(7);
+    });
+
+    it.each([
+      [false, 13],
+      [true, 12],
+    ])("passages leave a fact the space it needs, numbered %s", async (numbered, most) => {
+      counter(fallback);
+      const head = (numbered ? "SOURCE #1 | " : "SOURCE | ").length;
+      for (const tokens of [most, most + 1]) {
+        const g = fresh();
+        const facts = {
+          entities: ["Ann", "Bo"].map((name) => ({ type: "P", name })),
+          relations: [{ from_entity: "p:ann", type: "KNOWS", to_entity: "p:bo" }],
+        };
+        await g.insert.text(`Ann ${"x".repeat(tokens * 4 - head - 4)}`, { source_id: "note", facts });
+        const { context_records: records } = await g.retrieve("Ann", { budget_tokens: 20, numbered });
+        expect(records.map((r) => r.kind).filter((kind) => kind !== "entity")).toEqual(
+          tokens > most ? ["relation"] : ["passage", "relation"],
+        );
+      }
     });
 
     it("does not pay fallback rounding for each real-tokenizer record", async ({ skip }) => {
@@ -2899,6 +2922,15 @@ describe("store setup errors", () => {
       }),
     );
     expect(() => new HydraDBStore("http://127.0.0.1:1")).toThrow(/is not a Bolt URI; use bolt:\/\/host:port$/);
+    expect(() => openDriver("localhost:7687", null, {})).toThrow(
+      new StoreError("'localhost:7687' has no scheme; add bolt://, as in bolt://host:port", {
+        code: "invalid_setting",
+        field: "uri",
+      }),
+    );
+    expect(() => openDriver("bolt://u:secret@localhost:99999", null, {})).toThrow(
+      "port 99999 in 'bolt://***@localhost:99999' is outside 1 to 65535",
+    );
     const tokens = Array.from({ length: 80 }, (_, i) => `'T${i}'`).join(", ");
     const syntax = err(
       "Memgraph.ClientError.MemgraphError.MemgraphError",
@@ -3325,13 +3357,13 @@ describe("property values", () => {
     expect((await g.preferences.update(pref.id, { properties: { x: null } })).properties).toEqual({});
 
     await expect(g.entities.create("Bob", "Person", { properties: { n: 9007199254740993n } } as never)).rejects.toThrow(
-      "properties integer 9007199254740993 is outside the safe range; store it as a string",
+      "properties integer is outside the safe range; store 'n' as a string",
     );
     expect((await g.entities.create("Max", "Person", { properties: { n: 2 ** 53 - 1 } })).properties).toEqual({
       n: 9007199254740991,
     });
     await expect(g.entities.create("Bob", "Person", { properties: { n: 2 ** 53 } })).rejects.toThrow(
-      "properties integer 9007199254740992 is outside the safe range; store it as a string",
+      "properties integer is outside the safe range; store 'n' as a string",
     );
     await expect(g.entities.update(e.id, { properties: { at: new Date() } } as never)).rejects.toThrow(
       "properties cannot hold Date values; use an ISO 8601 string",
@@ -3507,7 +3539,7 @@ describe("property values", () => {
     ];
     for (const call of calls) {
       await expect(call("nocolon")).rejects.toThrow(
-        /^entity id must be 'type:name', e\.g\. 'person:jane', got 'nocolon'$/,
+        /^entity id must be 'type:name', e\.g\. 'person:jane', got 'nocolon'; to look one up by name, /,
       );
     }
     for (const bad of ["jane", "person:", "person: ", ":x"]) {

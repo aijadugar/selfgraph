@@ -142,7 +142,7 @@ def test_399_unknown_store_option_is_coded():
     assert (exc.value.code, exc.value.field, exc.value.hint) == ("unknown_key", "max_db_sise", HINTS["unknown_key"])
     assert str(exc.value) == (
         f"unknown option 'max_db_sise' for {EmbeddedStore.__name__}; did you mean 'max_db_size'? "
-        "(valid options: buffer_pool_size, max_db_size, compression, read_only)"
+        "(valid options: buffer_pool_size, max_db_size, compression, read_only, busy_timeout)"
     )
 
 

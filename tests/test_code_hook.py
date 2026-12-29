@@ -13,12 +13,15 @@ from selfgraph.runtime import SETTING_KEYS
 
 HOOKS = ("post-commit", "post-merge", "post-checkout")
 LOG = '>"$(git rev-parse --git-dir)/selfgraph-hook.log" 2>&1 &'
+FRESH = 'selfgraph_log="$(git rev-parse --git-dir)/selfgraph-hook.log"; rm -f "$selfgraph_log" || :; '
+DONE = ' && echo "exit 0" || echo "exit $?"'
 START, END = "# >>> selfgraph code hook >>>\n", "# <<< selfgraph code hook <<<\n"
 
 
 def line(run="selfgraph code index ."):
     top = git("rev-parse", "--show-toplevel").strip()
-    return f'if [ "$(git rev-parse --show-toplevel)" = {shlex.quote(top)} ]; then ({run}) </dev/null {LOG} fi\n'
+    guard = f'if [ "$(git rev-parse --show-toplevel)" = {shlex.quote(top)} ]; then '
+    return f'{guard}{FRESH}( ({run}{DONE}) & ) </dev/null >"$selfgraph_log" 2>&1 || :; fi\n'
 
 
 def block():
@@ -83,10 +86,10 @@ def test_passes_flags_roots_and_folder_and_replaces_on_reinstall(capsys, repo):
     hook(capsys, "--store", "sqlite", "--namespace", "other", "--auth", "ignored", "--start-local")
     text = (repo / ".git/hooks/post-merge").read_text()
     assert text.count("selfgraph code hook >>>") == 1
-    assert "(cd app && selfgraph --store sqlite --namespace other --start-local code index .)" in text
+    assert "(cd app && selfgraph --store sqlite --namespace other --start-local code index . &&" in text
     hook(capsys, "--store", "sqlite", "--no-start-local")
     assert (
-        "(cd app && selfgraph --store sqlite --no-start-local code index .)"
+        "(cd app && selfgraph --store sqlite --no-start-local code index . &&"
         in (repo / ".git/hooks/post-merge").read_text()
     )
 
@@ -99,7 +102,7 @@ def test_keeps_other_hook_lines_and_removes_only_its_own(capsys, repo):
     code, out, _ = hook(capsys, "--remove")
     assert code == 0
     assert out == [
-        "post-commit: wrote .git/hooks/post-commit",
+        "post-commit: removed the selfgraph lines from .git/hooks/post-commit",
         "post-merge: removed .git/hooks/post-merge",
         "post-checkout: removed .git/hooks/post-checkout",
     ]
@@ -228,6 +231,27 @@ def test_never_writes_through_a_symlinked_hook(capsys, repo, dangling):
     assert (script.read_text() if script.exists() else None) == (None if dangling else "#!/bin/sh\necho team\n")
 
 
+def test_hook_and_install_say_when_code_and_notes_share_the_default_namespace(capsys, repo, monkeypatch):
+    monkeypatch.setattr("selfgraph.cli.check_server_store", lambda *_: None)
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
+
+    def notes(*argv):
+        assert main(list(argv)) == 0
+        return capsys.readouterr().err.count(f"note: {_install.SHARED_NAMESPACE}\n")
+
+    install = ("--store", "sqlite", "install", "claude")
+    assert notes(*install) == 0
+    assert notes("code", "hook", "install") == 1
+    assert notes(*install, "--dry-run") == 0
+    assert notes(*install) == 1
+    assert notes(*install, "--remove") == 0
+    assert notes("--namespace", "notes", *install) == 0
+    assert notes("-q", "code", "hook", "install") == 0
+    assert notes("--namespace", "code", "code", "hook", "install") == 0
+    assert notes(*install) == 0
+    assert notes("code", "hook", "install", "--remove") == 0
+
+
 def test_refuses_outside_a_git_repository(capsys, repo, tmp_path):
     os.chdir(tmp_path)
     code, _, err = hook(capsys)
@@ -257,7 +281,11 @@ def test_commit_runs_the_index_without_waiting_or_failing(capsys, repo, tmp_path
     log = repo / ".git/selfgraph-hook.log"
     while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert log.read_text() == "index failed\n"
+    while not log.read_text().endswith("exit 1\n") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert log.read_text() == "index failed\nexit 1\n"
+    assert main(["code", "hook", "status"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "last run: failed with exit 1, log ../.git/selfgraph-hook.log"
 
 
 def test_hook_runs_this_install_and_the_store_set_in_the_environment(capsys, repo, tmp_path, monkeypatch):
@@ -274,11 +302,92 @@ def test_hook_runs_this_install_and_the_store_set_in_the_environment(capsys, rep
     run = (repo / ".git/hooks/post-commit").read_text().splitlines()[2]
     flag = "-P" if sys.version_info >= (3, 11) else "-I"
     command = f"{sys.executable} {flag} -m selfgraph --store sqlite --uri /data/code.sqlite --namespace app"
-    assert f"; then ({command} code index .) <" in run
+    assert f"; ( ({command} code index .{DONE}) &" in run
 
 
 def test_hook_leaves_a_credential_set_in_the_environment_to_git(capsys, repo, monkeypatch):
     monkeypatch.setenv("SELFGRAPH_STORE", "neo4j")
     monkeypatch.setenv("SELFGRAPH_URI", "bolt://neo4j:s3cret@127.0.0.1:7687")
     assert hook(capsys)[0] == 0
-    assert "; then (selfgraph --store neo4j code index .) <" in (repo / ".git/hooks/post-commit").read_text()
+    assert f"; ( (selfgraph --store neo4j code index .{DONE}) &" in (repo / ".git/hooks/post-commit").read_text()
+
+
+def test_status_shows_what_each_hook_runs_and_how_the_last_run_ended(capsys, repo):
+    (repo / "app").mkdir()
+    os.chdir(repo / "app")
+    hook(capsys, "--namespace", "app")
+    (repo / ".git/hooks/post-merge").unlink()
+    assert main(["code", "hook", "status"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "post-commit: runs cd app && selfgraph --namespace app code index . from ../.git/hooks/post-commit",
+        "post-merge: not set in ../.git/hooks/post-merge",
+        "post-checkout: runs cd app && selfgraph --namespace app code index . from ../.git/hooks/post-checkout",
+        "last run: none, log ../.git/selfgraph-hook.log",
+    ]
+    for text, state in (("indexed\nexit 0\n", "ok"), ("indexing\n", "still running or no exit status")):
+        (repo / ".git/selfgraph-hook.log").write_text(text)
+        main(["code", "hook", "status"])
+        assert capsys.readouterr().out.splitlines()[-1].startswith(f"last run: {state}, log ")
+
+
+def test_status_goes_on_past_a_damaged_hook_and_reads_a_line_an_earlier_version_wrote(capsys, repo):
+    hook(capsys)
+    old = line().replace(FRESH + "( (", "(").replace(DONE + ") & ) </dev/null", ") </dev/null")
+    (repo / ".git/hooks/post-commit").write_text(f"#!/bin/sh\n{START}{old}{END}")
+    (repo / ".git/hooks/post-merge").write_text(f"#!/bin/sh\n{START}")
+    assert main(["code", "hook", "status"]) == 0
+    first, second, third, _ = capsys.readouterr().out.splitlines()
+    assert first == "post-commit: runs selfgraph code index . from .git/hooks/post-commit"
+    assert second.startswith("post-merge: cannot update '.git/hooks/post-merge': line 2 has ")
+    assert third == "post-checkout: runs selfgraph code index . from .git/hooks/post-checkout"
+    assert main(["install", "claude", "--remove"]) == 0
+    warned = capsys.readouterr().err.splitlines()[-1]
+    assert warned.startswith("warning: .git/hooks/post-commit, .git/hooks/post-checkout still run code index")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI is a shell script")
+def test_status_shows_the_newest_run_and_a_failure_under_errexit(capsys, repo, tmp_path, monkeypatch):
+    fake, go, runs = tmp_path / "fake-selfgraph", tmp_path / "go", tmp_path / "runs"
+    fake.write_text(
+        f'#!/bin/sh\necho x >> "{runs}"\n[ "$(wc -l < "{runs}")" -gt 1 ] && exit 0\n'
+        f'while [ ! -e "{go}" ]; do sleep 0.05; done\nexit 3\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr("selfgraph.cli.server_command", lambda bare=True: (str(fake), ["mcp"]))
+    (repo / ".git/hooks/post-commit").write_text("#!/bin/sh\nset -e\n")
+    hook(capsys)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+
+    def last(state):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            main(["code", "hook", "status"])
+            shown = capsys.readouterr().out.splitlines()[-1]
+            if shown.startswith(f"last run: {state}, log "):
+                return True
+            time.sleep(0.05)
+        return False
+
+    git(*commit)
+    deadline = time.monotonic() + 20
+    while not runs.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    git(*commit)
+    assert last("ok")
+    go.touch()
+    time.sleep(0.5)
+    assert last("ok")
+    runs.unlink()
+    git(*commit)
+    assert last("failed with exit 3")
+
+
+def test_install_remove_names_the_hooks_it_leaves(capsys, repo):
+    assert main(["install", "claude", "--remove"]) == 0
+    assert "code hook" not in capsys.readouterr().err
+    hook(capsys)
+    assert main(["install", "claude", "--remove"]) == 0
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "warning: .git/hooks/post-commit, .git/hooks/post-merge, .git/hooks/post-checkout still run code index in "
+        "the background; remove them with selfgraph code hook install --remove"
+    )

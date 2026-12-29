@@ -70,7 +70,7 @@ const SEEK_BATCH = 256;
 const PROP_IN_KEYS = 512;
 const PROP_IN_BATCH = 170;
 const PARALLEL = 32;
-const SEEK_CHUNK = 8;
+const SEEK_CHUNK = 32;
 const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_PAUSE_MS = 25;
 const HANDSHAKE_MAX_PAUSE_MS = 1_000;
@@ -608,9 +608,9 @@ interface Lease {
 }
 
 export type HydraDBStoreOptions = BoltStoreOptions & {
-  tenant?: string | null;
-  sub_tenant?: string | null;
-  read_timeout?: number | null;
+  tenant?: string | null | undefined;
+  sub_tenant?: string | null | undefined;
+  read_timeout?: number | null | undefined;
 };
 
 const MAX_DATABASE_BYTES = 255;
@@ -1216,17 +1216,37 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Check connectivity, credentials, and the HydraDB version with one read.
+   * Read once and return the name and version the server reports.
+   *
+   * @return (Promise<string | undefined>): the server agent.
    */
-  async initialize(): Promise<void> {
-    this.requireOpen();
-    await this.answer(() => this.driver.verifyConnectivity({ database: this.database }));
-    const agent = await this.answer(() =>
+  private serverAgent(): Promise<string | undefined> {
+    return this.answer(() =>
       this.inSession(async (session) => {
         const { summary } = await session.run("MATCH (n:_SgInit) RETURN count(*) AS n");
         return summary.server.agent;
       }),
     );
+  }
+
+  /**
+   * The server's version as HydraDB/<version>, or the name and version it reports when it is another one.
+   *
+   * @return (Promise<string>): the version.
+   */
+  async _serverVersion(): Promise<string> {
+    const agent = String(await this.serverAgent());
+    const version = SERVER_VERSION.exec(agent);
+    return version ? `HydraDB/${version[1]}` : agent;
+  }
+
+  /**
+   * Check connectivity, credentials, and the HydraDB version with one read.
+   */
+  async initialize(): Promise<void> {
+    this.requireOpen();
+    await this.answer(() => this.driver.verifyConnectivity({ database: this.database }));
+    const agent = await this.serverAgent();
     const version = typeof agent === "string" ? SERVER_VERSION.exec(agent) : null;
     if (version === null) return;
     const numbers = version.slice(2, 5).map(Number);

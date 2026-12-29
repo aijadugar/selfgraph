@@ -20,7 +20,8 @@ targets a reference resolver finds for the same call sites:
 Jedi and the checker run in process over the indexer's own parse of the root,
 without a graph store. The SCIP indexers run in a pinned Docker image each, and
 `scip_reference.py` turns the index they write into the same reference file the
-checker writes. Nothing here is part of the package.
+checker writes, with the reader `code index --scip` uses. Nothing else here is
+part of the package.
 
 Lua, Julia, Bash, Elixir, and Solidity have no reference here: none has a SCIP
 indexer, and no other resolver for them reports the declaration a call reaches

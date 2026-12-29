@@ -2,7 +2,7 @@
 name: selfgraph
 description: >-
   Build and read a versioned knowledge graph from text with SelfGraph.
-  Use for graph memory, typed facts, source passages, traversal, and code indexing,
+  Use for context graphs, typed facts, source passages, traversal, and code indexing,
   and as long-term memory for a coding agent through the MCP server.
 ---
 

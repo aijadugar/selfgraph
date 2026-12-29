@@ -8,6 +8,7 @@ from typing_extensions import Unpack
 
 from .. import _ops
 from .._execution import _store_call
+from .._tracing import trace_methods
 from ..errors import ValidationError
 from ..ids import _canonical_id
 from ..models import DecisionTrace, DeleteResult, Page, Status, _NoOptions, check_options
@@ -204,3 +205,6 @@ class Decisions(Resource):
         _ops._validate_own_id("decision", id)
         counts: dict[str, Any] = dict(await self._c._write(_ops.delete_trace, id))
         return DeleteResult(**counts)
+
+
+trace_methods(Decisions, ("create", "list", "update", "delete"))

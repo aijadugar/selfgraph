@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
   merge_group:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,13 +21,13 @@ concurrency:
 
 jobs:
   sandboxed-sync:
-    needs: typescript-build
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'merge_group' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
-        node: ${{ fromJSON(github.event_name == 'merge_group' && '["20.19.0", "22"]' || '["20.19.0"]') }}
+        os: ${{ fromJSON(contains(fromJSON('["merge_group", "schedule", "workflow_dispatch"]'), github.event_name) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        node: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["20.19.0", "22"]' || '["20.19.0"]') }}
     env:
       SELFGRAPH_TEST_PREBUILT: "1"
     steps:
@@ -39,12 +42,10 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: typescript/package-lock.json
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: typescript-dist
-          path: typescript/dist
       - run: python -m pip install . pytest
       - run: npm ci --ignore-scripts
+        working-directory: typescript
+      - run: npm run build
         working-directory: typescript
       - run: python -m pytest --confcutdir=tests tests/test_sync_path_race.py -q
       - run: npx vitest run test/syncPathRace.test.ts --maxWorkers=1
@@ -53,6 +54,45 @@ jobs:
         working-directory: typescript
       - run: npx vitest run test/install.test.ts -t "adds the native reader" --maxWorkers=1
         working-directory: typescript
+
+  python-cache:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: deps
+          save-cache: true
+          cache-dependency-glob: pyproject.toml
+          python-version: ${{ matrix.python-version }}
+      - run: uv pip install --system ".[dev,tokenizer,kuzu,ladybug,falkordb,code,llm,postgres]" pyright==1.1.414
+
+  node-cache:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node-deps
+        with:
+          node-version: ${{ matrix.node-version }}
 
   lint:
     runs-on: ubuntu-latest
@@ -67,7 +107,8 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: lint
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -85,66 +126,37 @@ jobs:
         env:
           SELFGRAPH_PY: python
 
-  python-build:
+  wheel:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: python-build
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
       - run: uv build
       - run: uvx twine check dist/*
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: python-dist
-          path: dist/
-          retention-days: 7
-
-  build:
-    needs: python-build
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          prune-cache: false
-          cache-suffix: wheel-${{ matrix.python-version }}
-          cache-dependency-glob: pyproject.toml
-          python-version: ${{ matrix.python-version }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)"
-      - run: python -c "import selfgraph; from selfgraph import SelfGraph; print(selfgraph.__version__)"
+      - run: |
+          for version in 3.10 3.11 3.12 3.13; do
+            uv run --isolated --no-project --python "$version" --with "$(ls dist/*.whl)" \
+              python -c "import sys, selfgraph; from selfgraph import SelfGraph; print(sys.version_info[:2], selfgraph.__version__)"
+          done
 
   pytest-tests:
-    needs: python-build
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'merge_group' && '["3.10", "3.11", "3.12", "3.13"]' || '["3.10"]') }}
-        shard: [1, 2]
+        python-version: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["3.10", "3.11", "3.12", "3.13"]' || github.event_name == 'merge_group' && '["3.10", "3.13"]' || '["3.10"]') }}
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,21 +168,18 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: pytest-${{ matrix.python-version }}
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: ${{ matrix.python-version }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,kuzu,code,llm,ladybug]"
+      - run: uv pip install --system --refresh-package selfgraph ".[dev,tokenizer,kuzu,code,llm,ladybug]"
       - name: Run every test on every Python version
         run: |
           cov=()
           if [ "$PYTHON_VERSION" = "3.12" ]; then
             cov=(--cov=selfgraph --cov-report=term)
           fi
-          pytest -n auto --dist worksteal --durations=10 --test-shard "$SHARD/2" "${cov[@]}"
+          pytest -n auto --dist worksteal --durations=10 --test-shard "$SHARD/3" "${cov[@]}"
         env:
           COVERAGE_CORE: sysmon
           KUZU_PATH: ${{ runner.temp }}/selfgraph-kuzu
@@ -178,38 +187,14 @@ jobs:
           SELFGRAPH_TEST_STORES: kuzu
           SHARD: ${{ matrix.shard }}
 
-  typescript-build:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: typescript
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: bundle
-        with:
-          path: typescript/dist
-          key: tsup-${{ runner.os }}-${{ hashFiles('typescript/src/**', 'typescript/package*.json', 'typescript/ts*.json', 'typescript/tsup.config.ts', 'src/selfgraph/code/languages.json', 'src/selfgraph/code/queries/*.scm') }}
-      - if: steps.bundle.outputs.cache-hit != 'true'
-        uses: ./.github/actions/node-deps
-      - if: steps.bundle.outputs.cache-hit != 'true'
-        run: npm run build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: typescript-dist
-          path: typescript/dist/
-          retention-days: 7
-
   typescript-tests:
-    needs: typescript-build
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node-version: ${{ fromJSON(github.event_name == 'merge_group' && '["20", "22", "24"]' || '["20"]') }}
-        shard: [1, 2, 3]
+        node-version: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["20", "22", "24"]' || github.event_name == 'merge_group' && '["20", "24"]' || '["20"]') }}
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: typescript
@@ -220,15 +205,12 @@ jobs:
       - uses: ./.github/actions/node-deps
         with:
           node-version: ${{ matrix.node-version }}
-          test-shard: ${{ matrix.shard }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: typescript-dist
-          path: typescript/dist
+      - run: npm run build
+        working-directory: typescript
       - run: |
-          SELFGRAPH_TEST_PARTS="$(node scripts/testShard.mjs --shard "$SHARD/3" --parts)"
+          SELFGRAPH_TEST_PARTS="$(node scripts/testShard.mjs --shard "$SHARD/4" --parts)"
           export SELFGRAPH_TEST_PARTS
-          node scripts/testShard.mjs --shard "$SHARD/3" | xargs npm test --
+          node scripts/testShard.mjs --shard "$SHARD/4" | xargs npm test --
         env:
           SELFGRAPH_TEST_STORES: kuzu
           SELFGRAPH_TEST_PREBUILT: "1"
@@ -243,7 +225,7 @@ jobs:
           node -e "console.log('cjs', require('@hydradb/selfgraph').version)"
 
   conformance-tests:
-    needs: [python-build, typescript-build]
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -256,19 +238,14 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: conformance
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
       - uses: ./.github/actions/node-deps
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: typescript-dist
-          path: typescript/dist
-      - run: uv pip install --system "$(ls dist/*.whl)[tokenizer,kuzu,code]"
+      - run: npm run build
+        working-directory: typescript
+      - run: uv pip install --system --refresh-package selfgraph ".[tokenizer,kuzu,code]"
       - run: node scripts/testShard.mjs --python-pairs | xargs npm test --
         working-directory: typescript
         env:
@@ -278,13 +255,13 @@ jobs:
       - run: make probes
 
   backends-python:
-    needs: [python-build]
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(github.event_name == 'merge_group' && '[
+          ${{ fromJSON(contains(fromJSON('["merge_group", "schedule", "workflow_dispatch"]'), github.event_name) && '[
           {"store": "neo4j", "shard": 1, "shards": 3, "workers": 2, "databases": 2},
           {"store": "neo4j", "shard": 2, "shards": 3, "workers": 2, "databases": 2},
           {"store": "neo4j", "shard": 3, "shards": 3, "workers": 2, "databases": 2},
@@ -320,14 +297,11 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: backend
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,falkordb,code,ladybug]"
+      - run: uv pip install --system --refresh-package selfgraph ".[dev,tokenizer,falkordb,code,ladybug]"
       - run: .github/scripts/db.sh wait "$STORE"
       - run: pytest -n "$WORKERS" --dist worksteal --durations=10 --store-tests-only --test-shard "$SHARD/$SHARDS"
         env:
@@ -344,13 +318,13 @@ jobs:
           done
 
   backends-typescript:
-    needs: [python-build, typescript-build]
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(github.event_name == 'merge_group' && '[
+          ${{ fromJSON(contains(fromJSON('["merge_group", "schedule", "workflow_dispatch"]'), github.event_name) && '[
           {"store": "neo4j", "shard": 1, "shards": 3},
           {"store": "neo4j", "shard": 2, "shards": 3},
           {"store": "neo4j", "shard": 3, "shards": 3},
@@ -387,21 +361,14 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: backend
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,falkordb,code]"
+      - run: uv pip install --system --refresh-package selfgraph ".[dev,tokenizer,falkordb,code]"
       - uses: ./.github/actions/node-deps
-        with:
-          test-shard: ${{ matrix.shard }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: typescript-dist
-          path: typescript/dist
+      - run: npm run build
+        working-directory: typescript
       - run: .github/scripts/db.sh wait "$STORE"
       - run: |
           SELFGRAPH_TEST_PARTS="$(node scripts/testShard.mjs --store-only --shard "$SHARD/$SHARDS" --parts)"
@@ -421,13 +388,12 @@ jobs:
           done
 
   postgres:
-    needs: [python-build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        pg: ${{ fromJSON(github.event_name == 'merge_group' && '["16", "17"]' || '["17"]') }}
+        pg: ${{ fromJSON(github.event_name != 'pull_request' && '["16", "17"]' || '["17"]') }}
     env:
       PG: ${{ matrix.pg }}
       HYDRADB_REF: 58390740c6d7f0b2f572b5c0c0170ef59da4a3c5
@@ -460,14 +426,11 @@ jobs:
         with:
           enable-cache: true
           prune-cache: false
-          cache-suffix: postgres
+          cache-suffix: deps
+          save-cache: false
           cache-dependency-glob: pyproject.toml
           python-version: "3.12"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-dist
-          path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)[dev,kuzu,postgres]"
+      - run: uv pip install --system --refresh-package selfgraph ".[dev,kuzu,postgres]"
       - run: pytest tests/test_pg_hydradb_store.py -v -rs
         env:
           KUZU_PATH: ${{ runner.temp }}/selfgraph-kuzu
@@ -477,55 +440,29 @@ jobs:
         env:
           SELFGRAPH_TEST_PREBUILT: "1"
 
-  backends:
-    if: always()
-    needs: [backends-python, backends-typescript, postgres]
-    runs-on: ubuntu-slim
-    strategy:
-      fail-fast: false
-      matrix:
-        store: [neo4j, memgraph, falkordb, sqlite]
-    steps:
-      - run: test "$PYTHON_RESULT" = success && test "$TYPESCRIPT_RESULT" = success && test "$POSTGRES_RESULT" = success
-        env:
-          PYTHON_RESULT: ${{ needs.backends-python.result }}
-          TYPESCRIPT_RESULT: ${{ needs.backends-typescript.result }}
-          POSTGRES_RESULT: ${{ needs.postgres.result }}
-
-  pytest:
-    if: always()
-    needs: pytest-tests
-    runs-on: ubuntu-slim
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-    steps:
-      - run: test "$RESULT" = success
-        env:
-          RESULT: ${{ needs.pytest-tests.result }}
-
-  typescript:
-    if: always()
-    needs: typescript-tests
-    runs-on: ubuntu-slim
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: ["20", "22", "24"]
-    steps:
-      - run: test "$RESULT" = success
-        env:
-          RESULT: ${{ needs.typescript-tests.result }}
-
-  conformance:
-    if: always()
-    needs: [conformance-tests, sandboxed-sync]
+  ci:
+    if: always() && github.event_name != 'push'
+    needs:
+      [sandboxed-sync, lint, wheel, pytest-tests, typescript-tests, conformance-tests, backends-python, backends-typescript, postgres]
     runs-on: ubuntu-slim
     steps:
       - run: |
-          test "$RESULT" = success
-          test "$SYNC_RESULT" = success
+          echo "$RESULTS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"
         env:
-          RESULT: ${{ needs.conformance-tests.result }}
-          SYNC_RESULT: ${{ needs.sandboxed-sync.result }}
+          RESULTS: ${{ toJSON(needs) }}
+
+  nightly-failed:
+    if: failure() && github.event_name == 'schedule'
+    needs: ci
+    runs-on: ubuntu-slim
+    permissions:
+      issues: write
+    steps:
+      - run: |
+          number="$(gh issue list --state open --search 'in:title "Nightly CI failed"' --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then gh issue comment "$number" --body "$RUN"; else gh issue create --title "Nightly CI failed" --body "$RUN"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

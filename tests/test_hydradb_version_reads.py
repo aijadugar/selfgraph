@@ -441,13 +441,13 @@ def test_property_in_lists_dedupe_and_batch_inside_the_index_alternative_limit(m
         assert any("UNWIND $rows" in query for query, _ in calls)
         matches = [(q, p) for q, p in calls if "RETURN n.doc" in q]
         (dup_q, dup_p), *rest, (flag_q, flag_p) = matches
-        over, rank, rank_over = rest[:65], rest[65:87], rest[87:]
+        over, rank, rank_over = rest[:17], rest[17:23], rest[23:]
         assert "n.`type` IN $in0" in dup_q and "NOT (NOT" not in dup_q
         assert dup_p["in0"] == ["T0", "T1"]
         assert all("n.`type` IN $in0" in q and "NOT (NOT" not in q for q, _ in over)
         assert [v for _, p in over for v in p["in0"]] == [f"T{i}" for i in range(513)]
         assert all("n.`rank` IN $in0" in q and "NOT (NOT" not in q for q, _ in rank + rank_over)
-        assert [len(p["in0"]) for _, p in rank] == [8] * 21 + [2]
+        assert [len(p["in0"]) for _, p in rank] == [32] * 5 + [10]
         assert [v for _, p in rank for v in p["in0"]] == list(range(170))
         assert all(p["skip"] == 0 and p["limit"] == 1000 for _, p in rank)
         assert [v for _, p in rank_over for v in p["in0"]] == list(range(171))
@@ -472,7 +472,7 @@ def test_a_list_past_the_index_limit_is_sought_in_chunks_and_pages_in_id_order(m
         try:
             page = await store.match_nodes("ns", "Evidence", any_of={"target_id": many}, skip=300, limit=250)
             assert [row["id"] for row in page] == [f"evidence:{i:04}" for i in range(300, 550)]
-            assert len(calls) == 125 and all(len(p["in0"]) == 8 and "NOT (NOT" not in q for q, p in calls)
+            assert [len(p["in0"]) for _, p in calls] == [32] * 31 + [8] and all("NOT (NOT" not in q for q, p in calls)
 
             calls.clear()
             await store.match_nodes("ns", "Evidence", any_of={"source_id": many, "target_id": ["x:0001"]})

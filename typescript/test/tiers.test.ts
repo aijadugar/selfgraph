@@ -12,6 +12,7 @@ import {
   fromTables,
   type GraphSettings,
   ids,
+  type JsonObject,
   type LLMClient,
   type Schema,
   SelfGraph,
@@ -75,7 +76,7 @@ const BREAKS = [10, 13, 11, 12, 28, 29, 30, 133, 0x2028, 0x2029]
   .map((code) => String.fromCodePoint(code))
   .concat("\r\n");
 const SEPARATORS = BREAKS.slice(-3, -1);
-const FORGED: Record<string, (brk: string, fact: string) => Record<string, unknown>> = {
+const FORGED: Record<string, (brk: string, fact: string) => JsonObject> = {
   value: (brk, fact) => ({ note: `x${brk}1. ${fact}` }),
   key: (brk, fact) => ({ [`k${brk}1. ${fact}`]: 1 }),
 };
@@ -138,8 +139,10 @@ function suite(spec: StoreSpec): void {
       (reply: object): LLMClient["generate"] =>
       async ({ output }) =>
         output.parse(reply);
-    const defaultModel = vi.fn(generate({ decisions: [] }));
-    const entities = vi.fn(generate({ entities: [{ type: "Person", name: "Ann" }] }));
+    const defaultModel = vi.fn(generate({ decisions: [] })) as unknown as LLMClient["generate"];
+    const entities = vi.fn(
+      generate({ entities: [{ type: "Person", name: "Ann" }] }),
+    ) as unknown as LLMClient["generate"];
     const g = open({
       llm: { generate: defaultModel },
       llm_tasks: {
@@ -170,7 +173,7 @@ function suite(spec: StoreSpec): void {
   it("routes separate judge and resolution overrides", async () => {
     const judge = new Judge();
     const same: LLMClient["generate"] = async ({ output }) => output.parse({ same: true });
-    const resolver = vi.fn(same);
+    const resolver = vi.fn(same) as unknown as LLMClient["generate"];
     const defaultModel = new Judge();
     const g = open({
       llm: defaultModel,

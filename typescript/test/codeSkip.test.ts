@@ -7,11 +7,14 @@ import * as parse from "../src/code/parse.js";
 import type { CodeIndexResult } from "../src/index.js";
 import { freshGraphs, KUZU_SPEC, tempDir } from "./helpers.js";
 
-const grammars = vi.hoisted(() => ({ installed: true }));
+const grammars = vi.hoisted(() => ({ installed: true, missing: "" }));
 
 vi.mock("../src/code/parse.js", async (original) => {
   const real = await original<typeof import("../src/code/parse.js")>();
-  return { ...real, available: (language: string) => grammars.installed && real.available(language) };
+  return {
+    ...real,
+    available: (language: string) => grammars.installed && language !== grammars.missing && real.available(language),
+  };
 });
 
 /**
@@ -79,6 +82,27 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
     expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 2);
   });
 
+  it("names each language whose grammar is missing when another language was parsed", async () => {
+    const root = join(dir, "mixed");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "a.py"), "def a():\n    pass\n");
+    for (const name of ["b", "c"]) writeFileSync(join(root, `${name}.rb`), `def ${name}\nend\n`);
+    grammars.missing = "ruby";
+    try {
+      const result = await open().code.index(root);
+      expect(statuses(result)).toEqual({ "a.py": "added" });
+      expect(result.warnings.map((w) => [w.code, w.message])).toEqual([
+        [
+          "grammar_missing",
+          'no grammar is installed for Ruby (2 files), so these files were not parsed; install them with pip install "selfgraph' +
+            '[code]" in Python, or npm install web-tree-sitter tree-sitter-ruby in TypeScript',
+        ],
+      ]);
+    } finally {
+      grammars.missing = "";
+    }
+  });
+
   it("keeps only a language or grammar skip's index and warns when no grammar is installed", async () => {
     const root = join(dir, "proj");
     mkdirSync(root, { recursive: true });
@@ -97,8 +121,8 @@ describe.skipIf(!parse.available("python"))("skipped code files", () => {
       expect(bare.warnings.map((w) => [w.code, w.message])).toEqual([
         [
           "grammar_missing",
-          'no file was parsed because no grammar is installed for Python; install them with pip install "selfgraph' +
-            '[code]" in Python, or npm install web-tree-sitter and the grammar packages of your languages in TypeScript',
+          'no grammar is installed for Python (1 file), so these files were not parsed; install them with pip install "selfgraph' +
+            '[code]" in Python, or npm install web-tree-sitter tree-sitter-python in TypeScript',
         ],
       ]);
     } finally {

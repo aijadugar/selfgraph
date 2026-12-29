@@ -6,6 +6,7 @@ import {
   TransientError,
   ValidationError,
 } from "./errors.js";
+import { namespaceProblem } from "./ids.js";
 import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { activeStores, activeWrites, activeWriteWarnings, warnSchema } from "./internal/execution.js";
 import { Lazy } from "./internal/lazy.js";
@@ -13,6 +14,7 @@ import { log } from "./internal/log.js";
 import { deepEqual, pyRepr } from "./internal/py.js";
 import type { UsageReporter } from "./internal/telemetry.js";
 import { sleep, upcoming } from "./internal/time.js";
+import { openSpan, traced } from "./internal/tracing.js";
 import { type LLMTasks, taskCap } from "./llm/tasks.js";
 import type { InsertWarning } from "./models.js";
 import {
@@ -38,8 +40,9 @@ import {
   requireSchemaForMode,
   requireSchemaNotOlder,
   type SchemaMode,
+  schemaChanges,
 } from "./schema.js";
-import { dropRows } from "./snapshot.js";
+import { dropRows, holdsRows, migrationReceipt } from "./snapshot.js";
 import { clamp, type Level, type RerankTier, requireTier, type SeedTier } from "./tiers.js";
 
 const MAX_TX_RETRIES = 12;
@@ -261,10 +264,22 @@ export class GraphAccess {
    * @param incoming (unknown): the schema the coming write stores, which strict mode accepts, or null.
    */
   private async prepare(incoming: unknown = null): Promise<void> {
-    await this.store.initialize();
-    warnUnisolated(this.store);
-    await this.loadSchema();
-    requireSchemaForMode(this.schemaMode, this.schema ?? incoming);
+    await traced("selfgraph.open", { "selfgraph.namespace": this.namespace }, async () => {
+      await this.store.initialize();
+      warnUnisolated(this.store);
+      const problem = namespaceProblem(this.namespace);
+      if (
+        problem !== null &&
+        !migrationReceipt.getStore() &&
+        !(await this.readNow((store, ns) => holdsRows(store, ns)))
+      ) {
+        if ((await this.readNow((store, ns) => storedSchema(store, ns))) === null) {
+          throw new ValidationError(problem, { field: "namespace" });
+        }
+      }
+      await this.loadSchema();
+      requireSchemaForMode(this.schemaMode, this.schema ?? incoming);
+    });
   }
 
   /**
@@ -286,8 +301,9 @@ export class GraphAccess {
     } else if (outdated !== null) {
       log(`${outdated}; this graph's writes fail with schema_outdated`);
     } else if (document !== null && !deepEqual(stored, this.schema)) {
+      const changes = stored === null ? "" : schemaChanges(stored, this.schema);
       log(
-        `namespace ${pyRepr(this.namespace)} stores a different schema; this graph uses the one passed and stores it on its next write`,
+        `namespace ${pyRepr(this.namespace)} stores a different schema${changes ? ` (${changes})` : ""}; this graph uses the one passed and stores it on its next write`,
       );
     }
     this.schemaUnsaved = !deepEqual(stored, this.schema);
@@ -488,9 +504,11 @@ export class GraphAccess {
   private async runWrite<T>(op: GraphOp<T>, bump: boolean): Promise<T> {
     const bumps = bump && !this.store.seedCandidates;
     for (let attempt = 0; ; attempt++) {
+      const locked = await openSpan("selfgraph.write.lock");
       try {
         const written = await this.store.transaction((tx) =>
           withClaims(() => {
+            locked();
             const found: InsertWarning[] = [];
             return activeWriteWarnings.run(found, async () => {
               if (bumps && this.store.lockRefreshesReads === false) await bumpWriteGeneration(tx, this.namespace);
@@ -504,6 +522,7 @@ export class GraphAccess {
         this.schemaUnsaved = false;
         return written;
       } catch (exc) {
+        locked(exc);
         if (!(exc instanceof TransientError) || this.store.waitsForWriters) throw exc;
         if (attempt === MAX_TX_RETRIES - 1) {
           throw new TransientError(
@@ -512,7 +531,9 @@ export class GraphAccess {
             { cause: exc, code: exc.code },
           );
         }
-        await sleep(Math.random() * Math.min(TX_RETRY_BASE_DELAY_MS * 2 ** attempt, TX_RETRY_MAX_DELAY_MS));
+        const backoff = Math.min(TX_RETRY_BASE_DELAY_MS * 2 ** attempt, TX_RETRY_MAX_DELAY_MS);
+        const retry = { "selfgraph.attempt": attempt + 1, "selfgraph.retry.code": exc.code };
+        await traced("selfgraph.write.retry", retry, () => sleep(Math.random() * backoff));
       } finally {
         this.seedIndex.clear();
         this.answerIndex.clear();

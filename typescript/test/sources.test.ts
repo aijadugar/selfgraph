@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 
 import {
   decisionId,
+  type FactsInput,
   type LLMClient,
   NotFoundError,
   preferenceId,
@@ -24,7 +25,7 @@ const ADVISES = { from_entity: "person:ann", type: "ADVISES", to_entity: "compan
 
 const OWNS = { from_entity: "person:ann", type: "WORKS_ON", to_entity: "service:billing" };
 const owns = relationId(OWNS.from_entity, OWNS.type, OWNS.to_entity);
-const billing = (owner?: string | null, role?: string | null) => ({
+const billing = (owner?: string | null, role?: string | null): FactsInput => ({
   entities: [
     { type: "Service", name: "Billing", properties: owner ? { owner } : {} },
     { type: "Person", name: "Ann" },
@@ -460,7 +461,7 @@ function suite(spec: StoreSpec): void {
       for (const [i, source_id] of (first === "hand" ? ["wiki", "note"] : ["wiki", first, "note"]).entries()) {
         const year = i === 2 ? 2099 : 2021;
         const { entities, relations } = billing(null, source_id === "note" ? "lead" : null);
-        const facts = { entities, relations: [{ ...relations[0]!, event_time: `${year}-01-01` }] };
+        const facts = { entities, relations: [{ ...relations![0]!, event_time: `${year}-01-01` }] };
         await g.insert.text(`${source_id} on Billing in ${year}.`, { source_id, facts });
       }
       if (first === "hand") await g.relations.update(owns, { remove_properties: ["role"], event_time: "2099-01-01" });
@@ -515,6 +516,189 @@ function suite(spec: StoreSpec): void {
     reply = { entities: [service] };
     await g.insert.sync({ note: "Billing." });
     expect((await g.entities.get("service:billing"))!.properties).toEqual({});
+  });
+
+  it.each(["retire", "replace", "sync"])("takes back the aliases only a withdrawn source added: %s", async (mode) => {
+    const g = open();
+    const ann = PEOPLE[0]!;
+    await g.entities.create("Ann", "Person", { aliases: ["Annie"] });
+    const named = { entities: [{ ...ann, aliases: ["Bob Stone", "Annie", "Nan"] }] };
+    await g.insert.text("Ann, also Bob Stone, Annie or Nan.", { source_id: "crm", facts: named });
+    await g.insert.facts({ entities: [{ ...ann, aliases: ["nan"] }] }, { source_id: "wiki" });
+
+    if (mode === "retire") await g.sources.retire("crm");
+    else if (mode === "sync") await g.insert.sync({ crm: "" });
+    else {
+      const facts = { entities: [ann] };
+      const [entity] = (await g.insert.text("Ann.", { source_id: "crm", facts, replace_source: true })).entities;
+      expect([entity!.aliases, entity!.outcome]).toEqual([["Annie", "Nan"], "updated"]);
+    }
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual(["Annie", "Nan"]);
+    await g.insert.facts({
+      entities: [{ type: "Person", name: "Bob Stone" }, PEOPLE[1]!],
+      relations: [{ ...WORKS, from_entity: "person:bob-stone" }],
+    });
+    expect((await g.relations.list()).items.map((r) => r.from_entity)).toEqual(["person:bob-stone"]);
+
+    await g.sources.retire("wiki");
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual(["Annie"]);
+  });
+
+  it.each([
+    ["update", false],
+    ["update", true],
+    ["insert", false],
+    ["insert", true],
+  ])("keeps an alias written by hand with %s, its source retired first: %s", async (by, retired) => {
+    const g = open();
+    const named = { entities: [{ ...PEOPLE[0]!, aliases: ["Annie"] }] };
+    await g.insert.facts(named, { source_id: "crm" });
+    if (retired) {
+      await g.sources.retire("crm");
+      expect((await g.entities.get("person:ann"))!.aliases).toEqual([]);
+    }
+    if (by === "update") await g.entities.update("person:ann", { aliases: ["annie"] });
+    else await g.insert.facts(named);
+    await g.insert.facts(named, { source_id: "wiki" });
+    for (const source of ["crm", "wiki"]) await g.sources.retire(source);
+    expect((await g.entities.get("person:ann"))!.aliases.map((a) => a.toLowerCase())).toEqual(["annie"]);
+  });
+
+  it("keeps an alias a merged entity had by hand after the merge is undone", async () => {
+    const g = open();
+    await g.insert.facts({ entities: [{ ...PEOPLE[0]!, aliases: ["Annie"] }] }, { source_id: "crm" });
+    await g.entities.create("Bob", "Person", { aliases: ["Annie"] });
+    const { merges } = await g.entities.merge("person:ann", "person:bob");
+    await g.sources.retire("crm");
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual(["Annie", "Bob"]);
+    await g.entities.unmerge(merges[0]!.id);
+    expect((await g.entities.get("person:bob"))!.aliases).toEqual(["Annie"]);
+  });
+
+  it("does not bring back the alias of a replaced text that is replayed", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    const ann = { ...PEOPLE[0]!, aliases: ["Annie"] };
+    const put = (year: number, person: { type: string; name: string }) =>
+      g.insert.text(`About ${person.name}.`, {
+        source_id: "crm",
+        event_time: `${year}-01-01`,
+        replace_source: true,
+        facts: { entities: [person] },
+      });
+    await put(2020, ann);
+    await put(2021, { type: "Person", name: "Bob" });
+    expect((await put(2020, ann)).entities[0]!.aliases).toEqual([]);
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual([]);
+  });
+
+  it("keeps the aliases a merged entity brought when its source is retired", async () => {
+    const g = open();
+    const lee = { type: "Person", name: "A Lee", aliases: ["Annie", "Al"] };
+    await g.insert.facts({ entities: [lee] }, { source_id: "crm" });
+    await g.entities.create("Ann", "Person", { aliases: ["Annie"] });
+    await g.entities.merge("person:ann", "person:a-lee");
+    await g.sources.retire("crm");
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual(["Annie", "Al", "A Lee"]);
+  });
+
+  it.each([false, true])("keeps an alias that names a merged entity, merged again: %s", async (again) => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Bob Stone", "Person", { aliases: ["Bobby"] });
+    const bob = { type: "Person", name: "Bob Stone" };
+    const named = { entities: [{ ...PEOPLE[0]!, aliases: ["Bob Stone", "Bobby", "Nan"] }, bob] };
+    await g.insert.text("Ann, also Bob Stone.", { source_id: "crm", facts: named });
+    await g.entities.merge("person:ann", "person:bob-stone");
+    if (again) {
+      await g.entities.create("Carol", "Person");
+      await g.entities.merge("person:carol", "person:ann");
+    }
+    await g.sources.retire("crm");
+    const kept = again ? "person:carol" : "person:ann";
+    const names = again ? ["Ann", "Bob Stone", "Bobby", "Nan"] : ["Bob Stone", "Bobby"];
+    expect([...(await g.entities.get(kept))!.aliases].sort()).toEqual(names);
+    expect((await g.insert.facts({ entities: [bob] })).entities[0]!.id).toBe(kept);
+  });
+
+  it.runIf(!spec.transactional)(
+    "marks the aliases of an insert cut off before its evidence when it is retried",
+    async () => {
+      const g = open();
+      await g.entities.create("Ann", "Person");
+      const named = { entities: [{ ...PEOPLE[0]!, aliases: ["Annie"] }] };
+      const real = g.store.upsertNodes.bind(g.store);
+      const spy = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, ...rest) => {
+        if (label === "Evidence") throw new Error("cut off");
+        return real(ns, label, ...rest);
+      });
+      await expect(g.insert.facts(named, { source_id: "crm" })).rejects.toThrow("cut off");
+      spy.mockRestore();
+      await g.insert.facts(named, { source_id: "crm" });
+      expect((await g.entities.get("person:ann"))!.aliases).toEqual(["Annie"]);
+      await g.sources.retire("crm");
+      expect((await g.entities.get("person:ann"))!.aliases).toEqual([]);
+    },
+  );
+
+  it.runIf(!spec.transactional)(
+    "drops a withdrawn alias when an unmerge cut off before its end is retried",
+    async () => {
+      const g = open({ resolver: "exact" });
+      await g.entities.create("Ann", "Person");
+      await g.insert.facts({ entities: [{ type: "Person", name: "Bob", aliases: ["Al"] }] }, { source_id: "crm" });
+      const { merges } = await g.entities.merge("person:ann", "person:bob");
+      await g.sources.retire("crm");
+      const real = g.store.upsertNodes.bind(g.store);
+      const spy = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, ...rest) => {
+        if (label === "EntityMerge") throw new Error("cut off");
+        return real(ns, label, ...rest);
+      });
+      await expect(g.entities.unmerge(merges[0]!.id)).rejects.toThrow("cut off");
+      spy.mockRestore();
+      await g.entities.unmerge(merges[0]!.id);
+      for (const name of ["ann", "bob"]) expect((await g.entities.get(`person:${name}`))!.aliases).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["retire", false],
+    ["retire", true],
+    ["unmerge", false],
+    ["unmerge", true],
+  ])(
+    "gives back on unmerge only the aliases a current source states, %s first, resolved %s",
+    async (first, resolved) => {
+      const g = open({ resolver: resolved ? "default" : "exact" });
+      await g.entities.create("Robert", "Person", { aliases: ["Al", "Bob"] });
+      const bob = (aliases: string[]) => ({ entities: [{ type: "Person", name: "Bob", aliases }] });
+      await g.insert.facts(bob(["Lee"]), { source_id: "wiki" });
+      const found = await g.insert.facts(bob(["Al", "Lee"]), { source_id: "crm" });
+      const { merges } = resolved ? found : await g.entities.merge("person:robert", "person:bob");
+      if (first === "retire") await g.sources.retire("crm");
+      await g.entities.unmerge(merges[0]!.id);
+      if (first === "unmerge") await g.sources.retire("crm");
+      expect((await g.entities.get("person:bob"))!.aliases).toEqual(["Lee"]);
+      expect((await g.entities.get("person:robert"))!.aliases).toEqual(["Al", "Bob"]);
+      await g.sources.retire("wiki");
+      expect((await g.entities.get("person:bob"))!.aliases).toEqual([]);
+    },
+  );
+
+  it("leaves no trace of the aliases an erased source gave", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    for (const [source_id, aliases] of [
+      ["crm", ["Zelda", "Nan"]],
+      ["wiki", ["Nan"]],
+    ] as const)
+      await g.insert.facts({ entities: [{ ...PEOPLE[0]!, aliases: [...aliases] }] }, { source_id });
+    await g.sources.erase("crm");
+    const node = await g.store.getNode(g.namespace, "Entity", "person:ann");
+    expect(node!.aliases).toEqual(["Nan"]);
+    expect(JSON.stringify(node).toLowerCase()).not.toContain("zelda");
+    await g.sources.retire("wiki");
+    expect((await g.entities.get("person:ann"))!.aliases).toEqual([]);
   });
 
   it("keeps an entity entities.create made and drops the merges that moved the source", async () => {

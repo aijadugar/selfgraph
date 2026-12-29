@@ -12,6 +12,7 @@ from .. import _maintenance as _m
 from .. import _ops, resolution
 from .. import ids as _ids
 from .._execution import _store_call
+from .._tracing import trace_methods
 from ..errors import ValidationError
 from ..models import (
     DeleteResult,
@@ -390,7 +391,7 @@ class Entities(Resource):
         type = canonical_entity_type(_ops._clean_text(type), schema)
         _ops._validate_entity_identity(_ids.entity_id(type, type), type, type)
         declared = schema is None or type in {t.name for t in schema.entities}
-        warnings = self._type_warnings("entity", type, declared, "type")
+        warnings = self._type_warnings("entity", type, declared, "type", id)
         check = self._c._schema_check if schema is not None and declared else None
         if dry_run:
             result = await self._c._noted(await self._c._reader(), _m.retype_entity, id, type, check, False)
@@ -564,3 +565,6 @@ class Entities(Resource):
             return DeleteResult()
         await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_entities, eids, self._c._caps()))
+
+
+trace_methods(Entities, ("create", "list", "update", "delete"))

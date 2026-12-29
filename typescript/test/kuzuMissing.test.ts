@@ -12,6 +12,7 @@ it("names npm install and install when the kuzu package is missing", () => {
   });
   expect([res.code, res.err.split("\n")[0]]).toEqual([
     1,
-    "error[missing_package]: the 'kuzu' package is required for KuzuStore; npm install kuzu, or rerun selfgraph install",
+    "error[missing_package]: the 'kuzu' package is required for KuzuStore; npm install kuzu, or rerun selfgraph install. " +
+      "Bun and pnpm block its install script by default: allow it with bun pm trust kuzu, or pnpm approve-builds",
   ]);
 });

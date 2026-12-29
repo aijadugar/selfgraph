@@ -137,6 +137,37 @@ await forEachStore("context formats", (spec) => {
     }
   });
 
+  it("lets passages give way to facts in every built-in format", async () => {
+    const graph = open();
+    await graph.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann Lee" },
+        { type: "Company", name: "Acme" },
+      ],
+      relations: [{ id: "relation:works", from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    await graph.relations.certify("relation:works", { by: "reviewer" });
+    for (let i = 0; i < 24; i++) {
+      await graph.insert.text(`Ann Lee wrote note ${i} about the Acme office move.`, { source_id: `note-${i}` });
+    }
+    const counts: number[] = [];
+    for (let budget = 600; budget <= 3000; budget += 300) {
+      for (const context_format of ["prompt", "compact", "markdown", "json"] as const) {
+        const { context, context_records: records } = await graph.retrieve("where does Ann Lee work", {
+          budget_tokens: budget,
+          context_format,
+          numbered: 3,
+        });
+        expect(records.map((r) => r.id)).toContain("relation:works");
+        expect(records.map((r) => r.n)).toEqual(records.map((_, i) => i + 3));
+        expect(countTokens(context)).toBeLessThanOrEqual(budget);
+        counts.push(records.filter((r) => r.kind === "passage").length);
+      }
+    }
+    expect(Math.min(...counts)).toBeGreaterThanOrEqual(4);
+    expect(Math.max(...counts)).toBe(24);
+  });
+
   it("keeps the best seed record under a tight budget", async () => {
     const graph = open();
     const text =
@@ -355,7 +386,7 @@ it("selects the context format through the CLI and MCP", async () => {
   expect(cli(["--context-format", "json", "--context-only"])).toMatchObject({ code: 0, out: [] });
   expect(cli(["--context-format", "xml"])).toMatchObject({
     code: 2,
-    err: expect.stringContaining("context_format must be one of prompt, compact, markdown, json or a renderer"),
+    err: expect.stringContaining("--context-format got 'xml'; choose from prompt, compact, markdown, json"),
   });
   await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-context-mcp-"), namespace: "context_mcp" });
   const found = await callTool("retrieve", { query: "unknown", context_format: "json" });

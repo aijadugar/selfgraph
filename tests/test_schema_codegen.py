@@ -86,9 +86,10 @@ def test_generated_models_roundtrip(tmp_path, monkeypatch):
         assert await graph.entities.get("person:rejected") is None
         with pytest.raises(ValidationError, match=r"'size' should be one of \['s', 'l'\]"):
             await person.create(graph, "Rejected", {"age": 1, "size": "m"})
-        with pytest.raises(ValidationError, match="entity Person has undeclared property 'agee'") as undeclared:
+        with pytest.raises(ValidationError, match="entity Person property 'agee' is not declared") as undeclared:
             await person.create(graph, "Rejected", {"age": 1, "agee": 2})
         assert undeclared.value.code == "schema_violation"
+        assert [v.code for v in undeclared.value.violations] == ["undeclared_property"]
         assert (await generated.Tag.create(graph, "Urgent")).id == "tag:urgent"
         ada = await person.create(graph, "Ada", {"age": 42})
         bea = await graph.entities.create("Bea", "Person", properties={"age": 37.0})

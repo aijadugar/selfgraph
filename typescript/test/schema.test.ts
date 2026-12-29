@@ -34,6 +34,15 @@ const SPEC = {
   ],
 };
 
+const CLOSED_SPEC: Schema = {
+  entities: [
+    { name: "Person", closed: true, properties: [{ name: "age", type: "integer" }] },
+    { name: "Manager", parent: "Person", properties: [{ name: "team" }] },
+    { name: "Note" },
+  ],
+  relations: [{ type: "WORKS_AT", closed: true }],
+};
+
 const RULES_SPEC = {
   entities: [
     {
@@ -684,6 +693,97 @@ describe("schema through the client", () => {
     );
   });
 
+  it("reports undeclared properties of closed types and names the closest type to an unknown one", async () => {
+    const graph = open({ schema: CLOSED_SPEC });
+    const result = await graph.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann", properties: { agee: 41 } },
+        { type: "Manager", name: "Bo", properties: { age: 5, team: "x", boss: "y" } },
+        { type: "Note", name: "N", properties: { any: 1 } },
+        { type: "Persons", name: "Cy" },
+      ],
+      relations: [
+        { from_entity: "person:ann", type: "WORKS_AT", to_entity: "note:n", properties: { since: 1 } },
+        { from_entity: "person:ann", type: "WORKS_ATT", to_entity: "note:n" },
+      ],
+    });
+    expect(result.warnings.map((w) => w.message)).toEqual([
+      "entity person:ann property 'agee' is not declared",
+      "entity manager:bo property 'boss' is not declared",
+      "entity persons:cy has unknown type 'Persons'; did you mean 'Person'?",
+      "relation person:ann -WORKS_AT-> note:n property 'since' is not declared",
+      "relation person:ann -WORKS_ATT-> note:n has unknown type 'WORKS_ATT'; did you mean 'WORKS_AT'?",
+    ]);
+  });
+
+  it("lists each violation on a strict schema_violation", async () => {
+    const graph = open({ schema: CLOSED_SPEC, schema_mode: "strict" });
+    const error = await graph.insert
+      .facts({
+        entities: [
+          { type: "Robot", name: "R2" },
+          { type: "Person", name: "Ann", properties: { age: "old", agee: 41 } },
+        ],
+      })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).code).toBe("schema_violation");
+    expect((error as ValidationError).violations).toEqual([
+      {
+        code: "unknown_entity_type",
+        message: "entity robot:r2 has unknown type 'Robot'",
+        item: "robot:r2",
+        property: null,
+        value: "Robot",
+      },
+      {
+        code: "property_type_mismatch",
+        message: "entity person:ann property 'age' should be integer",
+        item: "person:ann",
+        property: "age",
+        value: "old",
+      },
+      {
+        code: "undeclared_property",
+        message: "entity person:ann property 'agee' is not declared",
+        item: "person:ann",
+        property: "agee",
+        value: 41,
+      },
+    ]);
+    expect((error as ValidationError).toJSON().violations).toEqual((error as ValidationError).violations);
+    expect(new ValidationError("bad").toJSON()).not.toHaveProperty("violations");
+  });
+
+  it("names no suggestion for a very long unknown type without comparing it", () => {
+    const started = performance.now();
+    expect(suggestKey("a".repeat(30_000), ["b".repeat(40_000)])).toBeNull();
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
+  it("lists the violation of a strict type change and max_count conflict", async () => {
+    const spec: Schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { max_count: 1 } }],
+    };
+    const graph = open({ schema: spec, schema_mode: "strict" });
+    const { id: ann } = await graph.entities.create("Ann", "Person");
+    for (const name of ["Acme", "Globex"]) await graph.entities.create(name, "Company");
+    await graph.relations.create(ann, "WORKS_AT", "company:acme");
+    const cases: Array<[() => Promise<unknown>, unknown[]]> = [
+      [() => graph.entities.retype(ann, "Persn"), ["unknown_entity_type", ann, "Persn"]],
+      [() => graph.maintenance.renameType("Person", "Persn"), ["unknown_entity_type", "Person", "Persn"]],
+      [
+        () => graph.relations.create(ann, "WORKS_AT", "company:globex"),
+        ["contradiction", relationId(ann, "WORKS_AT", "company:globex"), 2],
+      ],
+    ];
+    for (const [call, expected] of cases) {
+      const error = await call().catch((e: unknown) => e);
+      expect((error as ValidationError).violations.map((v) => [v.code, v.item, v.value])).toEqual([expected]);
+    }
+  });
+
   it("rejects entity and relation writes in strict mode before writing, ahead of a conflict", async () => {
     const graph = open({ schema: WRITE_SPEC, schema_mode: "strict" });
     await expect(graph.entities.create("R2", "Robot")).rejects.toThrow(/^entity robot:r2 has unknown type 'Robot'$/);
@@ -1118,11 +1218,11 @@ describe("unknown keys and options", () => {
       ],
       [
         () => g.decisions.update(d.id, { steps: null as never }),
-        "nothing to update; pass at least one field to change",
+        "nothing to update; null keeps the stored value of steps; list steps in clear to remove the value",
       ],
       [
         () => g.decisions.update(d.id, { alternative_entities: null as never }),
-        "nothing to update; pass at least one field to change",
+        "nothing to update; null keeps the stored value of alternative_entities; list alternative_entities in clear to remove the value",
       ],
     ];
     for (const [call, message] of listCases) {

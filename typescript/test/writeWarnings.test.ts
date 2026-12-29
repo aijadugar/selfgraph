@@ -62,7 +62,9 @@ await forEachStore("write warnings", (spec) => {
     const held = open({});
     await held.entities.create("Ada", "Person");
     const empty = new SelfGraph(held.store, { namespace: held.namespace.toUpperCase().replaceAll("_", " ") });
-    expect((await empty.readiness()).lint).toEqual([{ code: "similar_namespace", count: 1, sample: [held.namespace] }]);
+    expect((await empty.readiness()).lint).toEqual([
+      { code: "similar_namespace", severity: "warning", count: 1, sample: [held.namespace] },
+    ]);
     const result = await empty.retrieve("Ada");
     expect([result.reason, result.similar]).toEqual(["empty_graph", [held.namespace]]);
     expect(await held.retrieve("nobody")).not.toHaveProperty("similar");

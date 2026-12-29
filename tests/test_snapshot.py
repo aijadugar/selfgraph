@@ -114,8 +114,9 @@ def test_import_snapshot_needs_an_empty_namespace_and_valid_rows():
     )
     bad = [
         ({"rows": rows}, "snapshot must be a list of rows, got object"),
-        ([], "snapshot row 0 must be a header with kind 'snapshot' and version 1"),
-        ([{**rows[0], "version": 2}], "snapshot row 0 must be a header"),
+        ([], "snapshot is empty; it starts with a header row with kind 'snapshot' and version 1"),
+        ([END], "snapshot row 0 is not a header; a snapshot starts with a row with kind 'snapshot' and version 1"),
+        ([{**rows[0], "version": 2}], "snapshot version 2 is not supported; this release reads version 1"),
         (
             [rows[0], {**rows[1], "label": "Nope"}, {**END, "nodes": 1}],
             "snapshot row 1 is not a valid node or edge row",
@@ -163,7 +164,8 @@ def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_pa
     counts = {"nodes": len(rows) - 6, "edges": 4}
     assert cli(g, ["export", "snapshot", path], capsys) == {"file": path, **counts}
     back = _graph()
-    assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts, "nodes": len(rows) - 7}
+    imported = cli(back, ["import", "snapshot", path], capsys)
+    assert imported == {"file": path, "namespace": back.namespace, **counts, "nodes": len(rows) - 7}
     assert _rows(back)[1:] == rows[1:]
 
 
@@ -217,6 +219,28 @@ def test_cli_import_snapshot_replace_restores_into_a_namespace_that_holds_data(c
     run(g.entities.create("Extra", "Person"))
     assert cli(g, ["import", "snapshot", path, "--replace"], capsys)["edges"] == 4
     assert run(g.entities.get("person:extra")) is None
+
+
+def test_cli_import_snapshot_names_the_file_line_and_another_source_namespace(capsys, tmp_path):
+    g = _graph()
+    header = {"kind": "snapshot", "version": 1, "namespace": "elsewhere"}
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("\n" + "\n".join(json.dumps(row) for row in [header, {"kind": "x"}, END]), encoding="utf-8")
+    with pytest.raises(ValidationError) as exc:
+        cli(g, ["import", "snapshot", str(bad)], capsys)
+    assert str(exc.value) == f"snapshot row 1 is not a valid node or edge row (line 3 of {str(bad)!r})"
+    good = tmp_path / "good.jsonl"
+    good.write_text(f"{json.dumps(header)}\n{json.dumps(END)}\n", encoding="utf-8")
+    assert cli(g, ["import", "snapshot", str(good)], capsys) == {
+        "file": str(good),
+        "namespace": g.namespace,
+        "nodes": 0,
+        "edges": 0,
+    }
+    run(dispatch(g, build_parser().parse_args(["import", "snapshot", str(good)])))
+    assert (
+        f"the snapshot was exported from namespace 'elsewhere' and is now in {g.namespace!r}" in capsys.readouterr().err
+    )
 
 
 def test_cli_exports_snapshot_and_facts_to_stdout_for_a_dash(capsys, monkeypatch, tmp_path):
@@ -606,6 +630,39 @@ def test_migrate_copies_into_the_store_the_settings_name_and_only_the_given_name
     )
 
 
+def test_migrate_copies_a_schema_only_namespace_reports_entities_and_refuses_a_kuzu_target(capsys, tmp_path):
+    source = str(tmp_path / "src.sqlite")
+    _fill(source, "team")
+    typed = SelfGraph(store=SQLiteStore(source), namespace="typed", schema={"entities": [{"name": "Person"}]})
+    run(typed.entities.create("Bo", "Person"))
+    rows = [r for r in run(typed.export_snapshot()) if r.kind == "snapshot" or getattr(r, "label", "") == "GraphSchema"]
+    run(typed.drop_namespace(confirm="typed"))
+    run(typed.import_snapshot([*rows, {"kind": "end", "nodes": 1, "edges": 0}]))
+    run(typed.close())
+    held = str(tmp_path / "held.sqlite")
+    other = SelfGraph(store=SQLiteStore(held), namespace="typed", schema={"entities": [{"name": "Place"}]})
+    run(other.entities.create("Rome", "Place"))
+    stored = [r for r in run(other.export_snapshot()) if getattr(r, "label", "GraphSchema") == "GraphSchema"]
+    run(other.drop_namespace(confirm="typed"))
+    run(other.import_snapshot([stored[0], stored[1], {"kind": "end", "nodes": 1, "edges": 0}]))
+    run(other.close())
+    for flags in (["--store", "sqlite", "--uri", held], []):
+        target = [] if flags else ["--to", held]
+        assert main([*flags, "migrate", "--from", source, *target]) == 2
+        assert f"cannot migrate into {held!r}: it already holds data" in capsys.readouterr().err
+    for target in ("copy.kuzu", "copy.ladybug"):
+        assert main(["migrate", "--from", source, "--to", str(tmp_path / target)]) == 2
+        assert "migrate writes a SQLite file, or a LadybugDB file with --to-store ladybug" in capsys.readouterr().err
+        assert not os.path.exists(tmp_path / target)
+    assert main(["migrate", "--from", source, "--to", str(tmp_path / "copy.sqlite")]) == 0
+    copied = json.loads(capsys.readouterr().out)["namespaces"]
+    assert [(n["namespace"], n["entities"], n["relations"]) for n in copied] == [("team", 1, 0), ("typed", 0, 0)]
+    back = SelfGraph(store=SQLiteStore(str(tmp_path / "copy.sqlite")), namespace="typed")
+    run(back.initialize())
+    assert back.schema is not None and [t.name for t in back.schema.entities] == ["Person"]
+    run(back.close())
+
+
 def test_migrate_refuses_to_copy_the_store_file_into_itself(capsys, monkeypatch, tmp_path):
     source, node, marker = _sqlite_node(monkeypatch, tmp_path)
     _fill(source, "default")
@@ -650,13 +707,26 @@ def test_migrate_copies_every_namespace_of_one_store_into_another(tmp_path):
         run(g.insert.facts({"entities": ENTITIES}))
         run(g.close())
     copied = run(migrate(SQLiteStore(source), SQLiteStore(target)))
-    assert copied == [{"namespace": "one", "nodes": 2, "edges": 0}, {"namespace": "two", "nodes": 2, "edges": 0}]
+    counts = {"nodes": 2, "edges": 0, "entities": 2, "relations": 0}
+    assert copied == [{"namespace": "one", **counts}, {"namespace": "two", **counts}]
     with pytest.raises(ValidationError) as err:
         run(migrate(SQLiteStore(source), SQLiteStore(target)))
     assert str(err.value) == (
         "cannot migrate into 'SQLiteStore': it already holds data in 'one', 'two'; drop each there first, or copy "
         "into another store"
     )
+
+
+def test_migrate_copies_a_namespace_whose_name_a_new_one_could_not_have(capsys, monkeypatch, tmp_path):
+    source, target = str(tmp_path / "graph.sqlite"), str(tmp_path / "copy.sqlite")
+    hidden = "te\u200bam"
+    monkeypatch.setattr("selfgraph.client.namespace_problem", lambda value: None)
+    g = SelfGraph(store=SQLiteStore(source), namespace=hidden)
+    run(g.entities.create("Ann", "Person"))
+    run(g.close())
+    monkeypatch.undo()
+    assert main(["migrate", "--from", source, "--to", target]) == 0
+    assert [(n["namespace"], n["entities"]) for n in json.loads(capsys.readouterr().out)["namespaces"]] == [(hidden, 1)]
 
 
 def test_migrate_copies_a_kuzu_graph_with_its_history_into_a_new_sqlite_file(capsys, monkeypatch, tmp_path):

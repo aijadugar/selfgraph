@@ -51,8 +51,8 @@ const held = new AsyncLocalStorage<{ store: HydraDBCloudStore; until: number }>(
 
 export interface HydraDBCloudStoreOptions {
   api_key: string;
-  collection?: string;
-  uri?: string;
+  collection?: string | undefined;
+  uri?: string | undefined;
 }
 
 const OPTION_KEYS = keysOf<HydraDBCloudStoreOptions>({ api_key: true, collection: true, uri: true });

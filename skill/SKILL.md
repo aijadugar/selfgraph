@@ -2,7 +2,7 @@
 name: selfgraph
 description: >-
   Build and read a versioned knowledge graph from text with SelfGraph.
-  Use for graph memory, typed facts, source passages, traversal, and code indexing,
+  Use for context graphs, typed facts, source passages, traversal, and code indexing,
   and as long-term memory for a coding agent through the MCP server.
 ---
 
@@ -25,6 +25,8 @@ Use `selfgraph readiness` to check reachability and graph contents. The helper
 `python3 -m selfgraph` with the project kept off the import path) and forwards
 connection flags to it. It never runs a copy inside the project, such as
 `./.venv` or `node_modules`; run that one yourself when you trust it.
+The helper needs a POSIX shell. On Windows, run `selfgraph readiness` with the
+same flags, or `py -m selfgraph readiness` when only the Python package is installed.
 
 ## Choose a read
 

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import {
   type Embedder,
   type Entity,
   type Extractor,
+  type FactsInput,
   KuzuStore,
   type LLMClient,
   Neo4jStore,
@@ -19,6 +20,7 @@ import {
   type SelfGraphOptions,
   StoreError,
 } from "../src/index.js";
+import { pyRepr } from "../src/internal/py.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { answerability, HUB_DEGREE, pprRank } from "../src/retrieval.js";
 import { checkedCypher, cypherEtypes, DEFAULT_SETTINGS } from "../src/runtime.js";
@@ -125,6 +127,13 @@ function suite(spec: StoreSpec): void {
       await expect(g.checkAnswerable("Ann", options)).rejects.toThrow(message);
     }
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
+  });
+
+  it("keeps a name stored later as one term", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    const report = await g.checkAnswerable("Where is Ann Lee?", { as_of: "1999-01-01" });
+    expect(report.missing_information).toEqual([{ reason: "stored_later", terms: ["ann lee"], suggestion: null }]);
   });
 
   it("finds a term in a stored property value, and says what is missing and ambiguous", async () => {
@@ -800,7 +809,7 @@ function suite(spec: StoreSpec): void {
 
   it("lints stored facts that break a schema added later", async () => {
     const g = open();
-    const facts = {
+    const facts: FactsInput = {
       entities: [
         { type: "Person", name: "Ann", properties: { age: "unknown" } },
         { type: "Person", name: "Bob" },
@@ -834,6 +843,19 @@ function suite(spec: StoreSpec): void {
       unresolved_placeholder: [1, ["person:cy"]],
     });
     expect((await g.readiness()).lint.map((i) => i.code)).toEqual(["unresolved_placeholder"]);
+  });
+
+  it("counts a placeholder under its stored type and rates each lint", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    const knows = { from_entity: "person:bob", type: "KNOWS", to_entity: "person:ann-lee" };
+    await g.insert.facts({ relations: [knows] }, { placeholders: true });
+    const report = await g.readiness();
+    expect(report.counts!.entity_types).toEqual({ Person: 2 });
+    expect(Object.fromEntries(report.lint.map((i) => [i.code, i.severity]))).toEqual({
+      unsupported_fact: "warning",
+      unresolved_placeholder: "warning",
+    });
   });
 
   it("excludes scheduled decisions from readiness counts before their event time", async () => {
@@ -889,6 +911,16 @@ function suite(spec: StoreSpec): void {
     expect(vault["decisions/Join.md"]).toMatch(
       /# Join\n\n- Actor: \[\[Ann\]\]\n\n## Steps\n1\. \[\[Ann\]\] to \[\[Acme\]\] \(relation:w\)\n$/,
     );
+  });
+
+  it("renames vault file names Windows reserves", async () => {
+    const g = open();
+    const names = ["CON", "nul", "Com1.txt", "LPT9", "Console", "COM0"];
+    await g.insert.facts({ entities: names.map((name) => ({ type: "Product", name })) });
+    const notes = Object.keys(await g.exportObsidian())
+      .filter((path) => !path.includes("/"))
+      .sort();
+    expect(notes).toEqual(["COM0.md", "CON-.md", "Com1-.txt.md", "Console.md", "LPT9-.md", "nul-.md"]);
   });
 
   const merged = async () => {
@@ -1497,6 +1529,23 @@ describe("readiness of an unreachable store", () => {
     });
     const out = run.out as Readiness;
     expect([run.code, out.reachable, out.error_code, out.counts]).toEqual([1, false, "store_unreachable", null]);
+  });
+
+  it("reports a missing store file from the CLI and creates nothing", () => {
+    const path = join(tempDir("sg-ready-"), "typo.kuzu");
+    const run = runCli(["--store", "kuzu", "--uri", path, "--level", "light", "readiness"], {
+      env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined },
+    });
+    const report = run.out as Readiness;
+    expect(report.tiers).toEqual(new SelfGraph(new Neo4jStore("bolt://127.0.0.1:1"), { level: "light" }).tiers);
+    expect([run.code, report.reachable, report.error_code, report.counts, report.error]).toEqual([
+      1,
+      false,
+      "database_not_found",
+      null,
+      `no store exists at ${pyRepr(path)}; the first save creates it, so check the path if it should hold data`,
+    ]);
+    expect(existsSync(path)).toBe(false);
   });
 
   it("reports it instead of throwing", async () => {

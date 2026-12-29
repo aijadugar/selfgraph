@@ -17,6 +17,7 @@ import {
   tables,
 } from "./languages.js";
 import type { Binding, Declaration, FileModel, Request, Route, SourceFile, Span } from "./model.js";
+import { readEmitters, readPointers } from "./possible.js";
 import { QUERIES } from "./queries.js";
 import { cleanType, shapeType } from "./resolve.js";
 
@@ -49,6 +50,7 @@ const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
 const UNTIL_QUERY = /^[^?#]*/;
 const CLOSER = /(?<=[^\s{;])(?<!->)(?<!\*\/)[ \t](?=\})/g;
+const HOLDERS: Record<string, string> = { pair: "key", variable_declarator: "name", assignment_expression: "left" };
 const DIRECTIVE = /^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)(?![A-Za-z0-9_])/;
 const USING = /^using[ \t\r\n]+((?:[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]*::[ \t\r\n]*)+([A-Za-z_][A-Za-z0-9_]*))[ \t\r\n]*;$/;
 const WS_RUN = new RegExp(`[${PY_WS_CLASS}]+`, "u");
@@ -131,16 +133,17 @@ function grammar(language: string): Promise<[Language, Query]> {
  * repository's.
  *
  * @param language (string): the language id.
+ * @param key ("queries" | "possible"): the resolution table's entry that lists them.
  * @return (Promise<Query | null>): the compiled query, or null when the language names none.
  */
-function resolutionQuery(language: string): Promise<Query | null> {
-  let loading = resolutionQueries.get(language);
+function resolutionQuery(language: string, key: "queries" | "possible" = "queries"): Promise<Query | null> {
+  let loading = resolutionQueries.get(`${key}:${language}`);
   if (loading === undefined) {
     loading = (async () => {
       const [lang] = await grammar(language);
       const { Query } = await runtime!;
       const sources: string[] = [];
-      for (const name of tables(language).resolve?.queries ?? []) {
+      for (const name of tables(language).resolve?.[key] ?? []) {
         const slash = name.indexOf("/");
         if (slash < 0) {
           sources.push(QUERIES[name]!);
@@ -153,7 +156,7 @@ function resolutionQuery(language: string): Promise<Query | null> {
       }
       return sources.length ? new Query(lang, sources.join("\n")) : null;
     })();
-    resolutionQueries.set(language, loading);
+    resolutionQueries.set(`${key}:${language}`, loading);
   }
   return loading;
 }
@@ -404,6 +407,45 @@ function ownerType(language: string, node: Node, text: Text): string | null {
     }
   }
   return found || null;
+}
+
+/**
+ * The text of a name on one line, without its comments and the space around its dots.
+ *
+ * @param node (Node): the name's node, such as a member expression.
+ * @param text (Text): the file text.
+ * @return (string): the name.
+ */
+function spelled(node: Node, text: Text): string {
+  let name = text.node(node);
+  const comments = node.descendantsOfType("comment").filter((found) => found !== null);
+  for (const found of comments.reverse()) {
+    const start = found.startIndex - node.startIndex;
+    name = `${name.slice(0, start)} ${name.slice(start + found.endIndex - found.startIndex)}`;
+  }
+  return name.replace(/[ \t\r\n\f\v]*(\??\.)[ \t\r\n\f\v]*/g, "$1").replace(/[ \t\r\n\f\v]+/g, " ");
+}
+
+/**
+ * The dotted name of the variable, assignment, or keys that hold the object literal a method is written in.
+ *
+ * @param node (Node): the method node.
+ * @param text (Text): the file text.
+ * @return (string): the name, such as "a" for const a = { act() {} }, or "" when nothing names the object.
+ */
+function holder(node: Node, text: Text): string {
+  const parts: string[] = [];
+  let current = node.parent;
+  while (current !== null && current.type === "object" && current.parent !== null) {
+    const held = current.parent;
+    const field = HOLDERS[held.type];
+    const key = field !== undefined ? held.childForFieldName(field) : null;
+    if (key === null) return "";
+    parts.push(spelled(key, text));
+    if (held.type !== "pair") return parts.reverse().join(".");
+    current = held.parent;
+  }
+  return "";
 }
 
 /**
@@ -852,6 +894,29 @@ function moduleName(directory: string, spec: string, relative: boolean): string 
     return normpath(`${directory}/${"../".repeat(dots - 1)}${rest}`);
   }
   return normpath(`${directory}/${spec}`);
+}
+
+/**
+ * Spell out each path a grouped import names, such as a::b and a::c for Rust's use a::{b, c}.
+ *
+ * @param node (Node): the specifier node.
+ * @param text (Text): the file text.
+ * @param head (string): the paths of the groups it is nested in, each followed by "::".
+ * @return (string[]): the paths, in order.
+ */
+function listed(node: Node, text: Text, head = ""): string[] {
+  const named = node.type === "use_as_clause" ? (node.childForFieldName("path") ?? node) : node;
+  if (named.type === "self" && head) return [head.slice(0, -2)];
+  if (named.type === "scoped_use_list" || named.type === "use_list") {
+    const path = named.childForFieldName("path");
+    const group = named.type === "scoped_use_list" ? named.childForFieldName("list") : named;
+    const inner = head + (path !== null ? `${text.node(path)}::` : "");
+    if (group !== null) {
+      const items = namedChildren(group).filter((child) => !child.type.endsWith("comment"));
+      return items.flatMap((child) => listed(child, text, inner));
+    }
+  }
+  return [head + text.node(named)];
 }
 
 /**
@@ -1993,7 +2058,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       }
       return spec !== "";
     };
-    const listed = listedExports(t, root, text);
+    const exportList = listedExports(t, root, text);
     const stack: [number, number][] = [];
     const heads = new Set<number>();
     const specs: [Node, number][] = [];
@@ -2008,7 +2073,8 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         const owner = parent !== null && name ? model.declarations[parent]! : null;
         const typed = kind === "function" || kind === "method" || ["c", "cpp", "rust"].includes(source.language);
         const owned = name && typed ? ownerType(source.language, node, text) : null;
-        const prefix = [owner !== null ? owner.qualified : "", owned ?? ""].filter((part) => part).join(".");
+        const held = name && node.type === "method_definition" ? holder(node, text) : "";
+        const prefix = [owner !== null ? owner.qualified : "", held, owned ?? ""].filter((part) => part).join(".");
         if (name && hasControl(prefix + name)) {
           const line = node.startPosition.row + 1;
           const message = `line ${line} declares a name with a control character; the declaration is skipped`;
@@ -2029,7 +2095,8 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
             excerpt: head(body, LIMITS.declaration),
             stub: isStub(t, node, text),
             exported: typeof spec === "object" && spec.patterns !== undefined,
-            visible: isExported(t, node, text, [kind, name], owner, listed),
+            visible: isExported(t, node, text, [kind, name], owner, exportList),
+            bodyless: node.type.endsWith("_signature"),
             id: "",
           });
           specs.push([node, model.declarations.length - 1]);
@@ -2068,12 +2135,18 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         const rule = own(t.imports, node.type)!;
         const raws = rule.rest
           ? [text.text.slice(children(node)[0]!.endIndex, node.endIndex).replace(/;+$/, "")]
-          : importNodes(rule, node).map((named) => text.node(named));
+          : importNodes(rule, node).flatMap((named) => listed(named, text));
         for (const raw of raws) module(raw, relative?.test(pyStrip(raw)) === true, node);
       }
     }
     await resolution(source.language, t, root, text, model);
     if (source.language === "go") model.go = readTypes(root, specs, source.path, (node) => text.node(node));
+    const possible = await resolutionQuery(source.language, "possible");
+    if (possible !== null) {
+      model.possible = t.preprocessor
+        ? readPointers(possible, root, text, t.id === "cpp")
+        : readEmitters(possible, root, text, literal);
+    }
     return model;
   } finally {
     tree?.delete();

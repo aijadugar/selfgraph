@@ -13,6 +13,7 @@ import {
 } from "../models.js";
 import { evidenceFromInputs } from "../ops.js";
 import type { GraphPrimitives } from "../protocols.js";
+import { unknownTypeHint } from "../schema.js";
 import { hasControl, keysOf, requireInt, typeName } from "../validate.js";
 
 const MAX_OFFSET = 2 ** 31;
@@ -177,23 +178,23 @@ export function parseEvidence(inputs: readonly EvidenceInput[]): Evidence[] {
 }
 
 export interface PageOptions {
-  cursor?: string | null;
-  limit?: number;
+  cursor?: string | null | undefined;
+  limit?: number | undefined;
 }
 
 export const PAGE_KEYS = keysOf<PageOptions>({ cursor: true, limit: true });
 export const VERSIONS_KEYS = ["newest_first"];
 
 export interface GetOptions {
-  as_of?: DateTimeInput | null;
-  known_at?: DateTimeInput | null;
+  as_of?: DateTimeInput | null | undefined;
+  known_at?: DateTimeInput | null | undefined;
 }
 
 export const GET_KEYS = keysOf<GetOptions>({ as_of: true, known_at: true });
 
 export interface CorrectOptions {
   event_time: DateTimeInput;
-  revision?: number | null;
+  revision?: number | null | undefined;
 }
 
 export const CORRECT_KEYS = keysOf<CorrectOptions>({ event_time: true, revision: true });
@@ -235,13 +236,18 @@ export abstract class Resource {
    * @param type (string): the new type.
    * @param declared (boolean): whether the schema declares it.
    * @param field (string): the argument at fault in strict mode.
+   * @param item (string): the entity id or the type that would change.
    * @return (InsertWarning[]): an unknown_entity_type or unknown_relation_type warning, or none.
    */
-  protected typeWarnings(kind: string, type: string, declared: boolean, field: string): InsertWarning[] {
+  protected typeWarnings(kind: string, type: string, declared: boolean, field: string, item: string): InsertWarning[] {
     if (declared || this.graph.schemaMode === "off") return [];
-    const message = `${kind} type ${pyRepr(type)} is not in the schema`;
-    if (this.graph.schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field });
-    return [insertWarning(`unknown_${kind}_type`, message)];
+    const message = `${kind} type ${pyRepr(type)} is not in the schema${unknownTypeHint(kind, type, this.graph.schema)}`;
+    const code = `unknown_${kind}_type`;
+    if (this.graph.schemaMode === "strict") {
+      const violations = [{ code, message, item, property: null, value: type }];
+      throw new ValidationError(message, { code: "schema_violation", field, violations });
+    }
+    return [insertWarning(code, message)];
   }
 
   /**

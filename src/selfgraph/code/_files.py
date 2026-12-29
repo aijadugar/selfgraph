@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +57,7 @@ SKIPPED_NAMES = frozenset(
 IGNORE_FILES = (".gitignore", ".selfgraphignore")
 SKIPPED_RULES = parse_rules("\n".join(SKIPPED_NAMES), "")
 _GENERATED = re.compile(r"(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$", re.IGNORECASE)
+_CONFLICT = (re.compile(r"^<{7}(?: |$)", re.M), re.compile(r"^={7}$", re.M), re.compile(r"^>{7}(?: |$)", re.M))
 _IGNORE_FILE_BYTES = 65_536
 _GIT_CONFIG_BYTES = 4 << 20
 _CONFIG_BYTES = 262_144
@@ -151,18 +153,51 @@ def is_directory(entry: os.DirEntry[str]) -> bool:
         return False
 
 
-def _read(path: str, limit: int) -> bytes | None:
+def _opened_path(fd: int) -> str:
+    """Get the path of an open descriptor without reopening its original pathname.
+
+    @param fd (int): an open file descriptor.
+    @return (str): its current filesystem path; raises OSError when verification fails.
+    """
+    if sys.platform == "darwin":
+        import fcntl
+
+        return os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).split(b"\0", 1)[0])
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        resolve = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        resolve.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        resolve.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = resolve(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
+        if length == 0 or length >= len(buffer):
+            raise OSError("cannot resolve the open file")
+        path = buffer.value
+        if path.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path[8:]
+        return path.removeprefix("\\\\?\\")
+    return os.path.realpath(f"/proc/self/fd/{fd}", strict=True)
+
+
+def _read(path: str, limit: int, base: str | None = None) -> bytes | None:
     """Read a regular file without following a link or waiting on a pipe, or None when it is larger than the limit.
 
     @param path (str): the file path.
     @param limit (int): the most bytes to read.
+    @param base (str | None): the real path of the directory the opened file must be in, or None for any.
     @return (bytes | None): the content, or None when the file holds more than limit bytes.
     """
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    flags = (getattr(os, name, 0) for name in ("O_NONBLOCK", "O_NOFOLLOW", "O_BINARY"))
+    fd = os.open(path, os.O_RDONLY | sum(flags))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
+        if base is not None and not _opened_path(fd).startswith(base.rstrip(os.sep) + os.sep):
+            raise OSError("outside the directory")
         if info.st_size > limit:
             return None
         chunks: list[bytes] = []
@@ -325,6 +360,42 @@ def outer_rules(folder: str) -> tuple[str, list[Rule], bool, list[str], list[str
         if ignored(rules, rel, True):
             return lead, rules, True, failed, depends
     return lead, rules, False, failed, depends
+
+
+def _conflict_line(text: str) -> int | None:
+    """Find the merge conflict markers git leaves in a file: <<<<<<<, then =======, then >>>>>>>, each at a line start.
+
+    @param text (str): the file text, with LF line endings.
+    @return (int | None): the line of the first <<<<<<< marker, or None when the file holds no conflict.
+    """
+    at = 0
+    first = None
+    for marker in _CONFLICT:
+        found = marker.search(text, at)
+        if found is None:
+            return None
+        at = found.end()
+        first = first if first is not None else found.start()
+    return text.count("\n", 0, first) + 1
+
+
+def _decoded(data: bytes) -> tuple[str | None, str, str]:
+    """Read a source file as text, or tell why it is skipped.
+
+    @param data (bytes): the file's bytes.
+    @return (tuple[str | None, str, str]): the text with LF line endings and no BOM, or None with the skip reason
+        and message.
+    """
+    if b"\x00" in data:
+        return None, "binary", "binary file"
+    try:
+        text = normalize_source_text(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, "not_utf8", "the file is not valid UTF-8 text"
+    line = _conflict_line(text)
+    if line is not None:
+        return None, "merge_conflict", f"line {line} starts a merge conflict; resolve it and index again"
+    return text, "", ""
 
 
 def _skip(out: Walk, path: str, reason: str, message: str) -> None:
@@ -555,13 +626,9 @@ def walk(
             if data is None:
                 _skip(out, source_id, "too_large", f"the file is larger than {limits.file_bytes} bytes")
                 continue
-            if b"\x00" in data:
-                _skip(out, source_id, "binary", "binary file")
-                continue
-            try:
-                text = normalize_source_text(data.decode("utf-8"))
-            except UnicodeDecodeError:
-                _skip(out, source_id, "not_utf8", "the file is not valid UTF-8 text")
+            text, reason, message = _decoded(data)
+            if text is None:
+                _skip(out, source_id, reason, message)
                 continue
             _add_bytes(out, len(data), limits)
             out.files.append(SourceFile(root=index, path=child, source_id=source_id, language=lang["id"], text=text))

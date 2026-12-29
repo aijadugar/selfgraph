@@ -134,7 +134,7 @@ def test_diversity_moves_repeated_records_down_before_the_budget(rerank):
     assert [e.text for e in varied.evidence] == VARIED
     assert [e.n for e in varied.evidence] == [1, 2, 3, 4]
     assert varied.tiers == plain.tiers
-    tight = [run(g.retrieve("Ann Paris office", budget_tokens=40, diversity=d)) for d in (0, 0.8)]
+    tight = [run(g.retrieve("Ann Paris office", budget_tokens=24, diversity=d)) for d in (0, 0.8)]
     assert [[r.text for r in found.context_records][:2] for found in tight] == [NOTES[:2], VARIED[:2]]
     assert all(len(found.context_records) < len(NOTES) for found in tight)
 
@@ -202,10 +202,42 @@ def test_embeddings_and_a_custom_reranker_order_the_records():
         run(places(reranker=Reranker([math.nan] * 7)).retrieve("Ann"))
 
 
+class Meaning:
+    def __init__(self):
+        self.texts = []
+
+    async def embed(self, texts):
+        self.texts += texts
+        return [[1.0, 0.0] if "refund" in t or t == "invoice retry policy" else [0.0, 1.0] for t in texts]
+
+
+def test_embeddings_choose_a_passage_the_words_rank_too_low():
+    embedder = Meaning()
+    g = fresh_graph("rerank", extractor=NoEntities(), embedder=embedder)
+    for i in range(3):
+        run(g.insert.text(f"Invoice retry policy {i}.", source_id=f"best{i}"))
+    for i in range(30):
+        run(g.insert.text(f"The policy of team {i} on lunch.", source_id=f"note{i}"))
+    late = "When a customer asks for a refund, the policy of the billing team is to pay it back in ten days."
+    run(g.insert.text(late, source_id="late"))
+    plain = [
+        r.text
+        for r in run(g.retrieve("invoice retry policy", budget_tokens=250)).context_records
+        if r.kind == "passage"
+    ]
+    assert late not in plain
+    found = run(g.retrieve("invoice retry policy", budget_tokens=250, rerank="embeddings")).context_records
+    chosen = {r.text: r.score for r in found if r.kind == "passage"}
+    assert list(chosen)[:3] == plain[:3]
+    assert (chosen[plain[0]], chosen[late]) == (0.0, 1.0)
+    assert len(chosen) > 20
+    assert sorted(embedder.texts) == sorted(set(embedder.texts))
+
+
 def test_cli_rerank_embeddings_points_at_the_sdk(tmp_path, capsys):
     assert kuzu_main(tmp_path, "retrieve", "--rerank", "embeddings", "Ada") == 2
     err = capsys.readouterr().err
-    assert "rerank 'embeddings' needs an embedder: which only the SDK can take; use --rerank lexical here" in err
+    assert "rerank 'embeddings' needs an embedder: the CLI cannot take one; use --rerank lexical" in err
 
 
 def test_lexical_retrieve_ranks_code_parts_above_a_partial_match():
@@ -261,9 +293,10 @@ def test_a_passage_is_judged_at_the_time_read():
 
 def test_superseded_passages_do_not_take_the_places_of_current_ones():
     g = moves("Hamburg", "Berlin", "Paris", "Oslo", "Rome", "Madrid", "Lisbon", "Vienna", "Munich")
-    found = quoted(g)
-    assert found[0] == ("Munich", [])
-    assert [labels for _, labels in found[1:]] == [["superseded"]] * 5
+    for limit, options in ((6, {"max_passages": 6}), (9, {})):
+        found = quoted(g, **options)
+        assert found[0] == ("Munich", [])
+        assert [labels for _, labels in found[1:]] == [["superseded"]] * (limit - 1)
 
 
 def test_a_passage_that_backs_anything_current_is_not_superseded():
@@ -307,10 +340,135 @@ def test_a_current_copy_of_a_superseded_passage_stands_for_it():
     entities = lives("Hamburg", 2010)["entities"]
     run(g.insert.text(text, source_id="Zcopy", facts={"entities": entities, "relations": [likes]}))
     assert dict(quoted(g)) == {"Munich": [], "Zcopy": []}
-    assert dict(quoted(g, "Hamburg")) == {"Zcopy": []}
+    assert quoted(g, "Hamburg") == [("Zcopy", []), ("Munich", [])]
     g = moves("Hamburg", "Munich")
     run(g.insert.text(text, source_id="Zcopy", facts={"entities": [], "relations": []}))
     assert dict(quoted(g)) == {"Munich": [], "Zcopy": []}
+
+
+def test_embeddings_score_the_copy_that_stands_for_a_superseded_passage():
+    class Near:
+        async def embed(self, texts):
+            return [[1.0, 0.0] if "Hamburg" in text or text == "Where does Ann live?" else [0.0, 1.0] for text in texts]
+
+    g = moves("Hamburg", "Munich", embedder=Near())
+    entities = lives("Hamburg", 2010)["entities"]
+    likes = {"from_entity": "person:ann", "type": "LIKES", "to_entity": "city:hamburg"}
+    run(g.insert.text("Ann lives in Hamburg.", source_id="copy", facts={"entities": entities, "relations": [likes]}))
+    for i in range(30):
+        run(g.insert.text(f"Where does Ann live? {i}", source_id=f"asked-{i}", facts={"entities": [], "relations": []}))
+    records = run(g.retrieve("Where does Ann live?", rerank="embeddings")).context_records
+    passages = {r.source_id: r for r in records if r.kind == "passage"}
+    assert "Hamburg" not in passages
+    assert passages["copy"].labels == [] and passages["copy"].score is not None
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede", embedder=Near())
+    for i in range(45):
+        run(g.insert.text(f"ann live home {i}", source_id=f"old{i}", facts=lives(f"City {i}", 1950 + i)))
+    run(g.insert.text("so ann, at last, has a home of her own up there.", source_id="now", facts=lives("Munich", 2012)))
+    first = run(g.retrieve("ann live home", rerank="embeddings")).context_records[0]
+    assert (first.source_id, first.labels, first.score) == ("now", [], 1.0)
+
+    class Section:
+        def __init__(self, name):
+            self.name, self.calls = name, []
+
+        async def embed(self, texts):
+            self.calls.append(texts)
+            return [[1.0, 0.0] if f"section: {self.name}]" in t or "Where" in t else [0.0, 1.0] for t in texts]
+
+    for stale in ("One", "Two"):
+        near = Section(stale)
+        g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede", embedder=near)
+        assert run(g.retrieve("Where does Ann live?", rerank="embeddings")).context_records == [] == near.calls
+        long = "The house by the harbour has a small garden and a view of the ships. " * 3
+        options = {"chunking": "markdown", "chunk_size": 60, "chunk_overlap": 0}
+        for name in ("One", "Two"):
+            text = f"# {name}\n\n{long}\n\nAnn lives in Hamburg, near the old fish market."
+            version = run(g.insert.text(text, source_id=name, facts={"entities": entities[:1]}, **options))
+            if name == stale:
+                chunks = run(g.store.match_nodes(g.namespace, "Chunk", limit=1000))
+                held = [c["id"] for c in chunks if c["id"].startswith(version.source_version) and "fish" in c["text"]]
+                evidence = [{"source_id": name, "chunk_id": held[0]}]
+                run(g.insert.text(text, source_id=name, facts=lives("Hamburg", 2010, evidence=evidence), **options))
+        run(g.insert.facts(lives("Munich", 2012)))
+        records = run(g.retrieve("Where does Ann live?", rerank="embeddings")).context_records
+        assert [(r.source_id, r.labels, r.score) for r in records if "fish market" in r.text] == [
+            ("Two" if stale == "One" else "One", [], 0.0)
+        ]
+
+
+def test_a_current_passage_below_many_superseded_ones_is_still_quoted_first():
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede")
+    for i in range(45):
+        run(g.insert.text(f"ann live home {i}", source_id=f"old{i}", facts=lives(f"City {i}", 1950 + i)))
+    late = "after many years by the sea, she and her two dogs left; ann has found a home in the hills at last."
+    run(g.insert.text(late, source_id="now", facts=lives("Munich", 2012)))
+    for options in ({}, {"max_passages": 3}, {"rerank": "lexical"}):
+        assert quoted(g, "ann live home", **options)[0] == ("now", []), options
+    assert len(quoted(g, "ann live home")) == 40
+
+
+def test_a_current_copy_under_another_section_stands_for_a_superseded_passage():
+    g = fresh_graph("moves", schema={"relations": [LIVES_IN]}, contradiction="supersede")
+    long = "The house by the harbour has a small garden and a view of the ships. " * 3
+    options = {"chunking": "markdown", "chunk_size": 60, "chunk_overlap": 0}
+    ann = {"entities": [{"type": "Person", "name": "Ann"}]}
+    texts = {name: f"# {name}\n\n{long}\n\nAnn lives in Hamburg, near the old fish market." for name in ("One", "Two")}
+    versions = {n: run(g.insert.text(t, source_id=n, facts=ann, **options)).source_version for n, t in texts.items()}
+    chunks = run(g.store.match_nodes(g.namespace, "Chunk", limit=1000))
+    copies = sorted((c["id"], c["section"]) for c in chunks if c["text"].strip().startswith("Ann lives"))
+    assert [section for _, section in copies] in (["One", "Two"], ["Two", "One"])
+    home, name = copies[0]
+    assert home.startswith(versions[name])
+    stale = lives("Hamburg", 2010, evidence=[{"source_id": name, "chunk_id": home}])
+    run(g.insert.text(texts[name], source_id=name, facts=stale, **options))
+    run(g.insert.facts(lives("Munich", 2012)))
+    records = run(g.retrieve("Where does Ann live?")).context_records
+    assert [(r.id, r.labels) for r in records if "fish market" in r.text] == [(copies[1][0], [])]
+
+
+STATUS = (
+    "Status: on leave until further notice, so please ask the team lead about open work and send no new tasks here."
+)
+HEATER = (
+    "The office heater is broken. The heater in the office stays cold, and a broken office heater is for the landlord."
+)
+
+
+def split_sources(g, names, line):
+    about = (
+        "The unit is on the second floor of the north building and has twelve desks, two meeting rooms and a kitchen."
+    )
+    options = {"chunking": "markdown", "chunk_size": 40, "chunk_overlap": 0}
+    for name in names:
+        text = f"# {name}\n\n{about}\n\n{line}"
+        run(g.insert.text(text, source_id=name, facts={"entities": [], "relations": []}, **options))
+    chunks = run(g.store.match_nodes(g.namespace, "Chunk", limit=1000))
+    assert sum(c["text"].strip() == line for c in chunks) == len(names)
+
+
+def test_the_same_text_under_other_sections_is_quoted_with_the_section_asked_about_first():
+    g = fresh_graph("status")
+    people = ["Alice", "Bob", "Cy", "Dee", "Eva", "Finn", "Gus", "Hal"]
+    split_sources(g, people, STATUS)
+    for name in people:
+        records = run(g.retrieve(f"is {name} on leave")).context_records
+        found = [r.source_id for r in records if "further notice" in r.text]
+        assert (found[0], sorted(found)) == (name, people)
+
+
+def test_a_text_repeated_under_many_sections_takes_only_the_places_other_texts_leave():
+    g = fresh_graph("heater")
+    split_sources(g, [f"Unit {i}" for i in range(60)], HEATER)
+    memos = [f"memo{i}" for i in range(4)]
+    for i, name in enumerate(memos):
+        run(g.insert.text(f"Memo {i} asks who repairs the office heater.", source_id=name))
+    for options in ({}, {"rerank": "lexical"}, {"diversity": 0.5}, {"rerank": "lexical", "diversity": 0.5}):
+        for budget in (400, 3000):
+            records = run(g.retrieve("is the office heater broken", budget_tokens=budget, **options)).context_records
+            passages = [r for r in records if r.kind == "passage"]
+            assert {r.source_id for r in passages[:5]} > set(memos), options
+            assert sum("stays cold" in r.text for r in passages) == len(passages) - 4 > 1, options
 
 
 def test_a_long_superseded_source_reads_its_evidence_and_facts_once(monkeypatch):
@@ -335,7 +493,7 @@ def test_a_long_superseded_source_reads_its_evidence_and_facts_once(monkeypatch)
 
     monkeypatch.setattr(_ops, "superseded_facts", facts)
     monkeypatch.setattr(type(g.store), "match_nodes", matched)
-    assert [labels for _, labels in quoted(g)] == [["superseded"]] * 6
+    assert [labels for _, labels in quoted(g)] == [["superseded"]] * 40
     assert len(judged) == 1 and len(set(reads)) == len(reads) >= 1
 
 

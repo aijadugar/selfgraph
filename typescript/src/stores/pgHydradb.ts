@@ -13,6 +13,8 @@ import {
   SetupError,
   STORE_CLOSED_MESSAGE,
   StoreError,
+  selfgraphCommand,
+  splitScheme,
   TransientError,
   unsupportedRead,
   ValidationError,
@@ -31,7 +33,7 @@ import type {
   MatchNodesOptions,
   Props,
 } from "../protocols.js";
-import { markPartial } from "../retrieval.js";
+import { bareArabic, markPartial } from "../retrieval.js";
 import { asSchema, type ParsedSchema } from "../schema.js";
 import { encodeEntityProps, encodeRelationProps } from "../serde.js";
 import { draftTables, words } from "../tables.js";
@@ -83,12 +85,12 @@ const WALK =
 
 export interface PgHydraDBStoreOptions {
   graph: string;
-  names?: Record<string, string>;
-  statementTimeout?: number;
-  seedLimit?: number;
-  poolSize?: number;
-  namespace?: string;
-  connectTimeout?: number;
+  names?: Record<string, string> | undefined;
+  statementTimeout?: number | undefined;
+  seedLimit?: number | undefined;
+  poolSize?: number | undefined;
+  namespace?: string | undefined;
+  connectTimeout?: number | undefined;
 }
 
 const POOL_WAIT_MS = 60_000;
@@ -310,6 +312,20 @@ function wanted(one: string | null | undefined, many: readonly string[] | null |
   return many == null || many.includes(one) ? new Set([one]) : new Set();
 }
 
+/**
+ * Reject a store URI whose scheme is not postgres or postgresql.
+ *
+ * @param uri (unknown): the URI.
+ */
+export function requirePostgresUri(uri: unknown): void {
+  if (typeof uri !== "string" || !["postgres", "postgresql"].includes(splitScheme(uri)[0].toLowerCase())) {
+    throw new ValidationError("invalid Postgres address: the 'postgres' store expects a postgresql:// URI", {
+      code: "invalid_setting",
+      field: "uri",
+    });
+  }
+}
+
 export class PgHydraDBStore implements GraphStore {
   private readonly uri: SecretStr;
   private readonly graph: string;
@@ -340,6 +356,7 @@ export class PgHydraDBStore implements GraphStore {
   constructor(uri: string, options: PgHydraDBStoreOptions) {
     checkOptions("PgHydraDBStore", options, OPTION_KEYS);
     requireArgStr("PgHydraDBStore", "uri", uri);
+    requirePostgresUri(uri);
     requireArgStr("PgHydraDBStore", "graph", options?.graph);
     requireEncodedUserinfo(uri);
     this.uri = new SecretStr(uri);
@@ -388,7 +405,7 @@ export class PgHydraDBStore implements GraphStore {
     type Driver = { Client: typeof Client; Pool: typeof Pool };
     const pg = await loadOptional<Partial<Driver> & { default?: Driver }>(
       "pg",
-      "the postgres store needs pg: npm install pg, or rerun selfgraph install",
+      `the postgres store needs pg: npm install pg, or rerun ${selfgraphCommand()} install`,
       SetupError,
     );
     if (this.closed) throw new StoreError(STORE_CLOSED_MESSAGE, { code: "store_closed" });
@@ -728,14 +745,15 @@ export class PgHydraDBStore implements GraphStore {
   /**
    * Read the rows whose display name holds a query word, a bounded lookup per table and word.
    * @param ns (string): namespace.
-   * @param terms (readonly string[]): the query words.
+   * @param terms (readonly string[]): the query words; an Arabic one is dropped when its bare form is there.
    * @return (Props[]): the matching entities, as stored properties.
    */
   async seedCandidates(ns: string, terms: readonly string[]): Promise<Props[]> {
-    const sorted = [...new Set(terms)].sort(comparePy).slice(0, SEED_TERMS);
+    const words = new Set(terms);
+    const sorted = [...words].filter((t) => bareArabic(t) === t || !words.has(bareArabic(t) ?? "")).sort(comparePy);
     return this.named(
       ns,
-      sorted.map((t) => `%${like(t)}%`),
+      sorted.slice(0, SEED_TERMS).map((t) => `%${like(t)}%`),
     );
   }
 

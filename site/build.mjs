@@ -175,7 +175,7 @@ function llms() {
   const other = UNLISTED.map((f) => line(pages.find((p) => p.file === f)));
   return `# SelfGraph
 
-> Graph memory for agents. Ask why, and get the decision and the lines that prove it.
+> The last framework you and your agent need to turn any text into context graphs. Ask why, and get the decision and the lines that prove it.
 
 Set yourself up from the project folder, using your own name (claude, cursor, vscode, gemini, windsurf, codex):
 

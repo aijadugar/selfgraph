@@ -8,9 +8,15 @@ Neo4j, and Memgraph stores. Other stores need an extra. The default store runs a
 starts it with HydraDB's `graph-node` or Docker from `PATH`; with neither, run
 `selfgraph --store sqlite install` for embedded SQLite.
 
+In a virtual environment:
+
 ```bash
+python3 -m venv .venv
+. .venv/bin/activate        # on Windows: .venv\Scripts\activate
 pip install selfgraph
 ```
+
+With uv, use `uv venv` and `uv pip install selfgraph`.
 
 To install the command in its own environment, use `uv tool` or `pipx`. Neither
 installs extras unless you name them:
@@ -26,7 +32,7 @@ To add the MCP server to an agent such as Claude Code or Cursor, run
 
 Upgrading from 0.3 with a graph in `~/.selfgraph/default.kuzu`? Add the `kuzu`
 extra, run `selfgraph migrate` in each project, then run `selfgraph install`
-again for your agents ([upgrading from 0.3](../README.md#upgrading-from-03)).
+again for your agents ([upgrading from 0.3](upgrading.md#upgrade-steps)).
 
 ## Supported platforms
 
@@ -110,6 +116,8 @@ variable for the key. It wins over `SELFGRAPH_LLM_API_KEY` in the same entry, an
 `--llm-api-key` or `--llm-api-key-env` flag in the entry's arguments wins over both
 ([connection flags](cli.md#connection-flags)). When the
 named variable is unset, empty or blank, startup fails with `llm_auth_failed`, naming the variable.
+For `LLMConfig`, where the key is read from, and the LLM options, see
+[with an LLM](inserting.md#with-an-llm).
 Raw credentials in project flags raise `credential_in_project` with a specific hint.
 A credential is `--auth`, `--llm-api-key`, a user or password in a URI, or a URI query or
 fragment parameter that has a value and a name that contains `key`, `token`, `secret`,

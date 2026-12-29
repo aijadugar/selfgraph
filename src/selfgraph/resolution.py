@@ -41,7 +41,7 @@ from ._serde import (
     now,
     to_iso,
 )
-from ._tracing import traced
+from ._tracing import llm_attributes, traced
 from ._unicode import DECIMAL_CLASS, LETTER_CLASS, LazyPattern, casefold
 from .errors import ConflictError, ExtractionError, NotFoundError, ValidationError, needs_llm, stored_data_error
 from .extraction.extractor import _FALLBACK_TYPE
@@ -1135,7 +1135,7 @@ class LLMResolver:
         for similarity, ent in band[: self.max_questions]:
             answer = await traced(
                 "selfgraph.llm",
-                {"selfgraph.llm.task": "resolution"},
+                llm_attributes("resolution", self._llm),
                 self._llm.generate(system=_LLM_SYSTEM, user=_question(candidate, ent), output=SameEntity),
             )
             same = answer.get("same") if isinstance(answer, Mapping) else getattr(answer, "same", None)
@@ -1180,10 +1180,10 @@ def _require_unit(name: str, value: object, *, open_low: bool) -> None:
     @return (None): nothing; raises ValidationError when out of range.
     """
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-        raise ValidationError(f"{name} must be a number, got {_ids.type_name(value)}")
+        raise ValidationError(f"{name} must be a number, got {_ids.type_name(value)}", field=name.split()[0])
     if value > 1 or value < 0 or (open_low and value == 0):
         bounds = "(0, 1]" if open_low else "[0, 1]"
-        raise ValidationError(f"{name} must be in {bounds}, got {value}")
+        raise ValidationError(f"{name} must be in {bounds}, got {value}", field=name.split()[0])
 
 
 def require_resolver(value: object) -> None:
@@ -2166,6 +2166,26 @@ def _fold_rewrites(prev: list[MergeRewrite], fresh: list[MergeRewrite]) -> list[
     return out
 
 
+async def candidate_marks(runner: GraphPrimitives, ns: str, resolution: Resolution) -> dict[str, dict[str, Any]]:
+    """The alias marks a sourced insert's merges give: an alias of a merged input is from the source, unless the entity
+    of a merge already in effect had it.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param resolution (Resolution): the planned merges.
+    @return (dict[str, dict[str, Any]]): the marks (see _ops.alias_marks) by survivor id.
+    """
+    keyed = {_ids.entity_merge_id(m.survivor_id, m.absorbed_id): m for m in resolution.merges}
+    stored = await _ops._nodes_by_id(runner, ns, L_MERGE, list(keyed)) if keyed else {}
+    marks: dict[str, dict[str, Any]] = {}
+    for mid, merge in keyed.items():
+        live = mid in stored and stored[mid].get("reverted_at") is None
+        had = _stored_json(stored[mid], "absorbed_json", {}, dict).get("aliases") or [] if live else []
+        if own := sorted(_ops._folded(merge.candidate.aliases) - _ops._folded(had)):
+            marks.setdefault(merge.survivor_id, {"merged": {}})["merged"][mid] = {"own": own}
+    return marks
+
+
 def _evidence_with_via(rw: MergeRewrite) -> list[tuple[Evidence, list[str]]]:
     """Each evidence record of a dropped rewrite with the via entries it held, direct when none were recorded.
 
@@ -2455,6 +2475,7 @@ async def merge_entities(
     await _move_retired(runner, ns, retired, {absorbed_id: survivor_id}, refs=live_ids)
     live_pids = dict(zip(sorted(prefs), pids, strict=True))
     await _move_retired_preferences(runner, ns, stances_retired, absorbed_id, survivor_id, at, refs=live_pids)
+    marks = _ops.alias_marks(found[absorbed_id])
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -2464,6 +2485,7 @@ async def merge_entities(
         via={survivor_id: [_ops.moved_via(row, [records[0].id]) for row in own_rows]},
         values={survivor_id: [_ops.evidence_values(row) for row in own_rows]},
         moving=True,
+        marks={survivor_id: {"merged": {records[0].id: marks}}},
     )
     if found[absorbed_id].get("manual"):
         kept = cast(dict, await runner.get_node(ns, L_ENTITY, survivor_id))
@@ -3912,7 +3934,7 @@ async def unmerge(
     @param caps (Mapping[str, Any] | None): the schema's max_count limits, or None without a schema.
     @return (UnmergeResult): the reverted record, the recreated entity, the survivor, and what was moved back.
     """
-    _ids._require_str("merge id", merge_id)
+    _ids._require_str("merge id", merge_id, "merge_id")
     await runner.lock_node(ns, L_MERGE, merge_id)
     props = await runner.get_node(ns, L_MERGE, merge_id)
     if props is None:
@@ -3992,6 +4014,8 @@ async def unmerge(
     made_at = at if held is not None else rec.created_at
     restoring = [str(rw.original["id"]) for rw in rec.rewrites if rw.kind == "relation"]
     await _ops._drop_witnesses(runner, ns, [absorbed_id, *restoring])
+    survivor_marks = _ops.alias_marks(await runner.get_node(ns, L_ENTITY, rec.survivor_id))
+    brought = survivor_marks.get("merged", {}).get(rec.id, {})
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -4000,6 +4024,7 @@ async def unmerge(
         created_at=made_at,
         via={absorbed_id: [statements for _, statements, _ in owned.carried]},
         values={absorbed_id: [values for *_, values in owned.carried]},
+        marks={absorbed_id: brought},
     )
     await _leave_entity_evidence(runner, ns, rec.survivor_id, owned)
     refs = {
@@ -4356,8 +4381,14 @@ async def unmerge(
             remove_external_ids=rec.added_external_ids,
         )
         await runner.upsert_nodes(ns, L_MERGE, respelled)
+    pair = [absorbed_id, rec.survivor_id]
+    for eid, left in (await _ops.drop_withdrawn_aliases(runner, ns, pair, at, undone=rec.id)).items():
+        for shown in (entity, survivor):
+            if shown is not None and shown.id == eid:
+                shown.aliases = left.aliases
     reverted = rec.model_copy(update={"reverted_at": at})
     await _write_merges(runner, ns, [reverted], {rec.id: entries})
+    await _ops.forget_merge_marks(runner, ns, rec.survivor_id, rec.id)
     if any(part.stay or part.carried for part in planned):
         await runner.upsert_nodes(ns, L_MERGE, [(rec.id, {**_encode_merge(ns, reverted), "undo_json": None})])
     if held is None:

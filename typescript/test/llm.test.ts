@@ -1093,7 +1093,7 @@ describe("LLM extraction through the AI SDK", () => {
       ValidationError,
     );
     expect(buildLlmClient({ provider: "custom", model: "m", base_url: "http://localhost:1" })).toBeDefined();
-    const unknownShape = () => new SelfGraph(new KuzuStore(":memory:"), { llm: { chat() {} } });
+    const unknownShape = () => new SelfGraph(new KuzuStore(":memory:"), { llm: { chat() {} } as never });
     expect(unknownShape).toThrow(ValidationError);
     expect(unknownShape).toThrow(/AI SDK language model/);
     const partial = { generate: async () => ({ entities: [] }) } as unknown as LLMClient;

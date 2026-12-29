@@ -51,8 +51,9 @@ No passages are created, so retrieval over these facts is relationships-only. Un
 facts; did you mean 'entities'?`).
 
 Every entity a relation, preference, or decision names must be in the facts or the graph, or the batch fails
-with `relation endpoint not found`. When another source will describe it later, pass `placeholders=True` (CLI
-`--placeholders`, MCP `placeholders`): each missing reference is stored as an entity with `placeholder: true`,
+with `relation endpoint not found`. When another source will describe it later, pass `placeholders=True` to
+`insert.facts` (CLI `insert facts --placeholders`, MCP insert_facts with `placeholders`; the text inserts do not
+take it): each missing reference is stored as an entity with `placeholder: true`,
 typed and named from its id (`person:jane-doe` is `person` / `jane doe`), and reported as a
 `placeholder_created` warning. Inserting an entity with that id later fills it in and keeps its relations.
 `entities.list(placeholder=True)` and the `unresolved_placeholder` readiness lint show what is still

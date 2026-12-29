@@ -4,16 +4,13 @@ inputs:
   node-version:
     description: Node version
     default: '22'
-  test-shard:
-    description: Independent test shard cache
-    default: all
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.node-version }}
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: modules
       with:
         path: typescript/node_modules
@@ -28,11 +25,8 @@ runs:
       run: npm ci
       shell: bash
       working-directory: typescript
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - if: steps.modules.outputs.cache-hit != 'true' && github.event_name == 'push'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          typescript/node_modules/.cache
-          typescript/node_modules/.vite
-        key: typescript-tools-${{ github.job }}-${{ inputs.test-shard }}-${{ runner.os }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json', 'typescript/tsconfig.json', 'typescript/vitest.config.ts') }}-${{ github.sha }}
-        restore-keys: |
-          typescript-tools-${{ github.job }}-${{ inputs.test-shard }}-${{ runner.os }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json', 'typescript/tsconfig.json', 'typescript/vitest.config.ts') }}-
+        path: typescript/node_modules
+        key: modules-${{ runner.os }}-${{ runner.arch }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json') }}

@@ -90,7 +90,6 @@ it("checks documented names against schema, facts, and tiers", async () => {
   expect(names.Level).toEqual(LEVELS);
   const defaults = LEVELS.map((level) => PRESETS[level].resolution);
   expect(keys(row(presets!, "Resolution").join(" "))).toEqual(defaults);
-  expect(keys(row(read("README.md"), "Entity resolution").join(" "))).toEqual(defaults);
   const ceilings = doc.split("## Cost cap")[1]!;
   for (const level of LEVELS) {
     const label = `\`${level}\`${level === "max" ? " (default)" : ""}`;

@@ -15,7 +15,7 @@ import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
 import { dumps, loads, loadsStored } from "./internal/json.js";
 import { log } from "./internal/log.js";
-import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
+import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
@@ -181,7 +181,6 @@ export const DECISION_CLEARABLE = [
 const LIST_FIELDS: readonly string[] = ["alternative_entities", "steps"];
 const STANCES: readonly Stance[] = [...Stance.options].sort();
 const STATUSES: readonly Status[] = [...Status.options].sort();
-const MAX_ID_BYTES = 1024;
 const ENDPOINT_HINT = "create the entities first, then reference them by id ('type:name')";
 
 export const cleanText = ids.cleanName;
@@ -209,19 +208,6 @@ const idOf = (props: Props): string => props.id as string;
 export function rejectReservedRelType(rtype: string, given: string): void {
   if (EDGE_TYPES.has(rtype)) {
     throw new ValidationError(`relation type ${pyRepr(given)} is reserved for internal use; choose another type`);
-  }
-}
-
-/**
- * Reject an id whose UTF-8 encoding exceeds the storable id size.
- *
- * @param kind (string): the object kind, for the message.
- * @param oid (string): the id.
- */
-export function requireIdSize(kind: string, oid: string): void {
-  const size = utf8(oid).length;
-  if (size > MAX_ID_BYTES) {
-    throw new ValidationError(`${kind} id is too long (${size} bytes); keep ids under ${MAX_ID_BYTES} bytes`);
   }
 }
 
@@ -263,6 +249,7 @@ export function validateEntityIdentity(eid: unknown, type: unknown, name: unknow
   if (typeof type !== "string" || typeof name !== "string" || !pyStrip(type) || !pyStrip(name)) {
     throw new ValidationError(
       "entity type and name cannot be empty; an entity needs both, e.g. type='Person', name='Jane Doe'",
+      { field: typeof type !== "string" || !pyStrip(type) ? "type" : "name" },
     );
   }
   if (RESERVED_LABELS.has(lower(pyStrip(type)))) {
@@ -284,7 +271,7 @@ export function validateEntityIdentity(eid: unknown, type: unknown, name: unknow
   if (ids.RESERVED_ID_PREFIXES.has(lower(prefix))) {
     throw new ValidationError(`entity id prefix ${pyRepr(prefix)} is reserved for internal use`);
   }
-  requireIdSize("entity", eid);
+  ids.requireIdSize("entity", eid);
 }
 
 export function validateStrength(strength: unknown): void {
@@ -299,16 +286,41 @@ export function validateStrength(strength: unknown): void {
  */
 export function validateOwnId(kind: string, oid: unknown): void {
   if (oid == null) return;
-  if (typeof oid !== "string") throw new ValidationError(`${kind} id must be a string, got ${typeName(oid)}`);
-  if (!oid) throw new ValidationError(`${kind} id cannot be empty`);
-  if (hasControl(oid)) throw new ValidationError(`${kind} id cannot contain control or surrogate characters`);
-  requireIdSize(kind, oid);
+  if (typeof oid !== "string")
+    throw new ValidationError(`${kind} id must be a string, got ${typeName(oid)}`, { field: "id" });
+  if (!oid) throw new ValidationError(`${kind} id cannot be empty`, { field: "id" });
+  if (hasControl(oid))
+    throw new ValidationError(`${kind} id cannot contain control or surrogate characters`, { field: "id" });
+  ids.requireIdSize(kind, oid);
   const sep = oid.indexOf(":");
   const prefix = sep >= 0 ? lower(oid.slice(0, sep)) : "";
-  if (prefix !== kind) throw new ValidationError(`${kind} id must start with '${kind}:', got ${pyRepr(oid)}`);
+  if (prefix !== kind)
+    throw new ValidationError(`${kind} id must start with '${kind}:', got ${pyRepr(oid)}`, { field: "id" });
   if (!pyStrip(oid.slice(sep + 1))) {
-    throw new ValidationError(`${kind} id must have a non-empty name after '${kind}:', got ${pyRepr(oid)}`);
+    throw new ValidationError(`${kind} id must have a non-empty name after '${kind}:', got ${pyRepr(oid)}`, {
+      field: "id",
+    });
   }
+}
+
+/**
+ * Reject an update whose every given field is null, which keeps the stored value, naming the fields and clear.
+ *
+ * @param fields (object): the update options as given.
+ * @param keeps (readonly string[] | null): the fields where null keeps the value, or null for every field.
+ * @param clearable (readonly string[]): the fields the method's clear option removes.
+ */
+export function requireNonNull(
+  fields: object,
+  keeps: readonly string[] | null,
+  clearable: readonly string[] = [],
+): void {
+  const given = Object.entries(fields).filter(([, value]) => value !== undefined);
+  if (!given.length || given.some(([key, value]) => value !== null || (keeps !== null && !keeps.includes(key)))) return;
+  const names = given.map(([key]) => key);
+  const cleared = names.filter((name) => clearable.includes(name));
+  const remove = cleared.length ? `; list ${cleared.join(", ")} in clear to remove the value` : "";
+  throw new ValidationError(`nothing to update; null keeps the stored value of ${names.join(", ")}${remove}`);
 }
 
 /**
@@ -364,7 +376,7 @@ export function requireChoice<T extends string>(
 ): asserts value is T {
   if (typeof value !== "string" || !(choices as readonly string[]).includes(value)) {
     throw new ValidationError(`${field} must be one of ${pyRepr(choices)}, got ${pyRepr(value)}`, {
-      field: attach ? field : undefined,
+      field: attach ? field.split(" ").pop() : undefined,
     });
   }
 }
@@ -853,7 +865,11 @@ export async function liveSources(
  * @param counts (ReadonlyMap<string, number>): the source count of each entity or relation id.
  * @return (Promise<void>): nothing.
  */
-async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap<string, number>): Promise<void> {
+export async function writeSourceCounts(
+  runner: Runner,
+  ns: string,
+  counts: ReadonlyMap<string, number>,
+): Promise<void> {
   await dropWitnesses(runner, ns, [...counts.keys()]);
   const entities = await nodesById(runner, ns, L_ENTITY, [...counts.keys()]);
   const byType = new Map<string, NodeRow[]>();
@@ -1257,7 +1273,7 @@ export async function listEvidence(
   skip: number,
   limit: number,
 ): Promise<EvidenceRecord[]> {
-  if (kind !== "entity") requireStr(`${kind} id`, given);
+  if (kind !== "entity") requireStr(`${kind} id`, given, "id");
   const targetId = kind === "entity" ? ids.canonicalEntityId(given) : given;
   const rows = await runner.matchNodes(ns, L_EVIDENCE, { equals: { target_id: targetId }, skip, limit });
   if (!rows.length) {
@@ -1379,7 +1395,7 @@ async function prefetchEndpoints(
   try {
     present = await probe(ns, L_ENTITY, [...batch]);
   } catch (exc) {
-    log(`batch endpoint lookup failed, so endpoints are checked one at a time: ${errorReason(exc)}`, "info");
+    log(`batch endpoint lookup failed, so endpoints are checked one at a time: ${errorReason(exc)}`, "debug");
     return [end, null];
   }
   for (const eid of batch) if (present.has(eid)) known.add(eid);
@@ -1434,8 +1450,21 @@ async function requirePreferenceRefs(
   ns: string,
   pref: { value_entity: string; about_entity?: string | null },
 ): Promise<void> {
-  await requireEntity(runner, ns, pref.value_entity, "preference");
-  await requireEntity(runner, ns, pref.about_entity, "preference about_entity");
+  const unknown: [string, string][] = [];
+  for (const [field, context, eid] of [
+    ["value_entity", "preference", pref.value_entity],
+    ["about_entity", "preference about_entity", pref.about_entity],
+  ] as const) {
+    if (eid != null && !(await entityKnown(runner, ns, eid, new Set()))) {
+      unknown.push([field, `${context} references unknown entity ${pyRepr(eid)}`]);
+    }
+  }
+  if (unknown.length) {
+    throw new ValidationError(unknown.map(([, text]) => text).join("; "), {
+      code: "unknown_reference",
+      field: unknown[0]![0],
+    });
+  }
 }
 
 async function requireTraceRefs(
@@ -1485,13 +1514,14 @@ const SUGGEST_SCAN = 500;
  * @param runner (Runner): the store.
  * @param ns (string): namespace.
  * @param eid (string): the missing entity id.
- * @return (Promise<NotFoundError>): the error, naming the namespace, and the survivor and merge id of a live merge that absorbed the id, or else the suggestion when an id is close.
+ * @return (Promise<NotFoundError>): the error, naming the namespace, and the survivor and merge id of a live merge that absorbed the id, or that it was deleted, or else the suggestion when an id is close.
  */
 export async function missingEntity(runner: Runner, ns: string, eid: string): Promise<NotFoundError> {
-  const merges = await nodesWhere(runner, ns, L_MERGE, "absorbed_id", [eid]).catch((exc) => {
+  const unread = (exc: unknown): Props[] => {
     if (exc instanceof StoreError) return [];
     throw exc;
-  });
+  };
+  const merges = await nodesWhere(runner, ns, L_MERGE, "absorbed_id", [eid]).catch(unread);
   const live = merges
     .filter((m) => !m.reverted_at)
     .sort(
@@ -1500,6 +1530,11 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
   const last = live.at(-1);
   if (last !== undefined) {
     const message = `Entity ${pyRepr(eid)} does not exist in namespace ${pyRepr(ns)}; it was merged into ${pyRepr(last.survivor_id as string)} by merge ${last.id}`;
+    return new NotFoundError("Entity", eid, message, { namespace: ns });
+  }
+  const deleted = await nodesWhere(runner, ns, L_TOMBSTONE, "target_id", [eid], { kind: "entity" }).catch(unread);
+  if (deleted.length) {
+    const message = `Entity ${pyRepr(eid)} does not exist in namespace ${pyRepr(ns)}; it was deleted`;
     return new NotFoundError("Entity", eid, message, { namespace: ns });
   }
   const cut = eid.indexOf(":");
@@ -1598,7 +1633,7 @@ export async function validateFacts(
   for (const [at, pref] of facts.preferences.entries()) {
     validateOwnId("preference", pref.id);
     requireDatetime("preference event_time", pref.event_time);
-    requireChoice("preference stance", pref.stance, STANCES);
+    requireChoice("preference stance", pref.stance, STANCES, true);
     requireStr("preference key", pref.key);
     validateStrength(pref.strength);
     for (const field of ["subject_entity", "value_entity", "about_entity"] as const) {
@@ -1634,7 +1669,7 @@ export async function validateFacts(
       `unknown references (${unknown.slice(0, LISTED_REFS).join(", ")}${more}); entity references must be entity ` +
         "ids ('type:name') or {type, name} objects naming an entity in these facts or already in the graph, and " +
         "placeholders stores a placeholder for each missing entity instead",
-      { code: "unknown_reference" },
+      { code: "unknown_reference", field: unknown[0]!.split("=", 1)[0] },
     );
   }
   return facts;
@@ -1743,6 +1778,156 @@ export async function lockKeys(runner: Runner, ns: string, keys: Iterable<string
   if (runner.lockKeys && wanted.length) await runner.lockKeys(ns, wanted);
 }
 
+export interface AliasMarks {
+  /** The case-folded aliases a source added, as the entity did not have them before. */
+  own?: string[];
+  /** The marks each entity merged into it had, by merge id, which an unmerge gives back. */
+  merged?: Record<string, AliasMarks>;
+}
+
+/**
+ * Read which aliases of a stored entity a source added, as the entity did not have them before.
+ *
+ * @param node (Props | null | undefined): the entity as stored, or nothing when it is not.
+ * @return (AliasMarks): its marks, empty when nothing is marked.
+ */
+export function aliasMarks(node: Props | null | undefined): AliasMarks {
+  return loadsStored<AliasMarks>(node ?? {}, "source_aliases_json", {}, "object");
+}
+
+/**
+ * The case-folded forms of some aliases, cleaned as they are stored.
+ *
+ * @param aliases (Iterable<string>): the aliases.
+ * @return (Set<string>): their folded forms.
+ */
+export function folded(aliases: Iterable<string>): Set<string> {
+  return new Set([...aliases].map((a) => casefold(cleanText(a))));
+}
+
+/**
+ * Join two sets of alias marks.
+ *
+ * @param held (AliasMarks): the marks held.
+ * @param more (AliasMarks): the marks added.
+ * @return (Required<AliasMarks>): both.
+ */
+function joinMarks(held: AliasMarks, more: AliasMarks): Required<AliasMarks> {
+  const merged = { ...held.merged };
+  for (const [mid, marks] of Object.entries(more.merged ?? {})) merged[mid] = joinMarks(merged[mid] ?? {}, marks);
+  return { own: dedupList([...(held.own ?? []), ...(more.own ?? [])]).sort(comparePy), merged };
+}
+
+/**
+ * Take some aliases out of alias marks, the merged ones included.
+ *
+ * @param marks (AliasMarks): the marks.
+ * @param gone (ReadonlySet<string>): the case-folded aliases.
+ * @return (Required<AliasMarks>): the marks left.
+ */
+function trimMarks(marks: AliasMarks, gone: ReadonlySet<string>): Required<AliasMarks> {
+  const merged = Object.entries(marks.merged ?? {}).map(([mid, brought]) => [mid, trimMarks(brought, gone)] as const);
+  return { own: (marks.own ?? []).filter((a) => !gone.has(a)), merged: Object.fromEntries(merged) };
+}
+
+/**
+ * The property that stores an entity's alias marks, without those of an alias it no longer has.
+ *
+ * @param node (Props | undefined): the entity as stored, or undefined when it is not.
+ * @param marks (AliasMarks): the marks.
+ * @param aliases (Iterable<string>): the aliases the entity is written with.
+ * @return (Props): source_aliases_json, null when nothing is marked any more, or no property when nothing was.
+ */
+function marksProps(node: Props | undefined, marks: AliasMarks, aliases: Iterable<string>): Props {
+  const has = folded(aliases);
+  const merged = Object.entries(marks.merged ?? {}).filter(
+    ([, brought]) => brought.own?.length || Object.keys(brought.merged ?? {}).length,
+  );
+  const own = (marks.own ?? []).filter((a) => has.has(a));
+  if (own.length || merged.length) return { source_aliases_json: dumps({ own, merged: Object.fromEntries(merged) }) };
+  return Object.keys(aliasMarks(node)).length ? { source_aliases_json: null } : {};
+}
+
+/**
+ * Take the marks of a merge that was undone off its survivor.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eid (string): the survivor's id.
+ * @param mergeId (string): the merge.
+ * @return (Promise<void>): nothing.
+ */
+export async function forgetMergeMarks(runner: Runner, ns: string, eid: string, mergeId: string): Promise<void> {
+  const node = await runner.getNode(ns, L_ENTITY, eid);
+  const { own, merged: { [mergeId]: undone, ...merged } = {} } = aliasMarks(node);
+  if (node === null || undone === undefined) return;
+  const props = { ...node, ...marksProps(node, { own, merged }, (node.aliases as string[] | null) ?? []) };
+  await runner.upsertNodes(ns, L_ENTITY, [[eid, props]], { extra_label: node.type as string });
+}
+
+/**
+ * Take off entities the aliases a source added that no current source states. The names and aliases of an entity
+ * merged into one stay on it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param candidateIds (Iterable<string>): the ids to check; those that are no entity with a marked alias are passed over.
+ * @param known (Date): the timestamp of the write.
+ * @param versions (readonly NodeRow[]): source versions this write changes but has not stored yet.
+ * @param keep (ReadonlySet<string>): entities that keep their aliases for good, since a dropped item may state them.
+ * @param undone (string | null): a merge being undone, which no longer counts.
+ * @return (Promise<Map<string, Entity>>): each entity that lost an alias, by id.
+ */
+export async function dropWithdrawnAliases(
+  runner: Runner,
+  ns: string,
+  candidateIds: Iterable<string>,
+  known: Date,
+  versions: readonly NodeRow[] = [],
+  keep: ReadonlySet<string> = new Set(),
+  undone: string | null = null,
+): Promise<Map<string, Entity>> {
+  const changed = new Map<string, Entity>();
+  const seen = await nodesById(runner, ns, L_ENTITY, [...new Set(candidateIds)].sort(comparePy));
+  const eids = [...seen].filter(([, node]) => aliasMarks(node).own?.length).map(([eid]) => eid);
+  if (!eids.length) return changed;
+  await lockNodes(runner, ns, L_ENTITY, eids);
+  const nodes = await nodesById(runner, ns, L_ENTITY, eids);
+  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", eids);
+  const current = new Map([...(await evidenceVersions(runner, ns, rows)), ...versions]);
+  const kept = new Map(eids.map((eid) => [eid, new Set<string>()]));
+  const hold = (eid: unknown, names: readonly string[]) => {
+    for (const name of folded(names)) kept.get(eid as string)!.add(name);
+  };
+  for (const row of rows)
+    if (!current.get((row.source_version as string) ?? "")?.replaced_by)
+      hold(row.target_id, evidenceValues(row).aliases ?? []);
+  for (const merge of await nodesWhere(runner, ns, L_MERGE, "survivor_id", eids)) {
+    if (merge.reverted_at != null || merge.id === undone) continue;
+    const absorbed = loadsStored<{ name?: string; aliases?: string[] }>(merge, "absorbed_json", {}, "object");
+    hold(merge.survivor_id, [absorbed.name ?? "", ...(absorbed.aliases ?? [])]);
+  }
+  const byType = new Map<string, NodeRow[]>();
+  for (const [eid, node] of nodes) {
+    const marks = aliasMarks(node);
+    const gone = new Set((marks.own ?? []).filter((a) => !kept.get(eid)!.has(a)));
+    if (!gone.size) continue;
+    const had = (node.aliases as string[] | null) ?? [];
+    const aliases = keep.has(eid) ? had : had.filter((a) => !gone.has(casefold(a)));
+    const own = marks.own!.filter((a) => !gone.has(a));
+    const props: Props = { ...node, aliases, ...marksProps(node, { ...marks, own }, aliases) };
+    if (aliases.length !== had.length) {
+      props.updated_at = toIso(known);
+      changed.set(eid, decodeEntity(props));
+    }
+    const etype = node.type as string;
+    byType.set(etype, [...(byType.get(etype) ?? []), [eid, props]]);
+  }
+  for (const [etype, group] of byType)
+    for (const batch of batches(group)) await runner.upsertNodes(ns, L_ENTITY, batch, { extra_label: etype });
+  return changed;
+}
+
 /**
  * Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
  *
@@ -1757,6 +1942,8 @@ export async function lockKeys(runner: Runner, ns: string, keys: Iterable<string
  * @param via (ReadonlyMap<string, ReadonlyArray<Iterable<string>>> | null): the statements behind each record of each entity's evidence (see evidenceVia), by entity id; an entity not listed, or null, records direct statements.
  * @param values (ReadonlyMap<string, readonly StatedValues[]> | null): the stated values of each record of each entity's evidence (see statedValues), by entity id; an entity not listed, or null, records the input's own.
  * @param moving (boolean): the evidence moves from another entity (see planEvidence).
+ * @param marks (ReadonlyMap<string, AliasMarks> | null): alias marks to add to each entity (see aliasMarks), by id.
+ * @param sourced (boolean | null): true marks the aliases an entity did not have yet as added by a source, false is a write by hand, which takes the marks off the aliases it gives, and null leaves them.
  * @return (Entity[]): each input's stored entity, in input order.
  */
 export async function upsertEntities(
@@ -1769,6 +1956,8 @@ export async function upsertEntities(
   via: ReadonlyMap<string, ReadonlyArray<Iterable<string>>> | null = null,
   values: ReadonlyMap<string, readonly StatedValues[]> | null = null,
   moving = false,
+  marks: ReadonlyMap<string, AliasMarks> | null = null,
+  sourced: boolean | null = null,
 ): Promise<Entity[]> {
   const stated = new Map<string, StatedValues>();
   const keyed = ents.map((ent) => {
@@ -1784,6 +1973,12 @@ export async function upsertEntities(
   const raw = await nodesById(runner, ns, L_ENTITY, eids);
   const stored = new Map<string, Entity>();
   for (const [eid, props] of raw) stored.set(eid, decodeEntity(props));
+  const giving = new Map(eids.map((eid) => [eid, new Set<string>()]));
+  for (const { eid, ename, ent } of keyed) for (const a of folded([...ent.aliases, ename])) giving.get(eid)!.add(a);
+  const heldMarks = new Map([...raw].map(([eid, node]) => [eid, aliasMarks(node)]));
+  if (sourced === false)
+    for (const [eid, held] of heldMarks)
+      if (Object.keys(held).length) heldMarks.set(eid, trimMarks(held, giving.get(eid)!));
   const [records, counts] = await planEvidence(
     runner,
     ns,
@@ -1835,6 +2030,8 @@ export async function upsertEntities(
         deepEqual(properties, prev.properties) &&
         sources === prev.source_count
       ) {
+        if (!writes.has(eid) && (marks?.has(eid) || Object.keys(heldMarks.get(eid) ?? {}).length))
+          writes.set(eid, { ...raw.get(eid)! });
         out.push(prev);
         continue;
       }
@@ -1860,7 +2057,22 @@ export async function upsertEntities(
   }
 
   for (const [eid, props] of writes) {
-    if (stored.get(eid)?.placeholder) Object.assign(props, { placeholder: null }, moveMarks(raw.get(eid)!));
+    const prev = stored.get(eid);
+    if (prev?.placeholder) Object.assign(props, { placeholder: null }, moveMarks(raw.get(eid)!));
+    const had = folded(prev === undefined || prev.placeholder ? [props.name as string] : [prev.name, ...prev.aliases]);
+    const aliases = props.aliases as string[];
+    const more = marks?.get(eid) ?? {};
+    let held = heldMarks.get(eid) ?? {};
+    if (moving) {
+      const given = giving.get(eid)!;
+      const merged = { ...held.merged };
+      for (const mid of Object.keys(more.merged ?? {})) if (merged[mid]) merged[mid] = trimMarks(merged[mid], given);
+      const brought = new Set(Object.values(more.merged ?? {}).flatMap((m) => m.own ?? []));
+      held = { own: held.own?.filter((a) => brought.has(a) || !given.has(a)), merged };
+    }
+    const added = sourced ? [...folded(aliases)].filter((a) => !had.has(a)) : [];
+    Object.assign(props, marksProps(raw.get(eid), joinMarks(joinMarks(held, more), { own: added }), aliases));
+    if (deepEqual(props, raw.get(eid))) writes.delete(eid);
   }
   precheckNodes(runner, ns, L_ENTITY, [...writes]);
   for (const [eid, props] of writes) {
@@ -2182,7 +2394,10 @@ export async function createEntity(
   await runner.lockNode(ns, L_ENTITY, eid);
   const stored = await runner.getNode(ns, L_ENTITY, eid);
   const held = stored ? decodeEntity(stored) : null;
-  if (held !== null && !held.placeholder) throw new ConflictError("Entity", eid);
+  if (held !== null && !held.placeholder) {
+    const same = held.name === name ? "" : ` as ${pyRepr(held.name)}, which has the same id as ${pyRepr(name)}`;
+    throw new ConflictError("Entity", eid, `Entity ${pyRepr(eid)} already exists${same}`);
+  }
   const ts = now();
   const props = encodeEntityProps({
     ns,
@@ -2209,13 +2424,13 @@ export async function createEntity(
 }
 
 export interface UpdateEntityFields {
-  name?: string;
-  type?: string;
-  aliases?: readonly string[];
-  external_ids?: Record<string, string>;
-  properties?: JsonObject;
-  remove_aliases?: readonly string[];
-  remove_properties?: readonly string[];
+  name?: string | undefined;
+  type?: string | undefined;
+  aliases?: readonly string[] | undefined;
+  external_ids?: Record<string, string> | undefined;
+  properties?: JsonObject | undefined;
+  remove_aliases?: readonly string[] | undefined;
+  remove_properties?: readonly string[] | undefined;
 }
 
 /**
@@ -2336,6 +2551,8 @@ export async function updateEntities(
     const properties = mergeProps(old.properties, fields.properties, fields.remove_properties);
     const externalIds = { ...old.external_ids, ...fields.external_ids };
     for (const key of removeExternalIds) delete externalIds[key];
+    const node = stored.get(eid)!;
+    const marks = marksProps(node, trimMarks(aliasMarks(node), folded(fields.aliases ?? [])), aliases);
     subjects.push({ id: eid, type, name, properties });
     befores.push({ id: eid, type: old.type, name: old.name, properties: old.properties });
     if (
@@ -2345,6 +2562,7 @@ export async function updateEntities(
       deepEqual(externalIds, old.external_ids) &&
       deepEqual(properties, old.properties)
     ) {
+      if (!deepEqual({ ...node, ...marks }, node)) rows.push([eid, { ...node, ...marks }, type]);
       results.push(old);
       continue;
     }
@@ -2364,7 +2582,7 @@ export async function updateEntities(
       relevance_at: old.relevance_at,
       placeholder: old.placeholder,
     });
-    Object.assign(props, propertyHistory(stored.get(eid), properties, ts));
+    Object.assign(props, propertyHistory(node, properties, ts), marks);
     rows.push([eid, props, type]);
     results.push(decodeEntity(props));
   }
@@ -3398,7 +3616,7 @@ export async function getRelationCurrent(
   rid: string,
   at: AsOf | null = null,
 ): Promise<Relation | null> {
-  requireStr("relation id", rid);
+  requireStr("relation id", rid, "id");
   if (at !== null && (!at.scheduled || at.scheduled.has(rid))) {
     const picked = versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
     return picked === null ? null : (await withKnownSources(runner, ns, [picked], at.known))[0]!;
@@ -3417,7 +3635,7 @@ export async function listRelationVersions(
   rid: string,
   newestFirst: boolean,
 ): Promise<Relation[]> {
-  requireStr("relation id", rid);
+  requireStr("relation id", rid, "id");
   const rels = (await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf);
   if (newestFirst) rels.reverse();
   return rels;
@@ -4212,21 +4430,22 @@ export class Contradictions {
       if ((group.has(rid) && !recheck) || group.size + (group.has(rid) ? 0 : 1) <= limit) continue;
       const [canonical, side, endpoint] = slot;
       const others = [...group.keys()].filter((other) => other !== rid).join(", ");
+      const message =
+        `relation ${rid} contradicts current ${canonical} relation(s) ${others} ` +
+        `at ${side} entity ${endpoint} (max_count ${limit})`;
       if (this.mode === "strict") {
+        const value = group.size + (group.has(rid) ? 0 : 1);
         throw new ValidationError(
           `relation ${rid} would exceed max_count ${limit} for ${canonical} at ${side} entity ${endpoint} ` +
             `(current: ${others}); schema_mode 'strict' rejects it; use contradiction='supersede' to ` +
             "retire the older relation instead",
-          { code: "schema_violation" },
+          {
+            code: "schema_violation",
+            violations: [{ code: "contradiction", message, item: rid, property: null, value }],
+          },
         );
       }
-      warnings.push(
-        insertWarning(
-          "contradiction",
-          `relation ${rid} contradicts current ${canonical} relation(s) ${others} ` +
-            `at ${side} entity ${endpoint} (max_count ${limit})`,
-        ),
-      );
+      warnings.push(insertWarning("contradiction", message));
     }
     if (!this.order.has(rid)) this.order.set(rid, this.order.size + 1);
     for (const [slot] of slots) this.seat(slot, rid, [...rank, restored ? 0 : this.order.get(rid)!], effective);
@@ -6910,7 +7129,8 @@ export function beginMove(stored: Props, mark: "merge_to" | "retype_to", target:
  * @param properties (JsonObject | null): the properties written, or null to carry the history unchanged.
  * @param at (Date | null): when the write happens, which ends the stored properties.
  * @return (Props): history_json with each earlier set of properties and when it ended, manual when
- * entities.create made the entity, and the marks of a move that has not finished, or nothing.
+ * entities.create made the entity, source_aliases_json as stored, and the marks of a move that has not finished, or
+ * nothing.
  */
 export function propertyHistory(
   stored: Props | undefined,
@@ -6925,6 +7145,7 @@ export function propertyHistory(
   return {
     ...(history.length ? { history_json: dumps(history) } : {}),
     ...(stored.manual ? { manual: true } : {}),
+    ...(stored.source_aliases_json ? { source_aliases_json: stored.source_aliases_json } : {}),
     ...moveMarks(stored),
   };
 }
@@ -7150,7 +7371,7 @@ export async function certifyRelation(
   caps?: ReadonlyMap<string, RelationCap> | null,
   note: string | null = null,
 ): Promise<Relation> {
-  requireStr("relation id", rid);
+  requireStr("relation id", rid, "id");
   if (by !== null && (typeof by !== "string" || !pyStrip(by))) {
     throw new ValidationError("by must be a non-empty string", { field: "by" });
   }
@@ -7658,6 +7879,29 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
 }
 
 /**
+ * Read the linked version of each of many sources that has exactly one no other version replaced.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceIds (readonly string[]): the source ids.
+ * @return (Map<string, Props>): the version node of each such source, by source id.
+ */
+export async function onlyCurrentVersions(
+  runner: Runner,
+  ns: string,
+  sourceIds: readonly string[],
+): Promise<Map<string, Props>> {
+  const parents = sourceIds.map(ids.sourceNodeId);
+  const found = await childrenOf(runner, ns, L_SOURCE, parents, R_HAS_VERSION, L_SOURCE_VERSION);
+  const only = new Map<string, Props>();
+  for (const [index, sourceId] of sourceIds.entries()) {
+    const current = (found.get(parents[index]!) ?? []).filter((row) => (row.replaced_by ?? null) === null);
+    if (current.length === 1) only.set(sourceId, current[0]!);
+  }
+  return only;
+}
+
+/**
  * The event time an undated write of a stored relation keeps from it.
  *
  * @param prev (Relation): the stored version.
@@ -7681,7 +7925,7 @@ const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Pro
   scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), BATCH);
 
 /** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
-const unreplaced = (rows: Props[]): string[] =>
+export const unreplaced = (rows: readonly Props[]): string[] =>
   rows
     .filter((row) => (row.replaced_by ?? null) === null)
     .sort(
@@ -7809,28 +8053,28 @@ export async function unsyncedSources(
 }
 
 /**
- * Store the folder key and directory of the sync that wrote a source, unless the source already holds them.
+ * Store the folder key and directory of the sync that wrote some sources, on those that do not hold them.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param sourceId (string): the source id.
+ * @param sourceIds (readonly string[]): the source ids.
  * @param folder (string): the folder key.
- * @param path (string | null): the directory the sync read the source from, or null to keep the stored one.
+ * @param path (string | null): the directory the sync read the sources from, or null to keep the stored one.
  */
 export async function markSynced(
   runner: Runner,
   ns: string,
-  sourceId: string,
+  sourceIds: readonly string[],
   folder: string,
   path: string | null,
 ): Promise<void> {
-  const nodeId = ids.sourceNodeId(sourceId);
-  const node = await runner.getNode(ns, L_SOURCE, nodeId);
+  const nodes = await nodesById(runner, ns, L_SOURCE, sourceIds.map(ids.sourceNodeId));
   const props: Record<string, string> =
     path === null ? { sync_folder: folder } : { sync_folder: folder, sync_path: path };
-  if (node !== null && Object.entries(props).some(([k, v]) => node[k] !== v)) {
-    await runner.upsertNode(ns, L_SOURCE, nodeId, { ...node, ...props });
-  }
+  const rows = [...nodes]
+    .filter(([, node]) => Object.entries(props).some(([k, v]) => node[k] !== v))
+    .map(([nodeId, node]): [string, Props] => [nodeId, { ...node, ...props }]);
+  if (rows.length) await runner.upsertNodes(ns, L_SOURCE, rows);
 }
 
 /**
@@ -8271,7 +8515,7 @@ export async function withdrawValues(
  * @param at (Date): when the source stopped stating its facts.
  * @param known (Date): the timestamp of the write.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
- * @param values (boolean): take back the property values only the source stated (see withdrawValues).
+ * @param values (boolean): take back the property values and aliases only the source stated (see withdrawValues).
  * @return ([string[], InsertWarning[]] | null): the retired relation ids and one warning per decision, or null when no version of the source is current.
  */
 export async function removeSource(
@@ -8298,7 +8542,10 @@ export async function removeSource(
     known,
   );
   await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
-  if (values) warnings.push(...(await withdrawValues(runner, ns, sourceId, marks, known))[2]);
+  if (values) {
+    await dropWithdrawnAliases(runner, ns, stale, known, marks);
+    warnings.push(...(await withdrawValues(runner, ns, sourceId, marks, known))[2]);
+  }
   if (marks.length) await runner.upsertNodes(ns, L_SOURCE_VERSION, marks);
   return [retired, warnings];
 }
@@ -8509,6 +8756,7 @@ async function unstate(
       aliases: ((node.aliases as string[] | null) ?? []).filter((a) => !dropped.has(casefold(cleanText(a)))),
       properties_json: dumps(unstated(old, said.properties ?? {}, also, true)),
     };
+    Object.assign(props, marksProps(node, trimMarks(aliasMarks(node), dropped), props.aliases as string[]));
     if (history.length) {
       props.history_json = dumps(
         history.map((h) => ({ ...h, properties: unstated(h.properties, said.properties ?? {}, also, false) })),
@@ -9455,7 +9703,7 @@ export async function deleteRelation(
   rid: string,
   caps?: ReadonlyMap<string, RelationCap> | null,
 ): Promise<DeleteResult> {
-  requireStr("relation id", rid);
+  requireStr("relation id", rid, "id");
   const counts = await deleteRelations(runner, ns, [rid], caps);
   if (!counts.deleted_relation_versions) throw new NotFoundError("Relation", rid, undefined, { namespace: ns });
   return counts;
@@ -9506,6 +9754,7 @@ export async function ensureProfiles(
     if (!present.has(subject)) {
       throw new ValidationError(`preference references unknown subject entity ${pyRepr(subject)}`, {
         code: "unknown_reference",
+        field: "subject_entity",
       });
     }
   }
@@ -9577,7 +9826,7 @@ export async function getPreference(
   pid: string,
   at: AsOf | null = null,
 ): Promise<Preference | null> {
-  requireStr("preference id", pid);
+  requireStr("preference id", pid, "id");
   if (at !== null && (!at.scheduled || at.scheduled.has(pid)))
     return versionAsOf((await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf), at);
   const edge = await runner.getCurrentEdge(ns, pid);
@@ -10096,7 +10345,7 @@ export async function createPreference(
   given: CreatePreferenceArgs,
   warnings: InsertWarning[] | null = null,
 ): Promise<Preference> {
-  requireChoice("preference stance", given.stance, STANCES);
+  requireChoice("preference stance", given.stance, STANCES, true);
   validateStrength(given.strength);
   requireStr("preference subject_entity", given.subject_entity);
   requireStr("preference key", given.key);
@@ -10258,7 +10507,7 @@ export async function listPreferenceVersions(
   pid: string,
   newestFirst: boolean,
 ): Promise<Preference[]> {
-  requireStr("preference id", pid);
+  requireStr("preference id", pid, "id");
   const prefs = (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf);
   if (newestFirst) prefs.reverse();
   return prefs;
@@ -10279,7 +10528,7 @@ export async function listPreferences(
 ): Promise<Preference[]> {
   requireOptionalText("subject_entity filter", args.subject_entity);
   requireOptionalText("key filter", args.key);
-  if (args.stance != null) requireChoice("preference stance", args.stance, STANCES);
+  if (args.stance != null) requireChoice("preference stance", args.stance, STANCES, true);
   const equals: Props = {};
   if (args.subject_entity != null) equals.subject_entity = ids.canonicalId(args.subject_entity);
   if (args.key != null) equals.key = ids.preferenceKey(args.key);
@@ -10319,7 +10568,7 @@ export async function listPreferences(
  * @return (DeleteResult): counts of what was removed.
  */
 export async function deletePreference(runner: Runner, ns: string, pid: string): Promise<DeleteResult> {
-  requireStr("preference id", pid);
+  requireStr("preference id", pid, "id");
   const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
   if (!versions.length) throw new NotFoundError("Preference", pid, undefined, { namespace: ns });
   await runner.lockNode(ns, L_PROFILE, versions[0]!.from_id);
@@ -10355,7 +10604,7 @@ function stepsOf(rows: readonly Props[]): DecisionStep[] {
 }
 
 export async function getTrace(runner: Runner, ns: string, tid: string): Promise<DecisionTrace | null> {
-  requireStr("decision id", tid);
+  requireStr("decision id", tid, "id");
   const props = await runner.getNode(ns, L_TRACE, tid);
   if (props === null) return null;
   return decodeTrace(props, await readSteps(runner, ns, tid));
@@ -10396,6 +10645,43 @@ export async function getTraces(runner: Runner, ns: string, tids: readonly strin
 }
 
 /**
+ * Read the nodes that edges of one type link to each of many nodes.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param parent (string): the parents' label.
+ * @param parentIds (string[]): the parents' node ids.
+ * @param etype (string): the edge type from parent to child.
+ * @param child (string): the children's label.
+ * @return (Map<string, Props[]>): the children of each parent that has any, by its id.
+ */
+async function childrenOf(
+  runner: Runner,
+  ns: string,
+  parent: string,
+  parentIds: string[],
+  etype: string,
+  child: string,
+): Promise<Map<string, Props[]>> {
+  if (runner.childrenOf) return runner.childrenOf(ns, parent, parentIds, etype, child);
+  const edges = await edgesAt(runner, ns, { from_label: parent, to_label: child, type: etype }, "from_in", parentIds);
+  const nodes = await nodesById(
+    runner,
+    ns,
+    child,
+    edges.map((edge) => edge.to_id),
+  );
+  const children = new Map<string, Props[]>();
+  for (const edge of edges) {
+    const node = nodes.get(edge.to_id);
+    if (!node) continue;
+    if (!children.has(edge.from_id)) children.set(edge.from_id, []);
+    children.get(edge.from_id)!.push(node);
+  }
+  return children;
+}
+
+/**
  * Rebuild stored decision traces with their steps, in the order given, reading every trace's steps at once.
  *
  * @param runner (Runner): the graph runner.
@@ -10405,31 +10691,7 @@ export async function getTraces(runner: Runner, ns: string, tids: readonly strin
  */
 export async function decodeTraces(runner: Runner, ns: string, rows: readonly Props[]): Promise<DecisionTrace[]> {
   const tids = rows.map(idOf);
-  let steps: Map<string, Props[]>;
-  if (runner.childrenOf) {
-    steps = await runner.childrenOf(ns, L_TRACE, tids, R_HAS_STEP, L_STEP);
-  } else {
-    const edges = await edgesAt(
-      runner,
-      ns,
-      { from_label: L_TRACE, to_label: L_STEP, type: R_HAS_STEP },
-      "from_in",
-      tids,
-    );
-    const nodes = await nodesById(
-      runner,
-      ns,
-      L_STEP,
-      edges.map((edge) => edge.to_id),
-    );
-    steps = new Map();
-    for (const edge of edges) {
-      const node = nodes.get(edge.to_id);
-      if (!node) continue;
-      if (!steps.has(edge.from_id)) steps.set(edge.from_id, []);
-      steps.get(edge.from_id)!.push(node);
-    }
-  }
+  const steps = await childrenOf(runner, ns, L_TRACE, tids, R_HAS_STEP, L_STEP);
   return rows.map((row) => decodeTrace(row, stepsOf(steps.get(idOf(row)) ?? [])));
 }
 
@@ -10845,7 +11107,7 @@ export async function listTraces(
 }
 
 export async function deleteTrace(runner: Runner, ns: string, tid: string): Promise<DeleteResult> {
-  requireStr("decision id", tid);
+  requireStr("decision id", tid, "id");
   if (!(await deleteTracesQuietly(runner, ns, new Map([[tid, new Set()]])))) {
     throw new NotFoundError("DecisionTrace", tid, undefined, { namespace: ns });
   }

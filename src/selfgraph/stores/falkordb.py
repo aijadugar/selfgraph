@@ -55,7 +55,7 @@ _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del
 _RENEW = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0"
 _HELD: ContextVar[tuple[FalkorDBStore, dict[str, float]] | None] = ContextVar("falkordb_lease", default=None)
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
 
 
 def _to_json(value: object) -> object:

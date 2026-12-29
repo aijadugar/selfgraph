@@ -266,6 +266,13 @@ await forEachStore("maintenance.renameType", (spec) => {
     });
     await expect(g.maintenance.renameType("Company", "Firm", { dry_run: false })).rejects.toThrow(ConflictError);
     expect(await g.entities.get("company:acme")).toMatchObject({ type: "Company" });
+    await expect(g.maintenance.renameType("Firm", "Biz", { dry_run: false })).rejects.toMatchObject({
+      field: "new",
+      message: "new type 'Biz' is an alias of 'Firm' in the schema, so renaming 'Firm' to it changes nothing",
+    });
+    await expect(g.maintenance.migrateAttributes("BigCorp", "drop", { key: "a" })).rejects.toThrow(
+      "entity type 'BigCorp' is not in the schema",
+    );
     await expect(g.maintenance.renameType("Company", "Relation")).rejects.toThrow(/reserved/);
     const strict = open({ schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" });
     await expect(strict.maintenance.renameType("person", "Human")).rejects.toMatchObject({ code: "schema_violation" });

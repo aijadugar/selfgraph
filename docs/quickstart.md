@@ -4,7 +4,7 @@ Build a graph, read an entity back, iterate a type, and retrieve context. This
 uses the embedded SQLite store, so there is no server to start, no
 extra to install, and no LLM to configure. Use Python 3.10 or newer, in a
 virtual environment ([install](install.md)). Upgrading from 0.3? See
-[upgrading from 0.3](../README.md#upgrading-from-03).
+[upgrading from 0.3](upgrading.md#upgrade-steps).
 
 ```bash
 pip install selfgraph
@@ -72,6 +72,8 @@ These entities derive the ids `person:jane-doe` and `company:acme` from their
   the store when the last of them closes.
   `await graph.namespaces()` lists the ones that hold data, with entity and
   relation counts.
+  For one graph per user or request, see
+  [many users in one app](production.md#many-users-in-one-app).
 
 `SyncSelfGraph` has the same API without `await`. Each method, including those
 under `graph.entities` and the other resources, takes the same parameters and

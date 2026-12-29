@@ -46,6 +46,13 @@ def test_namespaces_prints_the_store_namespaces_and_the_active_one(capsys):
     assert {"namespace": g.namespace, "entities": 2, "relations": 1, **counts, "passages": 0} in out["namespaces"]
 
 
+def test_retrieve_note_names_the_namespace_and_the_store(capsys, tmp_path):
+    path = str(tmp_path / "empty.sqlite")
+    assert main(["--store", "sqlite", "--uri", path, "--namespace", "notes", "retrieve", "acme", "--context-only"]) == 0
+    note = "note: retrieve found no context: empty_graph (namespace 'notes' in store sqlite at "
+    assert f"{note}{path!r})\n" in capsys.readouterr().err
+
+
 def test_commands_that_found_or_did_nothing_say_so_on_stderr_and_quiet_hides_it(capsys, tmp_path):
     g = fresh_graph("cli-notes")
     note, empty, code = tmp_path / "doc.md", tmp_path / "empty", tmp_path / "code"
@@ -242,6 +249,31 @@ def test_a_flag_value_too_large_for_a_float_fails_instead_of_staying_text(capsys
     assert (out, err) == ("", cli_error("invalid_argument", message, f"selfgraph {command}"))
 
 
+def test_selfgraph_log_level_sets_what_the_cli_prints_and_refuses_an_unknown_level(capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_URI", str(tmp_path / "cli.sqlite"))
+    monkeypatch.delenv("SELFGRAPH_LLM_PROVIDER", raising=False)
+    assert main(["entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    monkeypatch.setenv("SELFGRAPH_LOG_LEVEL", "DEBUG")
+    capsys.readouterr()
+    assert main(["retrieve", "Ann"]) == 0
+    err = capsys.readouterr().err
+    assert "selfgraph: retrieve: 1 seeds" in err and "Ann" not in err
+    monkeypatch.setattr("sys.stdin", io.StringIO("Bob works at Beta."))
+    monkeypatch.delenv("SELFGRAPH_LOG_LEVEL")
+    assert main(["insert", "text", "-"]) == 0
+    assert "selfgraph: basic_extraction:" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", io.StringIO("Bob works at Beta."))
+    monkeypatch.setenv("SELFGRAPH_LOG_LEVEL", "error")
+    assert main(["insert", "text", "-"]) == 0
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("SELFGRAPH_LOG_LEVEL", "loud")
+    assert main(["retrieve", "Ann"]) == 2
+    assert capsys.readouterr().err.splitlines()[0] == (
+        "error[invalid_setting]: log_level must be one of debug, info, warning, error, got 'loud' (from SELFGRAPH_LOG_LEVEL)"
+    )
+
+
 def test_decision_event_time_and_alternatives(capsys):
     g = new_graph()
     t_entities(g, "a", "b", "c")
@@ -365,7 +397,8 @@ def test_init_without_a_local_node_names_the_command_that_starts_it(capsys, monk
     monkeypatch.setenv("PATH", str(tmp_path))
     assert main(["init"]) == 1
     err = capsys.readouterr().err
-    assert err.startswith("error[store_not_started]: no HydraDB node is running for this project at bolt://127.0.0.1:")
+    assert err.startswith("selfgraph: this folder has no default hydradb store yet, so SelfGraph creates ")
+    assert "\nerror[store_not_started]: no HydraDB node is running for this project at bolt://127.0.0.1:" in err
     assert (
         "neither graph-node nor docker is on PATH" in err and "pass --store sqlite (or SELFGRAPH_STORE=sqlite)" in err
     )
@@ -589,6 +622,58 @@ def test_no_store_refuses_while_only_the_project_kuzu_file_exists_and_keeps_its_
     run(store.close())
 
 
+def test_an_empty_sqlite_file_does_not_hide_the_projects_kuzu_graph(capsys, monkeypatch, tmp_path):
+    from selfgraph import runtime
+
+    pytest.importorskip("kuzu")
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    sqlite, copy = runtime._default_store_path("sqlite"), str(tmp_path / "copy.sqlite")
+    assert main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    assert main(["--store", "sqlite", "entity", "list"]) == 0
+    assert os.path.exists(sqlite)
+    capsys.readouterr()
+    assert main(["entity", "list"]) == 2
+    assert "error[store_migration_required]" in capsys.readouterr().err
+    assert main(["migrate", "--to", copy]) == 0
+    migrated = json.loads(capsys.readouterr().out)
+    assert (migrated["from"], len(migrated["namespaces"])) == (runtime._default_store_path(), 1)
+    with monkeypatch.context() as env:
+        env.setenv("SELFGRAPH_KUZU_BUSY_TIMEOUT", "soon")
+        assert main(["migrate", "--to", str(tmp_path / "late.sqlite")]) == 2
+    named = "kuzu_busy_timeout must be a non-negative number of seconds, got 'soon' (from SELFGRAPH_KUZU_BUSY_TIMEOUT)"
+    assert named in capsys.readouterr().err
+    assert main(["--store", "sqlite", "entity", "create", "--name", "Zed", "--type", "Person"]) == 0
+    capsys.readouterr()
+    assert main(["entity", "list"]) == 0
+    assert [e["name"] for e in json.loads(capsys.readouterr().out)["items"]] == ["Zed"]
+
+
+def test_a_new_default_store_is_named_with_the_stores_of_same_named_folders(capsys, monkeypatch, tmp_path):
+    from selfgraph import runtime
+
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    paths = []
+    for folder in ("a/shop", "b/shop", "b/shop-2"):
+        (tmp_path / folder / ".git").mkdir(parents=True)
+        monkeypatch.chdir(tmp_path / folder)
+        paths.append(runtime._default_store_path("sqlite"))
+        assert main(["--store", "sqlite", "entity", "list"]) == 0
+        new = f"this folder has no default sqlite store yet, so SelfGraph creates {paths[-1]!r}"
+        others = (
+            f"; stores of folders named 'shop' exist: {paths[0]!r}; a moved project" if folder == "b/shop" else "\n"
+        )
+        assert f"selfgraph: {new}{others}" in capsys.readouterr().err
+        assert main(["--store", "sqlite", "entity", "list"]) == 0
+        assert capsys.readouterr().err == ""
+
+
 def test_no_store_finds_the_shared_kuzu_file_from_any_project(capsys, monkeypatch, tmp_path):
     from selfgraph import runtime
 
@@ -687,6 +772,8 @@ def test_a_project_that_started_on_its_node_stays_there_when_its_sqlite_file_app
 
 
 def test_init_names_the_projects_sqlite_file_and_warns_that_database_is_ignored(capsys, monkeypatch, tmp_path):
+    from selfgraph import runtime
+
     app = tmp_path / "app"
     (app / ".git").mkdir(parents=True)
     for key in ("HOME", "USERPROFILE"):
@@ -698,7 +785,8 @@ def test_init_names_the_projects_sqlite_file_and_warns_that_database_is_ignored(
     capsys.readouterr()
     assert main(["--database", "other", "init"]) == 0
     out, err = capsys.readouterr()
-    assert json.loads(out) == {"ok": True, "store": "sqlite", "namespace": "default"}
+    path = runtime._default_store_path("sqlite")
+    assert json.loads(out) == {"ok": True, "store": "sqlite", "namespace": "default", "path": path}
     assert err.startswith("warning: --database is ignored by store sqlite\n") and "so SelfGraph keeps using it" in err
 
 
@@ -723,6 +811,37 @@ def test_a_subcommand_parse_error_names_the_full_command(capsys):
     err = capsys.readouterr().err
     assert "command: selfgraph entity list" in err
     assert "--limit expects an integer, got 'x'" in err
+    assert main(["--store", "kuzu", "--uri", ":memory:", "entity", "get", "t:a", "--as-of", "now"]) == 2
+    assert "command: selfgraph entity get\n" in capsys.readouterr().err
+
+
+def _selfgraph(args, tmp_path, unbuffered="", **kwargs):
+    source = str(pathlib.Path(selfgraph.__file__).parents[1])
+    env = {**os.environ, "HOME": str(tmp_path), "SELFGRAPH_TELEMETRY": "false", "PYTHONPATH": source}
+    env["PYTHONUNBUFFERED"] = unbuffered
+    command = [sys.executable, "-m", "selfgraph", *args]
+    streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **kwargs}
+    return subprocess.run(command, env=env, stdin=subprocess.DEVNULL, text=True, **streams)
+
+
+def test_mcp_warns_that_host_and_port_need_the_http_transport(tmp_path):
+    done = _selfgraph(["--store", "sqlite", "--uri", str(tmp_path / "g.sqlite"), "mcp", "--port", "9999"], tmp_path)
+    assert "warning: --port is ignored without --transport http\n" in done.stderr
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+def test_an_unwritable_stdout_or_a_missing_file_ends_with_one_error_line(tmp_path, capsys, monkeypatch):
+    for unbuffered in ("", "1"):
+        with open("/dev/full", "w") as full:
+            done = _selfgraph(["version"], tmp_path, stdout=full, unbuffered=unbuffered)
+        assert (done.returncode, done.stderr) == (1, "error: cannot write the output to stdout (ENOSPC)\n")
+
+    def missing(args, settings):
+        raise FileNotFoundError(2, "No such file or directory", "x.pem")
+
+    monkeypatch.setattr("selfgraph.cli._run_with_diagnostics", missing)
+    assert main(["version"]) == 2
+    assert capsys.readouterr().err == "error: [Errno 2] No such file or directory: 'x.pem'\n"
 
 
 def test_an_empty_relation_type_filter_is_rejected_instead_of_listing_every_relation(capsys):
@@ -936,7 +1055,7 @@ def test_surface_hints_flag_errors_and_iso_times(capsys, tmp_path, monkeypatch):
     assert "ignored" not in capsys.readouterr().err
     assert kuzu_main(tmp_path, "retrieve", "--seeds", "embeddings", "Ada") == 2
     err = capsys.readouterr().err
-    assert "seeds 'embeddings' needs an embedder: which only the SDK can take; use --seeds bm25 or synonyms here" in err
+    assert "seeds 'embeddings' needs an embedder: the CLI cannot take one; use --seeds bm25 or synonyms" in err
     assert "pass embedder=" not in err
 
 
@@ -1119,6 +1238,16 @@ def test_a_non_utf8_input_file_reports_a_coded_error(capsys, tmp_path):
     ) in err
     assert "field: schema" in err
     assert "Traceback" not in err
+
+
+def test_a_yaml_schema_file_says_the_schema_must_be_json(capsys, tmp_path):
+    pytest.importorskip("kuzu")
+    bad = tmp_path / "schema.yaml"
+    bad.write_text("entities: []\n")
+
+    assert main(["--schema", str(bad), "entity", "list"]) == 2
+    err = capsys.readouterr().err
+    assert f"invalid JSON in {str(bad)!r} (the schema file must be JSON): Expecting value" in err
 
 
 def test_a_non_utf8_stdin_schema_reports_a_coded_error_under_surrogateescape():
@@ -1433,3 +1562,101 @@ def test_update_many_and_delete_many_change_several_items_in_one_call(capsys, tm
     assert cli(g, ["relation", "update-many", rel], capsys)[0]["properties"]["since"] == 2020
     assert cli(g, ["relation", "delete-many", "relation:ab", "relation:zz"], capsys)["deleted_relation_versions"] == 2
     assert cli(g, ["entity", "delete-many", "t:a", "t:b", "t:zz"], capsys)["deleted_entities"] == 2
+
+
+def test_mcp_started_on_a_terminal_says_on_stderr_that_it_serves_over_stdio(capsys, monkeypatch):
+    from selfgraph.mcp import server
+
+    monkeypatch.setattr(server, "run_stdio", lambda settings, **schedule: None)
+    for tty in (True, False):
+        monkeypatch.setattr(sys.stdin, "isatty", lambda tty=tty: tty)
+        assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 0
+    assert capsys.readouterr().err == (
+        "selfgraph mcp: serving MCP over stdio, waiting for a client on stdin; run `selfgraph install` to set up an "
+        "agent that starts it\n"
+    )
+
+
+def test_every_help_page_says_what_the_command_and_each_argument_is():
+    pages = [build_parser()]
+    for parser in pages:
+        assert parser.description, parser.prog
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                pages += dict.fromkeys(action.choices.values())
+            elif not isinstance(action, argparse._HelpAction | argparse._VersionAction):
+                assert action.help is not None, (parser.prog, action.dest)
+    shown = {parser.prog: parser.format_help() for parser in pages}
+    assert "see selfgraph --help" in shown["selfgraph relation create"]
+    assert "examples:" in shown["selfgraph"] and "examples:" in shown["selfgraph retrieve"]
+    assert "else the one stored in the namespace" in shown["selfgraph schema"]
+    assert "(default prompt)" in shown["selfgraph retrieve"] and "(default graph.html)" in shown["selfgraph view"]
+
+
+def test_cli_errors_name_the_command_typed_and_suggest_a_command(capsys, tmp_path):
+    store = ["--store", "sqlite", "--uri", str(tmp_path / "g.sqlite")]
+    assert main([*store, "insert", "text"]) == 2
+    assert "command: selfgraph insert text\n" in capsys.readouterr().err
+    assert main([*store, "--namespace", "upsert", "insert", "text"]) == 2
+    assert "command: selfgraph insert text\n" in capsys.readouterr().err
+    assert main([*store, "serch", "Ann"]) == 2
+    assert capsys.readouterr().err.splitlines()[0].endswith("; did you mean 'search'?")
+    assert main([*store, "retrieve", "Ann", "--context-format", "nope"]) == 2
+    message = "--context-format got 'nope'; choose from prompt, compact, markdown, json"
+    assert capsys.readouterr().err == cli_error("invalid_argument", message, "selfgraph retrieve", "context_format")
+
+
+def test_cli_flag_aliases_units_read_only_query_and_json_diff(capsys, tmp_path):
+    store = ["--store", "sqlite", "--uri", str(tmp_path / "g.sqlite"), "--output", "json"]
+    assert main([*store, "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    assert main([*store, "entity", "create", "--name", "Bob", "--type", "Person"]) == 0
+    assert main([*store, "relation", "create", "person:ann", "KNOWS", "person:bob"]) == 0
+    capsys.readouterr()
+    assert main([*store, "relation", "list", "--relation-type", "KNOWS"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["items"]) == 1
+    assert main([*store, "search", "Ann", "Bob", "--limit", "1"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["hits"]) == 1
+    assert main([*store, "path", "person:ann", "person:bob", "--depth", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["found"] is True
+    assert main([*store, "diff", "--since", "1d"]) == 0
+    assert "entities_created" in json.loads(capsys.readouterr().out)
+    assert main([*store, "query", "MATCH (n) DETACH DELETE n", "--read-only"]) == 2
+    assert capsys.readouterr().err.startswith("error[read_only_query]: query is read-only: it runs a single read")
+    seconds = build_parser().parse_args(["sync", "d", "--watch", "--watch-interval", "1m"]).watch_interval
+    assert (seconds, build_parser().parse_args(["sync", "d", "--watch-interval", "5"]).watch_interval) == (60, 5)
+
+
+def test_cli_completion_scripts_complete_commands_and_flags(capsys, tmp_path):
+    assert main(["completion", "bash"]) == 0
+    script = tmp_path / "c.bash"
+    script.write_text(capsys.readouterr().out)
+    shell = (
+        f"source {script}; for line in 'selfgraph ent' 'selfgraph entity create --na' 'selfgraph --store sqlite rel'"
+        " 'selfgraph --namespace entity rel' 'selfgraph entity --namespace list cre' 'selfgraph install --remove --glo'"
+        " 'selfgraph --namespace ent';"
+        ' do read -ra COMP_WORDS <<<"$line"; COMP_CWORD=$((${#COMP_WORDS[@]}-1)); _selfgraph; echo "${COMPREPLY[*]}";'
+        " done"
+    )
+    if os.name != "nt":
+        done = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, check=True)
+        assert done.stdout.splitlines() == ["entity", "--name", "relation", "relation", "create", "--global", ""]
+    assert main(["completion", "zsh"]) == 0
+    assert capsys.readouterr().out.startswith("autoload -U +X bashcompinit && bashcompinit\n_selfgraph_words()")
+    assert main(["completion", "fish"]) == 0
+    assert "        case 'entity create'\n" in capsys.readouterr().out
+    assert main(["completion", "tcsh"]) == 2
+    message = "shell got 'tcsh'; choose from bash, zsh, fish"
+    assert capsys.readouterr().err == cli_error("invalid_argument", message, "selfgraph completion", "shell")
+
+
+def test_cli_and_a_sqlite_graph_load_no_bolt_driver(tmp_path):
+    src = os.path.dirname(os.path.dirname(os.path.abspath(selfgraph.__file__)))
+    code = (
+        "import sys; from selfgraph.cli import main; "
+        f"main(['--store', 'sqlite', '--uri', {str(tmp_path / 'g.sqlite')!r}, 'namespaces']); "
+        "print('neo4j' in sys.modules)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": src}
+    )
+    assert done.stdout.endswith("False\n"), done.stderr

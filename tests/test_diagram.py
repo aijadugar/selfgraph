@@ -5,7 +5,7 @@ from helpers import fresh_graph, kuzu_main, run
 
 from selfgraph import Entity, NeighborsResult, PathResult, Relation, neighbors_dot, neighbors_mermaid
 from selfgraph._diagram import graph_html
-from selfgraph.cli import build_parser, dispatch, main
+from selfgraph.cli import _mermaid_note, build_parser, dispatch, main
 from selfgraph.errors import ValidationError
 
 T = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -89,9 +89,11 @@ def test_a_path_renders_its_steps_with_the_start_and_end_marked():
     assert neighbors_dot(path) == PATH_DOT
     lost = run(g.find_path("machine:engine", "person:bob", direction="out"))
     assert lost.found is False
+    assert neighbors_mermaid(lost).splitlines()[:2] == ["flowchart LR", "    %% no path was found"]
     assert neighbors_dot(lost) == "\n".join(
         [
             "digraph {",
+            "    // no path was found",
             '    "n0" [label="Engine (Machine)", style=bold];',
             '    "n1" [label="Bob (Person)", peripheries=2];',
             "}",
@@ -120,6 +122,12 @@ def test_labels_escape_quotes_brackets_newlines_and_keep_unicode():
         '    "n0" [label="A \\"q\\" [b] (c) {d} | #1 <i> & `t` \\\\ x\\ny\\rz (Thing)", style=bold];',
         '    "n1" [label="Zoë 東京 🚀 (Thing)"];',
     ]
+    hidden = NeighborsResult(start=entity("thing:h", "abc\u202edef\u200bg 👩\u200d💻"), relations=[])
+    assert neighbors_mermaid(hidden).splitlines()[1] == '    n0["abc#8238;def#8203;g 👩\u200d💻 (Thing)"]'
+    assert (
+        neighbors_dot(hidden).splitlines()[1]
+        == '    "n0" [label="abc\\\\u202edef\\\\u200bg 👩\u200d💻 (Thing)", style=bold];'
+    )
 
 
 def test_empty_neighbors_render_the_start_alone_and_skip_relations_off_the_result():
@@ -186,6 +194,18 @@ def test_cli_exports_bounded_type_and_query_diagrams_and_accepts_empty_graph(cap
     empty = fresh_graph("diagram-empty")
     assert printed(empty, ["export", "mermaid"], capsys) == "flowchart LR\n"
     assert printed(empty, ["export", "dot"], capsys) == "digraph {\n}\n"
+
+
+def test_a_mermaid_diagram_over_500_edges_adds_a_note(capsys):
+    args = build_parser().parse_args(["export", "mermaid"])
+    text = "flowchart LR\n" + "\n".join(f'    n0 -->|"R"| n{i}' for i in range(501))
+    assert _mermaid_note(args, text, "--max-nodes") == text
+    assert capsys.readouterr().err == (
+        "note: the diagram has 501 edges and Mermaid draws at most 500 by default; "
+        "use --format dot or a lower --max-nodes\n"
+    )
+    _mermaid_note(args, text.rsplit("\n", 1)[0], "--max-nodes")
+    assert capsys.readouterr().err == ""
 
 
 def test_bad_max_nodes_and_empty_query_name_the_subcommand(capsys):

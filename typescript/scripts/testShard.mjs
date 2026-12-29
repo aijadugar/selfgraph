@@ -3,6 +3,8 @@ import { join } from "node:path";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const SHARED_STATE = /beforeAll\(|^ {2}let /m;
+/** The CI seconds of the slowest files that run whole on one shard. */
+const SLOW = JSON.parse(readFileSync(join(ROOT, "test/slowFiles.json"), "utf8"));
 
 /**
  * Every test file vitest would run, relative to the package.
@@ -22,7 +24,8 @@ function testFiles(dir = "test") {
 
 /**
  * The files one shard runs. Each file's tests are dealt round robin over the shards, starting one shard later for each file;
- * a file whose tests share state set up once (a beforeAll or a suite level let) runs whole on one shard.
+ * a file whose tests share state set up once (a beforeAll or a suite level let) runs whole on one shard, the slowest files first and
+ * each on the shard with the least to do.
  *
  * @param files (string[]): the files to spread.
  * @param index (number): the shard, from 0.
@@ -31,9 +34,17 @@ function testFiles(dir = "test") {
  */
 function shardFiles(files, index, total) {
   const whole = files.filter((file) => SHARED_STATE.test(readFileSync(join(ROOT, file), "utf8")));
+  const seconds = (file) => SLOW[file] ?? 5;
+  const load = Array(total).fill(0);
+  const home = new Map();
+  for (const file of whole.toSorted((a, b) => seconds(b) - seconds(a))) {
+    const shard = load.indexOf(Math.min(...load));
+    home.set(file, shard);
+    load[shard] += seconds(file);
+  }
   return files.flatMap((file, i) => {
     if (total > 1 && !whole.includes(file)) return [{ file, part: `${((index + i) % total) + 1}/${total}` }];
-    return total === 1 || whole.indexOf(file) % total === index ? [{ file, part: null }] : [];
+    return total === 1 || home.get(file) === index ? [{ file, part: null }] : [];
   });
 }
 

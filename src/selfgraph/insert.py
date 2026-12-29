@@ -21,7 +21,16 @@ from .code._index import _current_versions, _retired
 from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.chunking import Chunking, chunk_sizes, require_chunking
 from .extraction.extractor import LLMExtractor
-from .ids import _require_str, _unstorable, content_hash, normalize_source_text, text_version_id, type_name
+from .ids import (
+    _require_id_size,
+    _require_str,
+    _unstorable,
+    content_hash,
+    normalize_source_text,
+    text_digest,
+    text_version_id,
+    type_name,
+)
 from .llm.base import summarize_error
 from .models import (
     Extraction,
@@ -39,7 +48,7 @@ from .models import (
     as_input,
     check_options,
 )
-from .provenance import applied_fields, check_quotes, version_fields
+from .provenance import applied_fields, check_quotes, find_moves, move_source, version_fields
 from .resolution import EntityResolver, ResolverMode
 from .schema import ContradictionMode, Schema, SchemaMode, as_schema, require_schema_for_mode
 from .tiers import ExtractionTier
@@ -49,7 +58,8 @@ if TYPE_CHECKING:
 
 __all__ = ["Insert"]
 
-_log = logging.getLogger("selfgraph")
+_log = logging.getLogger(__name__)
+_SYNC_PAGE = 100
 _STOPS_SYNC = frozenset({"llm_auth_failed", "llm_model_not_found", "missing_package"})
 
 
@@ -229,6 +239,8 @@ class Insert:
         if _unstorable(text):
             raise ValidationError("text cannot contain NUL or unpaired surrogate characters")
         _require_optional_text("source_id", source_id)
+        if source_id is not None:
+            _require_id_size("source", source_id)
         _require_bool("replace_source", replace_source)
         _require_bool("force", force)
         _require_bool("restate", restate)
@@ -377,13 +389,34 @@ class Insert:
         facts = await self._extract(extractor, ParsedDocument(text=text, media_type="text/plain", metadata={}))
         return facts, extractor.pop_warnings(), extractor.held_facts
 
-    async def _version(self, source_id: str, version: str) -> tuple[list[str], dict[str, Any]]:
+    async def _sync_page(
+        self, page: list[tuple[str, str]], rules: Redactor | None, force: bool
+    ) -> tuple[dict[str, str], dict[str, dict]]:
+        """Mask the texts of some sources and read all their current versions at once.
+
+        @param page (list[tuple[str, str]]): the source ids and texts.
+        @param rules (Redactor | None): the rules that mask a text, or None to keep it.
+        @param force (bool): whether every source is extracted again, so no version is read.
+        @return (tuple[dict[str, str], dict[str, dict]]): the masked text of each source that is not blank, and the
+            version node of each that has exactly one current version.
+        """
+        masked = {k: text if rules is None else rules.mask(text)[0] for k, text in page if text.strip()}
+        if force:
+            return masked, {}
+        return masked, await _ops.only_current_versions(await self._c._reader(), self._c.namespace, list(masked))
+
+    async def _version(
+        self, source_id: str, version: str, only: dict[str, Any] | None = None
+    ) -> tuple[list[str], dict[str, Any]]:
         """Read a source's current versions and one stored version of it.
 
         @param source_id (str): the source id.
         @param version (str): the version id to read.
+        @param only (dict[str, Any] | None): the source's only current version when just read, or None.
         @return (tuple[list[str], dict[str, Any]]): the current version ids, and the stored version, empty when absent.
         """
+        if only is not None and only["id"] == version:
+            return [version], only
         reader = await self._c._reader()
         current = await _ops.current_versions(reader, self._c.namespace, source_id)
         return current, await reader.get_node(self._c.namespace, L_SOURCE_VERSION, version) or {}
@@ -443,15 +476,17 @@ class Insert:
         insert.text with replace_source; one whose text is unchanged restates the source, so what the new extraction no
         longer yields is retired. An empty text, or one of only whitespace, retires its source as replace_source would
         retire it (invalidated_at set, nothing deleted), or adds a source_skipped warning when no version of it is
-        current. With remove_missing, every other source an earlier sync with
-        the same folder wrote is retired the same way. A source that raises is reported as failed with a
-        source_failed warning, the rest still run, and remove_missing then retires nothing. An LLM error every source
-        would hit (llm_auth_failed, llm_model_not_found, missing_package) stops the sync and is raised once. With a
-        path, remove_missing also retires nothing, with a folder_conflict warning, while a source it would retire was
-        synced from another directory that still exists. Sources whose text is unchanged but whose extraction settings
-        changed add one extraction_settings_changed warning. A source given an event_time or metadata that differs from
-        the one it was last inserted with is not unchanged. The fact_retired_by_source warnings of a source are
-        counted in one, and its source_diff lists the retired relations.
+        current. With remove_missing, every other source an earlier sync with the same folder wrote is retired the same
+        way, except that a new source with the text and extraction settings of exactly one of them, and no other
+        event_time or metadata given, takes over its facts, with no extraction and the status moved; force, or another
+        source with the same text, turns that off. A source that raises is reported as failed with a source_failed
+        warning, the rest still run, and remove_missing then retires nothing. An LLM error every source would hit
+        (llm_auth_failed, llm_model_not_found, missing_package) stops the sync and is raised once. With a path,
+        remove_missing also retires nothing, with a folder_conflict warning, while a source it would retire was synced
+        from another directory that still exists. Sources whose text is unchanged but whose extraction settings changed
+        add one extraction_settings_changed warning. A source given an event_time or metadata that differs from the one
+        it was last inserted with is not unchanged. The fact_retired_by_source warnings of a source are counted in one,
+        and its source_diff lists the retired relations.
 
         Args:
             sources: each source id with its full text, empty to retire it; None leaves that source as it is.
@@ -540,34 +575,59 @@ class Insert:
             given = sorted(
                 (source_id, normalize_source_text(text)) for source_id, text in sources.items() if text is not None
             )
+
+            def fresh(source_id: str, stored: Mapping[str, Any]) -> bool:
+                """Tell whether a stored version has this sync's settings, and the event time and metadata given.
+
+                @param source_id (str): the source id the event time and metadata are given for.
+                @param stored (Mapping[str, Any]): the stored version, empty when there is none.
+                @return (bool): True when the text need not be extracted again.
+                """
+                fields, applied = version_fields(extras.get(source_id), times.get(source_id)), applied_fields(stored)
+                return _fresh(stored, fingerprint) and all(
+                    source_id not in given_for or fields[key] == applied[key]
+                    for key, given_for in (("event_time", times), ("metadata_json", extras))
+                )
+
+            moves: dict[str, str] = {}
+            if remove_missing and not force:
+                moves = await self._moves(given, sources, folder or "", path, sizes, rules, fresh)
             blank = [source_id for source_id, text in given if not text.strip()]
             held = await _current_versions(await self._c._reader(), ns, blank) if blank else {}
+            masked_texts: dict[str, str] = {}
+            single: dict[str, dict] = {}
             for position, (source_id, text) in enumerate(given, 1):
+                if position % _SYNC_PAGE == 1:
+                    page = given[position - 1 : position - 1 + _SYNC_PAGE]
+                    masked_texts, single = await self._sync_page(page, rules, force)
                 if not text.strip():
                     if source_id in held:
+                        single.clear()
                         await self._remove(source_id, synced, warnings, active, contradiction, dry_run)
                     else:
                         message = f"{source_id} was skipped: it is empty"
                         warnings.append(InsertWarning(code="source_skipped", message=message, source_id=source_id))
                     continue
-                masked = text if rules is None else rules.mask(text)[0]
+                masked = masked_texts[source_id]
                 version = text_version_id(source_id, masked, sizes)
-                current, stored = await self._version(source_id, version)
+                old = moves.get(source_id)
+                current, stored = await self._version(source_id, version, single.get(source_id))
                 same = current == [version]
-                fields, applied = version_fields(extras.get(source_id), times.get(source_id)), applied_fields(stored)
-                matches = all(
-                    source_id not in given_for or fields[key] == applied[key]
-                    for key, given_for in (("event_time", times), ("metadata_json", extras))
-                )
-                if same and _fresh(stored, fingerprint) and not force and matches:
+                if old is None and same and not force and fresh(source_id, stored):
                     synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                     continue
-                if dry_run:
+                if dry_run and old is None:
                     status = "updated" if current else "added"
                     synced.append(SyncedSource(source_id=source_id, status=status, source_version=version))
                     continue
-                _log.info("syncing %s (%d/%d)", source_id, position, len(given))
+                single.clear()
                 try:
+                    if old is not None and (dry_run or await self._move(old, source_id, text_digest(masked, sizes))):
+                        synced.append(
+                            SyncedSource(source_id=source_id, status="moved", source_version=version, moved_from=old)
+                        )
+                        continue
+                    _log.info("syncing %s (%d/%d)", source_id, position, len(given))
                     result = await self._text(
                         text,
                         source_id=source_id,
@@ -619,14 +679,15 @@ class Insert:
             stale = await _ops.unsynced_sources(reader, ns, kept, key, path)
             if not stale and await self._c._schema_pending(reader):
                 stale = kept[:1]
-            for source_id in () if dry_run else stale:
-                await self._c._in_tx(partial(_ops.mark_synced, ns=ns, source_id=source_id, folder=key, path=path))
+            for batch in [] if dry_run else _ops._batches(stale):
+                await self._c._in_tx(partial(_ops.mark_synced, ns=ns, source_ids=batch, folder=key, path=path))
             if stop is not None:
                 raise stop
             if remove_missing and not any(s.status == "failed" for s in synced):
                 reader = await self._c._reader()
                 stored = await _ops.synced_sources(reader, ns, key)
-                missing = [source_id for source_id in stored if source_id not in sources]
+                moved = {s.moved_from for s in synced}
+                missing = [source_id for source_id in stored if source_id not in sources and source_id not in moved]
                 other = _elsewhere(path, (stored[source_id] for source_id in missing))
                 if other is not None:
                     message = (
@@ -638,6 +699,51 @@ class Insert:
                 for source_id in (source_id for source_id in missing if source_id in live):
                     await self._remove(source_id, synced, warnings, active, contradiction, dry_run)
             return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
+
+    async def _moves(
+        self,
+        given: list[tuple[str, str]],
+        sources: Mapping[str, str | None],
+        folder: str,
+        path: str | None,
+        sizes: tuple[int, int] | None,
+        rules: Redactor | None,
+        fresh: Callable[[str, Mapping[str, Any]], bool],
+    ) -> dict[str, str]:
+        """Find the new sources of a sync that have the text of a source remove_missing would retire.
+
+        @param given (list[tuple[str, str]]): the source ids and normalized texts of the sync.
+        @param sources (Mapping[str, str | None]): the sources as given, None for one left as it is.
+        @param folder (str): the folder key.
+        @param path (str | None): the directory the sync read the sources from.
+        @param sizes (tuple[int, int] | None): the chunk size and overlap, or None for the defaults.
+        @param rules (Redactor | None): the redactor, or None when redaction is off.
+        @param fresh (Callable[[str, Mapping[str, Any]], bool]): whether a stored version has this sync's settings and
+            the event time and metadata given for a source id.
+        @return (dict[str, str]): each new source id with the id it moved from.
+        """
+        reader, ns = await self._c._reader(), self._c.namespace
+        stored = await _ops.synced_sources(reader, ns, folder)
+        gone = [source_id for source_id in stored if source_id not in sources]
+        if not gone or _elsewhere(path, (stored[source_id] for source_id in gone)) is not None:
+            return {}
+        digests = {
+            source_id: text_digest(text if rules is None else rules.mask(text)[0], sizes)
+            for source_id, text in given
+            if text.strip()
+        }
+        unread = [source_id for source_id, text in sources.items() if text is None]
+        return await find_moves(reader, ns, digests, unread, gone, fresh)
+
+    async def _move(self, old: str, new: str, digest: str) -> bool:
+        """Move a source's text and facts to a new source id in one transaction, as move_source does.
+
+        @param old (str): the source id that is gone.
+        @param new (str): the source id that has its text now.
+        @param digest (str): the text's digest.
+        @return (bool): False when the stored versions changed so the move no longer fits.
+        """
+        return await self._c._in_tx(partial(move_source, ns=self._c.namespace, old=old, new=new, digest=digest))
 
     async def _remove(
         self,

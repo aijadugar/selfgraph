@@ -41,6 +41,25 @@ it("lowercases ids and numbers names that collide by case", async () => {
   expect(twin.declarations.map((d) => d.id)).toEqual(["function:m.py:go", "function:m.py:go#2", "function:m.py:go#3"]);
 });
 
+it("passes the number of a file told apart by case to its declarations and call sites", async () => {
+  const out = await project(
+    ["python", "Util.py", "def run(): pass\n"],
+    ["python", "util.py", "def run(): pass\nrun()\n"],
+  );
+  expect(out.files.map((f) => f.id)).toEqual(["file:util.py", "file:util.py#2"]);
+  expect(out.files.flatMap((f) => f.declarations.map((d) => d.id))).toEqual([
+    "function:util.py:run",
+    "function:util.py#2:run",
+  ]);
+  expect(out.files[1]!.calls.map((c) => c.id)).toEqual(["callsite:util.py#2:run"]);
+  const long = "d/".repeat(600);
+  const deep = await project(
+    ["python", `${long}Util.py`, "def run(): pass\n"],
+    ["python", `${long}util.py`, "def run(): pass\n"],
+  );
+  expect(new Set(deep.files.flatMap((f) => f.declarations.map((d) => d.id))).size).toBe(2);
+});
+
 it("shortens ids over the size limit and ends them in a digest of the whole", async () => {
   const path = `${"\u00e9".repeat(600)}.py`;
   const model = (await project(["python", path, "def f(): pass\n"])).files[0]!;

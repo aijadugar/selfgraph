@@ -11,7 +11,7 @@ from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
 from ._unicode import ALNUM_CLASS, DECIMAL_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
-from .errors import ValidationError
+from .errors import FIND_HINT, ValidationError
 
 __all__ = [
     "slug",
@@ -121,7 +121,9 @@ def _require_json_depth(name: str, value: object) -> None:
             pending.extend((child, depth + 1) for child in item)
 
 
-def _require_clean_json(name: str, value: object, depth: int = 0, *, safe_ints: bool = True) -> None:
+def _require_clean_json(
+    name: str, value: object, depth: int = 0, *, safe_ints: bool = True, key: str | None = None
+) -> None:
     """Validate a stored JSON value: bounded nesting, clean string keys, and UTF-8-emittable string values.
 
     The depth guard keeps a pathological nested value from exhausting the Python stack (a raw RecursionError
@@ -132,6 +134,7 @@ def _require_clean_json(name: str, value: object, depth: int = 0, *, safe_ints: 
     @param value (object): the JSON-shaped value to validate.
     @param depth (int): the current nesting depth, for the recursion guard.
     @param safe_ints (bool): reject integers outside +/-(2**53 - 1), which JSON readers in other languages round.
+    @param key (str | None): the top-level key the value sits under, named by the unsafe integer error.
     @return (None): nothing; raises ValidationError on excess depth, a non-string or control/surrogate key, a surrogate
         value, an unsafe integer, NaN or Infinity, a date or datetime, or any other non-JSON value.
     """
@@ -144,28 +147,37 @@ def _require_clean_json(name: str, value: object, depth: int = 0, *, safe_ints: 
         return
     elif isinstance(value, int):
         if safe_ints and abs(value) > MAX_SAFE_INTEGER:
-            raise ValidationError(f"{name} integer {value} is outside the safe range; store it as a string", field=name)
+            raise _unsafe_integer(name, key)
     elif isinstance(value, float):
         if not math.isfinite(value):
             raise ValidationError(f"{name} cannot hold NaN or Infinity; use a finite number or a string")
         if safe_ints and value.is_integer() and abs(value) > MAX_SAFE_INTEGER:
-            raise ValidationError(
-                f"{name} integer {int(value)} is outside the safe range; store it as a string", field=name
-            )
+            raise _unsafe_integer(name, key)
     elif isinstance(value, date):
         raise ValidationError(f"{name} cannot hold {type_name(value)} values; use an ISO 8601 string")
     elif isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
+        for k, item in value.items():
+            if not isinstance(k, str):
                 raise ValidationError(f"{name} keys must be strings")
-            if _has_control(key):
+            if _has_control(k):
                 raise ValidationError(f"{name} keys cannot contain control or surrogate characters")
-            _require_clean_json(name, item, depth + 1, safe_ints=safe_ints)
+            _require_clean_json(name, item, depth + 1, safe_ints=safe_ints, key=key if depth else k)
     elif isinstance(value, list | tuple):
         for item in value:
-            _require_clean_json(name, item, depth + 1, safe_ints=safe_ints)
+            _require_clean_json(name, item, depth + 1, safe_ints=safe_ints, key=key)
     else:
         raise ValidationError(f"{name} cannot hold {type_name(value)} values; use plain JSON")
+
+
+def _unsafe_integer(name: str, key: str | None) -> ValidationError:
+    """The error for an integer JSON readers in other languages would round, naming the key it sits under.
+
+    @param name (str): the field name for the message.
+    @param key (str | None): the top-level key the integer sits under, or None.
+    @return (ValidationError): the error, with that key as its field when there is one.
+    """
+    target = "it" if key is None else repr(key)
+    return ValidationError(f"{name} integer is outside the safe range; store {target} as a string", field=key or name)
 
 
 def number_text(value: int | float) -> str:
@@ -211,9 +223,12 @@ def _require_str(label: str, value: object, field: str | None = None) -> None:
 
     @param label (str): the field name for the error message.
     @param value (object): the value to check.
-    @param field (str | None): the argument at fault, for the error's field.
+    @param field (str | None): the argument at fault, for the error's field; None takes the label's last word, unless
+        that is id.
     @return (None): nothing; raises ValidationError when not a clean, non-empty string.
     """
+    if field is None and (last := label.rsplit(" ", 1)[-1]) != "id":
+        field = last
     if not isinstance(value, str):
         raise ValidationError(f"{label} must be a string, got {type_name(value)}", field=field)
     if _is_blank(value):
@@ -249,6 +264,34 @@ def _require_namespace(value: object) -> None:
         raise ValidationError("namespace cannot start or end with whitespace", field="namespace")
 
 
+def namespace_problem(value: str) -> str | None:
+    """Check the rules a new namespace follows: no invisible character, NFC form, and at most 1024 bytes.
+
+    @param value (str): a namespace that passed _require_namespace.
+    @return (str | None): why a new namespace cannot have this name, or None when it can.
+    """
+    if _FORMAT.search(value) or _HIDDEN.search(value):
+        return f"namespace {value!r} holds an invisible character; remove it"
+    if normalize_text(value) != value:
+        return f"namespace {value!r} is not in Unicode NFC form, so it would differ from the same text in NFC; use NFC"
+    size = len(value.encode("utf-8"))
+    if size > _MAX_ID_BYTES:
+        return f"namespace is too long ({size} bytes); keep namespaces under {_MAX_ID_BYTES} bytes"
+    return None
+
+
+def _require_id_size(kind: str, oid: str) -> None:
+    """Reject an id whose UTF-8 encoding exceeds the storable id size.
+
+    @param kind (str): the object kind, for the message.
+    @param oid (str): the id.
+    @return (None): nothing; raises ValidationError on an oversized id.
+    """
+    size = len(oid.encode("utf-8"))
+    if size > _MAX_ID_BYTES:
+        raise ValidationError(f"{kind} id is too long ({size} bytes); keep ids under {_MAX_ID_BYTES} bytes")
+
+
 def _require_no_control(label: str, value: str, field: str | None = None) -> None:
     """Reject text holding a control or surrogate character.
 
@@ -278,6 +321,7 @@ _HAN_KANA = (
 )
 _HAN_KANA_GAP = re.compile(f"(?<=[{_HAN_KANA}])\\s+(?=[{_HAN_KANA}])")
 _NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_MAX_ID_BYTES = 1024
 _ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
 _DOTTED = LazyPattern(
     rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
@@ -587,7 +631,7 @@ def _require_entity_shape(eid: str) -> None:
     @return (None): nothing; raises ValidationError on a malformed id.
     """
     if ":" not in eid:
-        raise ValidationError(f"entity id must be 'type:name', e.g. 'person:jane', got {eid!r}")
+        raise ValidationError(f"entity id must be 'type:name', e.g. 'person:jane', got {eid!r}; {FIND_HINT}")
     prefix_part, name_part = eid.split(":", 1)
     if not prefix_part.strip() or not name_part.strip():
         raise ValidationError(f"entity id must be 'type:name' with a non-empty prefix and name, got {eid!r}")
@@ -620,7 +664,9 @@ def normalize_rel_type(type: str) -> str:
     normalized = upper(_NON_IDENT.sub("_", lower(_CAMEL.sub("_", normalize_text(type).strip()))).strip("_"))
     normalized = normalize_text(_DIGIT_LETTER.sub("_", normalized))
     if not normalized:
-        raise ValidationError("relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'")
+        raise ValidationError(
+            "relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'", field="type"
+        )
     return normalized
 
 
@@ -714,10 +760,18 @@ def text_version_id(source_id: str, text: str, sizes: tuple[int, int] | None = N
     @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
     @return (str): the derived source version id.
     """
+    return source_version_id(source_id, text_digest(text, sizes))
+
+
+def text_digest(text: str, sizes: tuple[int, int] | None = None) -> str:
+    """The digest of a source text that text_version_id builds a version id from, the same for every source.
+
+    @param text (str): the source text.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+    @return (str): the digest.
+    """
     digest = content_hash(text.encode("utf-8"))
-    if sizes is not None:
-        digest = content_hash(f"{digest}:{sizes[0]}:{sizes[1]}".encode())
-    return source_version_id(source_id, digest)
+    return digest if sizes is None else content_hash(f"{digest}:{sizes[0]}:{sizes[1]}".encode())
 
 
 def content_hash(content: bytes) -> str:

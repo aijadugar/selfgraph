@@ -97,15 +97,16 @@ class LadybugStore(KuzuStore):
     python = (3, 11)
     checkpoints_safely = True
 
-    def __init__(self, path: str = "selfgraph_ladybug", **db_kwargs: object) -> None:
+    def __init__(self, path: str = "selfgraph_ladybug", *, busy_timeout: float = 0, **db_kwargs: object) -> None:
         """Open a LadybugDB store on a path, sharing one cached database per path in this process.
 
         @param path (str): the database file.
+        @param busy_timeout (float): seconds to wait for another process to close the file, as KuzuStore takes it.
         @param db_kwargs (object): ladybug.Database options, applied when this process first opens the path;
             a second store on the path must not pass different values.
         @return (None): nothing.
         """
-        super().__init__(path, **db_kwargs)
+        super().__init__(path, busy_timeout=busy_timeout, **db_kwargs)
 
     def _load_extensions(self, kuzu: ModuleType, db: kuzu.Database) -> None:
         """Load the json extension the store's queries need, installing it first when this release has not yet.

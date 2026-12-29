@@ -299,7 +299,7 @@ describe("MCP namespace pin", () => {
       try {
         const ready = await client.callTool({ name: "check_readiness", arguments: {} });
         expect((ready.structuredContent as { lint?: unknown[] }).lint ?? []).toEqual(
-          named ? [{ code: "similar_namespace", count: 1, sample: [held] }] : [],
+          named ? [{ code: "similar_namespace", severity: "warning", count: 1, sample: [held] }] : [],
         );
         const found = (await client.callTool({ name: "retrieve", arguments: { query: "Ann" } })).structuredContent;
         const { reason, similar } = found as { reason: string; similar?: string[] };

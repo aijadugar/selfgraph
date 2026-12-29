@@ -62,7 +62,7 @@ it("a different schema warns and replaces the stored one on write", async () => 
   const { result: other, logged } = await captureLog(() => open(ns, OTHER));
   await using _other = other;
   expect(logged).toContain(
-    `warning: namespace '${ns}' stores a different schema; this graph uses the one passed and stores it on its next write`,
+    `warning: namespace '${ns}' stores a different schema (entity types added ['City']; entity type 'Company': fields changed ['aliases']; relation types removed ['WORKS_AT']); this graph uses the one passed and stores it on its next write`,
   );
   await using before = await open(ns);
   expect(before.schema).toEqual(asSchema(SCHEMA));

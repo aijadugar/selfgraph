@@ -36,3 +36,11 @@ def test_empty_param_rejects_through_the_sync_client(tmp_path):
     with pytest.raises(ValidationError, match=r"^parameter 'x' is an empty map, which Kuzu cannot type"):
         graph.run_cypher("RETURN $x AS x", {"x": {}})
     graph.close()
+
+
+def test_missing_param_fails_and_names_it(tmp_path):
+    g = SelfGraph(KuzuStore(str(tmp_path / "params-missing.kuzu")))
+    with pytest.raises(ValidationError, match=r"^missing parameter \$id$"):
+        run(g.run_cypher("MATCH (n:N) WHERE n.id = $id RETURN n.id"))
+    assert run(g.run_cypher("RETURN '$id' AS x")).rows == [{"x": "$id"}]
+    run(g.close())

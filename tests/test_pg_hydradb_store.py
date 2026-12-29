@@ -124,7 +124,7 @@ def test_readiness_lints_each_display_column_without_a_trigram_index(work):
     ready = run(g.readiness())
     assert (ready.ready, ready.reachable) == (True, True)
     assert [issue.model_dump() for issue in ready.lint] == [
-        {"code": "missing_trgm_index", "count": 3, "sample": statements}
+        {"code": "missing_trgm_index", "severity": "info", "count": 3, "sample": statements}
     ]
     run(_owner(f"CREATE EXTENSION IF NOT EXISTS pg_trgm; {statements[1]}"))
     assert run(g.readiness()).lint[0].sample == [statements[0], statements[2]]

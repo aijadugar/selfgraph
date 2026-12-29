@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 
 import {
   ConflictError,
+  type EntityInput,
   type LLMClient,
   NotFoundError,
   preferenceId,
@@ -13,7 +14,7 @@ import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const [ACME, ACME_W, ADA, GLOBEX] = ["company:acme", "company:acme-widgets", "person:ada", "company:globex"];
 const WORKS = { from_entity: ADA, type: "WORKS_AT", to_entity: ACME_W, evidence: [{ source_id: "s1", quote: "q" }] };
-const ENTITIES = [
+const ENTITIES: EntityInput[] = [
   { type: "Company", name: "Acme", properties: { hq: "SF" } },
   {
     type: "Company",

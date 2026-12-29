@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.hydra-db/selfgraph-memory",
   "title": "SelfGraph",
-  "description": "Open-source knowledge-graph memory for coding agents. Local graph per project, any graph database.",
+  "description": "Turn any text into a context graph your agent can query. Local per project, any graph database.",
   "websiteUrl": "https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md",
   "repository": {
     "url": "https://github.com/hydra-db/selfgraph",

@@ -63,7 +63,7 @@ function expectSharedResults(ops: unknown, store: string): void {
       { namespace: "<ns>:listed:b", entities: 0, relations: 0, ...none, decisions: 1 },
     ],
     similar: {
-      lint: [{ code: "similar_namespace", count: 1, sample: ["<ns>:listed:a"] }],
+      lint: [{ code: "similar_namespace", severity: "warning", count: 1, sample: ["<ns>:listed:a"] }],
       retrieve: ["empty_graph", ["<ns>:listed:a"]],
     },
   });

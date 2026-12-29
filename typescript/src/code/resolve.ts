@@ -4,9 +4,10 @@ import type { CodeNotice } from "../models.js";
 import { satisfied } from "./go.js";
 import { type ModuleSpec, type ResolveSpec, tables } from "./languages.js";
 import type { Binding, Declaration, FileModel, ModuleRef, ProjectModel, Request, ResolvedEdge } from "./model.js";
+import { possibleCalls } from "./possible.js";
 import { dirname, norm, Projects, partition, stem } from "./projects.js";
 
-const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
+export const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
 export const FUNC_KINDS = new Set(["function", "method"]);
 const DEPTH = 6;
 export const PLACES: Record<string, string> = { root: "", lib: "lib", src: "src" };
@@ -50,7 +51,7 @@ const LAST_WORD = new RegExp(`[\\w$]+${WS}*$`);
 const INDEXED = /^[\w$.]+\[[^[\]]*\]\??\.([A-Za-z_$][\w$]*)$/;
 
 type Mod = [File, string, File[]];
-type Held = [File, Binding[]];
+export type Held = [File, Binding[]];
 type Value =
   | ["sym", Sym]
   | ["mod", Mod]
@@ -384,7 +385,7 @@ function pick(entries: Entry[], types: boolean): Sym | null {
   return syms.length && (types || entries.every(([kind]) => kind === "sym")) ? syms[0]! : null;
 }
 
-class Sym {
+export class Sym {
   readonly id: string;
   readonly kind: string;
   readonly name: string;
@@ -427,7 +428,7 @@ class Scope {
   ) {}
 }
 
-class File {
+export class File {
   readonly sid: string;
   readonly root: number;
   readonly path: string;
@@ -544,7 +545,7 @@ function same(a: Value, b: Value): boolean {
   return a[1] === b[1];
 }
 
-class Resolver {
+export class Resolver {
   readonly roots: string[];
   readonly projects: Projects;
   readonly files: File[];
@@ -3030,11 +3031,14 @@ class Resolver {
  *
  * A module reference is linked to the indexed files it names, and a call only when lexical scopes, imports, and
  * declared or inferred types determine its target; any other call stays a call site. Nothing is matched by a name's
- * spelling alone.
+ * spelling alone. A call through an event name or a struct field gives a MAY_CALL edge instead.
  *
  * @param project (ProjectModel): the parsed project, with entity ids assigned.
  * @return (ResolvedEdge[]): the resolved edges, each attributed to the file whose text states it.
  */
 export function resolve(project: ProjectModel): ResolvedEdge[] {
-  return new Resolver(project).edges();
+  const resolver = new Resolver(project);
+  const edges = resolver.edges();
+  for (const edge of possibleCalls(resolver)) edges.push(edge);
+  return edges;
 }

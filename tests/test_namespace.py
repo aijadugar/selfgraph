@@ -466,3 +466,32 @@ def test_cancelled_close_still_closes_the_store(monkeypatch):
         assert (err.value.code, str(err.value)) == ("graph_closed", CLOSED_WRITE_MESSAGE)
 
     run(body())
+
+
+def test_new_namespaces_follow_the_name_rules_and_existing_ones_stay_usable(monkeypatch):
+    store = make_store()
+    hidden = unique_ns("te\u200bam")
+    for ns, reason in [
+        (hidden, "holds an invisible character"),
+        (unique_ns("cafe\u0301"), "is not in Unicode NFC form"),
+        ("x" * 1100, r"namespace is too long \(1100 bytes\)"),
+    ]:
+        with pytest.raises(ValidationError, match=reason) as exc:
+            run(SelfGraph(store=store, namespace=ns).entities.create("Ana", "Person"))
+        assert exc.value.field == "namespace"
+    monkeypatch.setattr("selfgraph.client.namespace_problem", lambda value: None)
+    run(SelfGraph(store=store, namespace=hidden).entities.create("Ana", "Person"))
+    monkeypatch.undo()
+    old = SelfGraph(store=store, namespace=hidden)
+    run(old.entities.create("Bo", "Person"))
+    assert sorted(e.name for e in run(old.entities.list()).items) == ["Ana", "Bo"]
+
+
+def test_namespace_is_read_only_on_both_clients():
+    graph = SelfGraph(store=SQLiteStore(":memory:"), namespace="team")
+    sync = SyncSelfGraph(store=SQLiteStore(":memory:"), namespace="team")
+    for client in (graph, sync):
+        with pytest.raises(AttributeError):
+            client.namespace = "  "  # type: ignore[misc]
+        assert client.namespace == "team"
+    sync.close()

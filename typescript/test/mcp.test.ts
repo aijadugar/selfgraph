@@ -225,7 +225,7 @@ it("an empty namespace names one that differs only by case or separators", async
     similar: [held],
   });
   expect((await mcpOk<{ lint: unknown[] }>("check_readiness", {})).lint).toEqual([
-    { code: "similar_namespace", count: 1, sample: [held] },
+    { code: "similar_namespace", severity: "warning", count: 1, sample: [held] },
   ]);
   const empty = await mcpOk<{ reason: string; similar: string[] }>("retrieve", { query: "A" });
   expect([empty.reason, empty.similar]).toEqual(["empty_graph", [held]]);
@@ -1033,7 +1033,11 @@ describe("MCP tools over Kuzu", () => {
     expect(sources.sort()).toEqual(["doc-2", "s1", "s2"]);
     const schema = { entities: [{ name: "Person" }] };
     const facts = { entities: [{ name: "X", type: "T" }] };
-    expect((await mcpError("insert_facts", { facts, schema, schema_mode: "strict" })).error).toContain("unknown type");
+    const message = "entity t:x has unknown type 'T'";
+    expect(await mcpError("insert_facts", { facts, schema, schema_mode: "strict" })).toMatchObject({
+      error: message,
+      violations: [{ code: "unknown_entity_type", message, item: "t:x", property: null, value: "T" }],
+    });
     const text = await mcpOk<{ warnings: Array<{ code: string }> }>("insert_text", {
       text: "Ann met Bob.",
       schema,
@@ -1288,6 +1292,7 @@ describe("MCP tools over Kuzu", () => {
     await client.connect(clientSide);
     try {
       expect(client.getInstructions()).toContain("check_answerable");
+      expect(client.getServerCapabilities()).toEqual({ tools: { listChanged: false } });
       const tools = (await client.listTools()).tools;
       expect(tools.map((t) => t.name).sort()).toEqual(TOOL_NAMES);
       expect(TOOLS.map((t) => t.name).sort()).toEqual(TOOL_NAMES);
@@ -1317,7 +1322,9 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.sync_folder).toMatchObject({ destructiveHint: false, idempotentHint: true });
       expect(hints.list_namespaces).toMatchObject({ readOnlyHint: true });
       expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
-      expect(hints.insert_text).toMatchObject({ openWorldHint: false });
+      expect(hints.insert_text).toMatchObject({ openWorldHint: false, idempotentHint: false });
+      const insertText = tools.find((t) => t.name === "insert_text")!.description!;
+      expect([insertText.includes("It is not idempotent"), insertText.includes("Idempotent:")]).toEqual([true, false]);
       expect(tools.every((t) => t.annotations?.openWorldHint === false)).toBe(true);
       expect(hints.forget_source).toMatchObject({ destructiveHint: true, idempotentHint: false });
       expect(hints.get_source).toMatchObject({ readOnlyHint: true });
@@ -1376,6 +1383,29 @@ describe("MCP tools over Kuzu", () => {
       "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
     );
     expect(await mcpOk("get_entity", { id: "t:a" })).not.toBeNull();
+  });
+
+  it("refuses an empty table list in draft_schema_from_tables", async () => {
+    await configure({ namespace: uniqueNs("mcp_tables") });
+    const failure = (await mcpError("draft_schema_from_tables", { tables: [] })) as Record<string, unknown>;
+    expect([failure.error, failure.field, failure.code]).toEqual([
+      "tables cannot be empty",
+      "tables",
+      "invalid_argument",
+    ]);
+  });
+
+  it("returns the lowest decay scores and counts unless full_result", async () => {
+    await configure({ namespace: uniqueNs("mcp_decay") });
+    const entities = Array.from({ length: 60 }, (_, i) => ({ type: "Thing", name: `Item ${i}` }));
+    await mcpOk("insert_facts", { facts: { entities } });
+    type Decay = { entities: Record<string, number>; counts?: Record<string, number>; truncated?: boolean };
+    const decay = await mcpOk<Decay>("maintenance_decay", {});
+    const scores = Object.values(decay.entities);
+    expect([scores.length, decay.counts, decay.truncated]).toEqual([50, { entities: 60, relations: 0 }, true]);
+    expect(scores).toEqual([...scores].sort((a, b) => a - b));
+    const full = await mcpOk<Decay>("maintenance_decay", { full_result: true });
+    expect([Object.keys(full.entities).length, full.counts]).toEqual([60, undefined]);
   });
 
   it("reads one entity or relation as of a time", async () => {

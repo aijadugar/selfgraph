@@ -157,6 +157,21 @@ def test_no_store_opens_this_projects_local_hydradb_node(project):
     run(store.close())
 
 
+def test_the_start_command_is_quoted_for_powershell_on_windows(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    line = start_line("C:\\Users\\O'Neil b\\p.hydradb", 21000)
+    assert r"--mount 'type=bind,src=C:\Users\O''Neil b\p.hydradb,dst=/data' " in line
+    assert " -c '[ -s /data/tls/node.crt ] || { t=$(mktemp -d " in line and '"' not in line
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_the_node_port_comes_from_the_folders_real_path(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    folder = lambda base: str(tmp_path / base / ".selfgraph" / "projects" / "app-0123456789ab.hydradb")  # noqa: E731
+    assert node_port(folder("link")) == node_port(folder("real"))
+
+
 def test_the_node_stops_cleanly_before_dockers_stop_timeout_even_with_a_client_connected():
     assert " -e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 " in start_line("/p.hydradb", 21000)
 
@@ -171,7 +186,7 @@ def _start_command(folder, port):
     user = f"--user {os.getuid()}:{os.getgid()} " if hasattr(os, "getuid") else ""
     return (
         f"docker run -d --rm --name selfgraph-hydradb-{port} {user}-p 127.0.0.1:{port}:7687 "
-        f"--mount 'type=bind,\"src={folder}\",dst=/data' "
+        f"--mount type=bind,src={folder},dst=/data "
         "-e CLOUD_PROVIDER=local -e GRAPH_NODE_LOG=warn -e RUST_MIN_STACK=33554432 "
         "-e GRAPH_GRACEFUL_SHUTDOWN_MS=5000 -e GRAPH_WAL_FLUSH_INTERVAL_MS=1 "
         "-e LOCAL_PATH=/data/store -e GRAPH_DATA_CACHE_DIR=/data/cache -e GRAPH_AUTH_TOKEN_FILE=/data/auth-token "
@@ -201,8 +216,10 @@ def test_readiness_reports_a_missing_local_node_with_the_command_that_starts_it(
     starting = build_graph(GraphSettings(store="hydradb"))
     assert run(starting.readiness()).error == (
         f"no HydraDB node is running for this project at bolt://127.0.0.1:{port}, and neither graph-node nor docker "
-        "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file "
-        'instead: pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
+        "is on PATH to start one (the PATH this process started with, which an agent may set shorter than your "
+        "shell's); if one is installed, add its folder to that PATH, else install Docker "
+        '(https://docs.docker.com/get-docker/) and retry, or use a SQLite file instead: pass store="sqlite" (or '
+        "SELFGRAPH_STORE=sqlite)"
     )
     run(starting.close())
 
@@ -580,7 +597,7 @@ def test_start_local_volume_keeps_the_store_in_a_docker_volume_from_then_on(proj
         f'mkdir -p /vol/store /vol/cache && chown "$0" /vol/store /vol/cache && rm -f '
         f"/vol/store/graph/data/namespaces/*/graphs/*/_writer_leases/*/* {owner}"
     )
-    mounts = f'--mount type=bind,"src={folder}",dst=/data --mount type=volume,src={volume},dst=/vol'
+    mounts = f"--mount type=bind,src={folder},dst=/data --mount type=volume,src={volume},dst=/vol"
     assert mounts in start and "-e LOCAL_PATH=/vol/store -e GRAPH_DATA_CACHE_DIR=/vol/cache" in start
     runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="1")))
     assert f"type=volume,src={volume},dst=/vol" in start_line(folder, port)
