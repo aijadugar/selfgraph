@@ -566,6 +566,7 @@ def test_closing_a_reporter_after_sending_emits_no_unclosed_transport_warnings(r
         await reporter.close()
         assert writers and all(writer.is_closing() for writer in writers)
 
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         asyncio.run(check())
