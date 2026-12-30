@@ -258,6 +258,33 @@ def test_a_falkordb_write_drains_its_last_renewal_before_it_frees_the_lease(monk
     assert seen == ["take", "renew_start", "renew_end", "free"]
 
 
+def test_a_falkordb_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.falkordb._WRITE_LEASE_MS", 600)
+    seen = []
+
+    async def execute_command(command, *args):
+        if command == "SET":
+            seen.append("take")
+            return "OK"
+        if "del" in args[0]:
+            seen.append("free")
+            return 1
+        seen.append("renew_start")
+        await asyncio.sleep(5)
+        return 1
+
+    store = _busy_falkordb(monkeypatch)
+    store._db.connection = types.SimpleNamespace(execute_command=execute_command)
+
+    async def write():
+        async with store._hold_writers():
+            while "renew_start" not in seen:
+                await asyncio.sleep(0.005)
+
+    run(write())
+    assert seen == ["take", "renew_start", "free"]
+
+
 class _PreferenceGraph:
     def __init__(self, drop=None):
         """A stand-in graph holding one preference, with floats at 15 digits like FalkorDB's replies.

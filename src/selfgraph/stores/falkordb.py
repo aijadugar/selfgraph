@@ -244,14 +244,16 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         finally:
             done.set()
             _HELD.reset(held)
-            with suppress(Exception):
-                await asyncio.wait_for(self._release_writers(key, token, renew), _WRITE_LEASE_MS / 1000)
+            await self._release_writers(key, token, renew)
 
     async def _release_writers(self, key: str, token: str, renew: asyncio.Task[None]) -> None:
-        """Wait for the last renewal and free the lease; the caller gives up after a lease term, when it is dead anyway.
+        """Wait a lease term for the last renewal, then free the lease, each step bound on its own.
 
         Cancelling the renewal would drop the reply to a renewal already sent, leaving that request to reach the server
-        after the release, so the renewal is told to stop instead and its last request is drained first.
+        after the release, so the renewal is told to stop instead and its last request is drained first. The drain may
+        time out when the server is slow to reply, but the owner-checked release is still attempted, so a renewal the
+        server granted cannot keep the lease for another term: a renewal that lands after the release finds the key
+        gone or held by another writer, and the script leaves it alone.
 
         @param key (str): the lease key.
         @param token (str): this write's token.
@@ -259,9 +261,9 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         @return (None): nothing.
         """
         with suppress(Exception):
-            await renew
+            await asyncio.wait_for(asyncio.shield(renew), _WRITE_LEASE_MS / 1000)
         with suppress(Exception):
-            await self._redis("EVAL", _RELEASE, 1, key, token)
+            await asyncio.wait_for(self._redis("EVAL", _RELEASE, 1, key, token), _WRITE_LEASE_MS / 1000)
 
     async def _renew_lease(self, key: str, token: str, state: dict[str, float], done: asyncio.Event) -> None:
         """Extend the write lease while this store still holds it, moving its expiry only when the server renewed it.

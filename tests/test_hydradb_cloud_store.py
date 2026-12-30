@@ -177,6 +177,52 @@ def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch):
     assert seen == ["take", "renew_start", "renew_end", "free"]
 
 
+def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monkeypatch):
+    monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 600)
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        log_message = print
+
+        def do_POST(self):
+            sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            query, holder = sent["query"], sent["params"]["holder"]
+            if query.startswith("MERGE (l:_SgLease"):
+                seen.append("take")
+                data = [{"holder": holder}]
+            elif "RETURN l.holder" in query:
+                seen.append("renew_start")
+                time.sleep(5)
+                data = [{"holder": holder}]
+            else:
+                seen.append("free")
+                data = []
+            body = json.dumps({"data": data}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    store = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
+
+    async def write():
+        async with store._hold_writers():
+            while "renew_start" not in seen:
+                await asyncio.sleep(0.005)
+        await store.close()
+
+    try:
+        run(write())
+    finally:
+        run(store.close())
+        server.shutdown()
+        server.server_close()
+    assert seen == ["take", "renew_start", "free"]
+
+
 def test_opening_a_ready_collection_takes_one_request(api):
     sent, _, store = api(lambda: rows({"id": "backfilled"}))
     run(store.initialize())
