@@ -89,6 +89,7 @@ it("masks a secret after long text in linear time", () => {
     '"auth"\n:\n"a',
     "?sig=a",
     "Authorization: Token a",
+    "`<private>` ",
   ]) {
     for (const text of [part.repeat(40_000 / part.length), `${part}${"a".repeat(40_000)}!`]) {
       const started = performance.now();
@@ -152,12 +153,37 @@ it("reads the redact setting as words and JSON lists", () => {
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "redact");
 
+  it("says how much of the text private blocks hide", async () => {
+    const g = open();
+    for (const [text, share] of [
+      [`Ann works at Acme. <private>${"x".repeat(73)}🔒`, "1 private block, 81% of the text,"],
+      [
+        `Ann works at Acme. ${"Acme is big. ".repeat(200)}<private>a</private>`,
+        "1 private block, less than 1% of the text,",
+      ],
+      ["Ann <private>a</private> and <private>b</private>", "2 private blocks, 81% of the text,"],
+    ] as const) {
+      const warnings = (await g.insert.text(text)).warnings.filter((w) => w.code === "redacted");
+      expect(warnings.map((w) => w.message)).toEqual([
+        `masked 0 secrets and ${share} before the text was stored or sent to the LLM`,
+      ]);
+    }
+    const named = await g.insert.text("Wrap an address in a `<private>` block. Ann works at Acme.", {
+      source_id: "named",
+    });
+    expect(named.warnings.filter((w) => w.code === "redacted")).toEqual([]);
+    expect((await g.retrieve("where does Ann work, Acme")).context).toContain("Ann works at Acme");
+  });
+
   it("sync masks secrets before the LLM, the store, and history see them", async () => {
     const llm = recordingLlm();
     const g = open({ llm });
     const first = await g.insert.sync({ "deploy.md": NOTE });
     expect(first.warnings.filter((w) => w.code === "redacted").map((w) => [w.source_id, w.message])).toEqual([
-      ["deploy.md", "masked 1 secret and 1 private block before the text was stored or sent to the LLM"],
+      [
+        "deploy.md",
+        "masked 1 secret and 1 private block, 28% of the text, before the text was stored or sent to the LLM",
+      ],
     ]);
     expect(llm.users.length).toBeGreaterThan(0);
     expect(llm.users.some(leaks)).toBe(false);
@@ -175,7 +201,7 @@ function suite(spec: StoreSpec): void {
     const text = `${NOTE}\n${QUOTE}.`;
     const result = await g.insert.text(text, { source_id: "note", facts: FACTS });
     expect(result.warnings.filter((w) => w.code === "redacted").map((w) => w.message)).toEqual([
-      "masked 3 secrets and 1 private block before the text was stored or sent to the LLM",
+      "masked 3 secrets and 1 private block, 21% of the text, before the text was stored or sent to the LLM",
     ]);
     const [ev] = (await g.relations.evidence(result.relations[0]!.id)).items;
     expect(ev?.quote).toBe("Ann uses token=[redacted] at Acme");

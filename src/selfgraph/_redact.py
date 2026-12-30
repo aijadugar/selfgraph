@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from itertools import groupby
+from collections import deque
+from collections.abc import Iterator, Sequence
+from itertools import groupby, zip_longest
 from typing import TypeVar
 
 from .errors import ErrorCode, ValidationError
@@ -87,6 +88,9 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_VALUE}*[0-9]){_VALUE}{{8,}}", "[redacted]"),
 )
 _FLAGS = re.ASCII | re.IGNORECASE
+_TAG = re.compile("</?private>", _FLAGS)
+_TICKS = re.compile(r"(?<!\\)(?:\\\\)*(\\?)(`+)|(?:\r\n|\n|\r)(?=([ \t]*[\r\n])?)")
+_FENCE = re.compile(r"[ \t>]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)*(`{3,}|~{3,})([^\r\n]*)")
 
 
 def _branches() -> list[tuple[str, str, str]]:
@@ -122,6 +126,100 @@ def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None
     return None
 
 
+def _in_fence(text: str, places: list[int]) -> set[int]:
+    """Find the places that stand in fenced code, where backticks make no inline code span.
+
+    @param text (str): the text.
+    @param places (list[int]): positions in it, in ascending order.
+    @return (set[int]): those on a line of a fenced block, one that is never closed included.
+    """
+    found, fence, start, left = set(), "", 0, deque(places)
+    while left:
+        stop = text.find("\n", start) + 1 or len(text) + 1
+        match = _FENCE.match(text, start, stop)
+        mark, rest = (match[1], match[2]) if match else ("", "")
+        opens = not fence and bool(mark) and not (mark[0] == "`" and "`" in rest)
+        while left and left[0] < stop:
+            place = left.popleft()
+            if fence or opens:
+                found.add(place)
+        if opens:
+            fence = mark
+        elif fence and mark.startswith(fence) and not rest.strip():
+            fence = ""
+        start = stop
+    return found
+
+
+def _alone_in_span(text: str) -> set[int]:
+    """Find the places where an inline code span starts that no earlier span can overlap.
+
+    Backticks pair from the start of a Markdown block. A block starts after a blank line or, as a list item or a quote
+    does, on any line. A place counts only when its span is the same from every line of the paragraph before it.
+
+    @param text (str): the text.
+    @return (set[int]): the place after the opening backticks of each such span with nothing but one run after it.
+    """
+    found: set[int] = set()
+    runs: list[tuple[int, int, int]] = []
+    reached = {0}
+
+    def pair() -> None:
+        closers: list[int | None] = []
+        after: dict[int, int] = {}
+        for index in range(len(runs) - 1, -1, -1):
+            start, end, opens = runs[index]
+            closers.append(after.get(opens))
+            after[end - start] = index
+        far = -1
+        for index, closer in enumerate(reversed(closers)):
+            if index not in reached:
+                continue
+            if closer == index + 1 and far < index:
+                found.add(runs[index][1])
+            reached.add(index + 1 if closer is None else closer + 1)
+            far = max(far, -1 if closer is None else closer)
+        runs.clear()
+        reached.clear()
+
+    for match in _TICKS.finditer(text):
+        if match[2]:
+            runs.append((match.start(2), match.end(2), len(match[2]) - len(match[1])))
+            continue
+        if match[3] is not None:
+            pair()
+        reached.add(len(runs))
+    pair()
+    return found
+
+
+def _without_mentions(text: str) -> str:
+    """Blank the private tags that a text only names, so that no block starts there.
+
+    An opening tag is a mention when it is all there is in an inline code span and no closing tag follows it before the
+    next opening one.
+
+    @param text (str): the text.
+    @return (str): the text at the same length, with the first character of each such tag replaced.
+    """
+    tags = list(_TAG.finditer(text))
+    named = [
+        tag.start()
+        for tag, after in zip_longest(tags, tags[1:])
+        if tag[0][1] != "/"
+        and (after is None or after[0][1] != "/")
+        and text[max(tag.start() - 1, 0)] == text[tag.end() : tag.end() + 1] == "`"
+    ]
+    if named:
+        spans, fenced = _alone_in_span(text), _in_fence(text, named)
+        named = [place for place in named if place in spans and place not in fenced]
+    out, pos = [], 0
+    for place in named:
+        out += [text[pos:place], "\0"]
+        pos = place + 1
+    return "".join([*out, text[pos:]])
+
+
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
         """Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
@@ -131,28 +229,49 @@ class Redactor:
         shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES), _FLAGS)
         self._patterns = [shared, *(re.compile(f"(?:{p})", _FLAGS) for p in extra)]
 
+    def _matches(self, text: str) -> Iterator[tuple[int, re.Match[str]]]:
+        """Find every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
+
+        @param text (str): the text.
+        @return (Iterator[tuple[int, re.Match[str]]]): the place of the pattern and the match, in text order.
+        """
+        texts = [_without_mentions(text), *([text] * (len(self._patterns) - 1))]
+        found = [_next(pattern, given, 0) for pattern, given in zip(self._patterns, texts, strict=True)]
+        pos = 0
+        while True:
+            for index, match in enumerate(found):
+                if match is not None and match.start() < pos:
+                    found[index] = _next(self._patterns[index], texts[index], pos)
+            live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
+            if not live:
+                return
+            _, index, match = min(live, key=lambda item: item[:2])
+            yield index, match
+            pos = match.end()
+
     def mask(self, text: str) -> tuple[str, int, int]:
-        """Mask every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
+        """Mask every private block and secret in a text.
 
         @param text (str): the text.
         @return (tuple[str, int, int]): the masked text, the secrets masked, and the private blocks masked.
         """
         counts = [0, 0]
-        found = [_next(pattern, text, 0) for pattern in self._patterns]
         out: list[str] = []
         pos = 0
-        while True:
-            for index, match in enumerate(found):
-                if match is not None and match.start() < pos:
-                    found[index] = _next(self._patterns[index], text, pos)
-            live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
-            if not live:
-                break
-            start, index, match = min(live, key=lambda item: item[:2])
-            out.append(text[pos:start] + _replace(match, index, counts))
+        for index, match in self._matches(text):
+            out.append(text[pos : match.start()] + _replace(text, match, index, counts))
             pos = match.end()
         out.append(text[pos:])
         return "".join(out), counts[0], counts[1]
+
+    def private_percent(self, text: str) -> int:
+        """Measure how much of a text its private blocks hide.
+
+        @param text (str): the text before it was masked.
+        @return (int): the whole percent of its characters inside private blocks, rounded down.
+        """
+        hidden = sum(len(match[0]) for index, match in self._matches(text) if index == 0 and match[2] is not None)
+        return hidden * 100 // max(len(text), 1)
 
     def mask_evidence(self, evidence: list[_Quoted]) -> tuple[list[_Quoted], int, int]:
         """Mask the quote of every evidence record.
@@ -187,9 +306,10 @@ class Redactor:
         return facts.model_copy(update={"relations": relations}), secrets, private
 
 
-def _replace(match: re.Match[str], index: int, counts: list[int]) -> str:
+def _replace(text: str, match: re.Match[str], index: int, counts: list[int]) -> str:
     """Build the mask for one match and count it as a secret or a private block.
 
+    @param text (str): the text the match is in.
     @param match (re.Match[str]): the match.
     @param index (int): 0 for the shared patterns, or the extra pattern's place after them.
     @param counts (list[int]): the secrets and private blocks masked so far, updated in place.
@@ -199,7 +319,7 @@ def _replace(match: re.Match[str], index: int, counts: list[int]) -> str:
         for group, (_, _, mask) in enumerate(_BRANCHES):
             if match.group(2 * group + 2) is not None:
                 counts[group == 0] += 1
-                return match.group(2 * group + 1) + mask
+                return text[slice(*match.span(2 * group + 1))] + mask
     counts[0] += 1
     return "[redacted]"
 
@@ -236,17 +356,19 @@ def redactor(value: object, code: ErrorCode | None = None) -> Redactor | None:
     return Redactor(value)
 
 
-def redacted_warning(secrets: int, private: int) -> list[InsertWarning]:
+def redacted_warning(secrets: int, private: int, percent: int | None = None) -> list[InsertWarning]:
     """Report how many secrets and private blocks an insert masked, without their values.
 
     @param secrets (int): the secrets masked.
     @param private (int): the private blocks masked.
+    @param percent (int | None): the percent of the text the private blocks hide, or None when they are not in it.
     @return (list[InsertWarning]): the redacted warning, or nothing when nothing was masked.
     """
     if not secrets and not private:
         return []
+    share = "" if percent is None else f", {percent or 'less than 1'}% of the text,"
     message = (
         f"masked {secrets} secret{'' if secrets == 1 else 's'} and {private} private "
-        f"block{'' if private == 1 else 's'} before the text was stored or sent to the LLM"
+        f"block{'' if private == 1 else 's'}{share} before the text was stored or sent to the LLM"
     )
     return [InsertWarning(code="redacted", message=message)]

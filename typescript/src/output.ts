@@ -130,14 +130,15 @@ function recordLine(item: unknown, color: boolean): string | null {
   return "name" in r ? `${paint(r.id, "cyan", color)}  ${r.name}  (${r.type})` : null;
 }
 
-/** Render a search result: one line per hit with kind, id or source, score, and matched terms. */
+/** Render a search result: one line per hit with kind, id or source, score, and matched terms or linking name. */
 function searchLines(data: Json, quiet: boolean, color: boolean): string[] {
   const hits: Json[] = data.hits;
   if (quiet) return hits.map((hit) => hit.id);
   const lines = hits.map((hit) => {
     const label = hit.passage ? hit.passage.source_id : hit.id;
     const parts = [paint(hit.kind.padEnd(7), "dim", color), paint(label, "cyan", color), (hit.score + 0).toFixed(3)];
-    return [...parts, ...(hit.matched?.length ? [hit.matched.join(", ")] : [])].join("  ");
+    const why = hit.matched?.join(", ") || (hit.via ? `via ${hit.via.name}` : "");
+    return (why ? [...parts, why] : parts).join("  ");
   });
   lines.push(count(hits.length, "hit"));
   return data.reason ? [...lines, `reason: ${data.reason}`] : lines;

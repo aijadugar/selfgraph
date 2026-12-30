@@ -281,6 +281,11 @@ point it at one this release has written to
 - `retrieve` cuts long passages after the first 30% of `budget_tokens` to an extract. Before: a
   passage record held the whole chunk. After: `text`, `start_offset` and `end_offset` cover only the
   extract, and `id` still names the chunk. Call `search` where you need whole passages.
+- `search` with `kinds=["passage"]` raises passages that share a rare name with one of the best
+  three. Before: every hit held a query word, and `words + substring + phrase` was the score. After:
+  a hit can have an empty `matched` and a `via` that names the link, more hits pass a threshold on
+  `score`, and `parts` has a `link` to add. No score is lower than before. To drop the added hits,
+  skip those with an empty `matched`, or compare `words + phrase` from `explain=True`.
 - A `reranker=` gets up to 40 passages for each `retrieve`. Before: 6. After: set `max_passages` lower
   if the model is slow or billed per passage.
 - Without the `tokenizer` extra, `retrieve` counts tokens more strictly, so the same

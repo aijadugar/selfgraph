@@ -815,7 +815,7 @@ export async function moveEvidence(
   const changed = [...moved].filter(([k, v]) => k !== v).map(([k]) => k);
   const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", changed);
   const fresh = rows.map((row) => evidenceAt(row, moved.get(row.target_id as string)!));
-  await runner.upsertNodes(ns, L_EVIDENCE, fresh);
+  await runner.upsertNodes(ns, L_EVIDENCE, await ops.joinSaid(runner, ns, fresh));
   const old = rows.map((row) => row.id as string);
   await runner.deleteNodes(ns, L_EVIDENCE, old);
 }
@@ -1095,6 +1095,7 @@ async function retype(
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, links);
   await moveTraces(runner, ns, tids, swap, rids);
   await moveEvidence(runner, ns, new Map([...pids, ...dids]));
+  await ops.renameStatedRefs(runner, ns, pids.values(), moved);
   const merges = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", eids);
   await runner.upsertNodes(
     ns,

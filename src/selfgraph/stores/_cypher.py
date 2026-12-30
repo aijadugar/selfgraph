@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from .._cypher_guard import check_run_limits
@@ -424,14 +425,24 @@ def _edge_row(row: dict) -> dict:
     return {"props": row["r"], "from_id": row["from_e"], "to_id": row["to_e"], "type": row["t"]}
 
 
+@lru_cache(maxsize=1024)
+def _require_names(names: tuple[str, ...]) -> None:
+    """Reject names that are not all plain identifiers, checking each set of names a store writes once.
+
+    @param names (tuple[str, ...]): the property names.
+    @return (None): nothing; raises ValidationError, which is never cached.
+    """
+    for name in names:
+        require_identifier(name)
+
+
 def require_keys(props: Mapping[str, Any]) -> None:
     """Reject a property map whose keys are not all plain identifiers.
 
     @param props (Mapping[str, Any]): the properties about to be written.
     @return (None): nothing.
     """
-    for key in props:
-        require_identifier(key)
+    _require_names(tuple(props))
 
 
 def where_equals(alias: str, equals: dict | None, where: list[str], params: dict) -> None:

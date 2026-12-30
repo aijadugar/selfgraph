@@ -298,6 +298,7 @@ src/index.ts SQLiteStore: class extends AutoCommitStore
   .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
   .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
   .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .upsertTypedNodes: (ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>) => Promise<void>
   .removeNodeLabel: () => Promise<void>
   .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
   .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
@@ -417,6 +418,7 @@ unexported GraphAccess: class
   .schemaUnsaved: boolean
   .seedIndex: Map<string, readonly [string | null, SeedDoc[] | null]>
   .answerIndex: Map<string, readonly [string | null, AnswerIndex]>
+  .relationTypes: Map<string, readonly [string | null, Set<string>]>
   .schedule: ScheduleHeld
   .telemetry: UsageReporter | null
   .adds_only: boolean
@@ -458,6 +460,7 @@ unexported PassageRows: class extends Map<number, PassageRow>
 unexported Redactor: class
   new(extra?: readonly string[]): Redactor
   .mask: (text: string) => [string, number, number]
+  .privatePercent: (text: string) => number
   .maskEvidence: <T extends { quote?: string | null; }>(evidence: readonly T[]) => [T[], number, number]
   .maskQuotes: (facts: ParsedExtraction) => [ParsedExtraction, number, number]
 unexported Resource: class

@@ -1836,7 +1836,8 @@ async def search(
     tiers as in retrieve. Use it to find ids for neighbors, find_path, or retrieve with entity_ids. Decisions,
     preferences, and relations are not hits, so no hits does not mean the graph holds nothing on the topic: call
     retrieve for them. as_of, known_at, valid_from, valid_to, and valid_mode work as in retrieve. explain gives each
-    hit parts: words (BM25), substring, phrase, embedding, and rerank."""
+    hit parts: words (BM25), substring, phrase, link, embedding, and rerank. With kinds passage only, a rare name in
+    a best passage also raises the passages that share it; via names it, and matched can then be empty."""
     g = await _graph_handle()
     return to_jsonable(
         await g.search(

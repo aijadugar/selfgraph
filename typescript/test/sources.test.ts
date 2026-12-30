@@ -44,6 +44,10 @@ const withdraw = async (g: SelfGraph, how: string) => {
 
 const WITHDRAWALS = ["replace", "retire", "sync"].flatMap((how) => ["nothing", "source", "hand"].map((b) => [how, b]));
 
+const REMOVALS = ["erase", "delete", "batch", "entity", "prune"].flatMap((remove) =>
+  ["replace", "retire"].map((how) => [remove, how] as const),
+);
+
 const JUDGE: LLMClient = {
   generate: async (args) => args.output.parse({ retired: [1] }),
 };
@@ -718,6 +722,280 @@ function suite(spec: StoreSpec): void {
     await expect(g.entities.unmerge(merge)).rejects.toThrow("does not exist");
     expect(await g.entities.get("person:robert")).toBeNull();
   });
+
+  it.each(REMOVALS)("respects a withdrawn fact when removing its rival with %s after %s", async (remove, how) => {
+    await checkWithdrawnJob(remove, how, "withdrawn");
+  });
+
+  it.each(["chain", "last", "to", "two"])("keeps withdrawal dates when deleting a rival: %s", async (scenario) => {
+    await checkWithdrawnJob("delete", "retire", scenario);
+  });
+
+  it("distinguishes withdrawal from other support and displacement when deleting a rival", async () => {
+    for (const scenario of ["shared", "manual", "bare", "earlier", "later"]) {
+      await checkWithdrawnJob("delete", "retire", scenario);
+    }
+    for (const remove of ["delete", "erase"]) {
+      await checkWithdrawnJob(remove, "retire", "ended").finally(() => vi.useRealTimers());
+    }
+  });
+
+  const retiredJobs = [1, 2].flatMap((limit) =>
+    ["2025-06-01", "2022-01-01", "2017-01-01"].flatMap((date) =>
+      ["delete", "erase"].map((remove) => [limit, date, remove] as const),
+    ),
+  );
+  it.each(retiredJobs)("keeps prior ends when deleting a rival: %i %s %s", async (limit, date, remove) => {
+    const cap = { types: ["Person"], max_count: limit };
+    const schema = { ...SINGLE_EMPLOYER, relations: [{ type: "WORKS_AT", from: cap }] };
+    const people = [...PEOPLE, { type: "Company", name: "Initech" }, { type: "Company", name: "Umbrella" }];
+    const jobs = [{ ...WORKS, to_entity: "company:globex", event_time: "2015-01-01" }];
+    if (limit === 2) jobs.push({ ...WORKS, to_entity: "company:umbrella", event_time: "2016-01-01" });
+    jobs.push({ ...WORKS, to_entity: "company:initech", event_time: "2019-01-01" });
+    const build = async () => {
+      const g = open({ schema, contradiction: "supersede" });
+      await g.insert.facts({ entities: people });
+      await g.insert.facts({ relations: jobs }, { source_id: "crm" });
+      await g.sources.retire("crm", { at: "2024-01-01" });
+      return g;
+    };
+    const jobsAt = async (g: SelfGraph, as_of?: string) =>
+      (await g.relations.list(as_of ? { as_of } : {})).items.map((r) => r.to_entity).sort();
+    const expected = await build();
+    const g = await build();
+    await g.insert.facts({ relations: [WORKS] }, { source_id: "hr", event_time: date });
+    const rid = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+    const done = remove === "erase" ? await g.sources.erase("hr") : await g.relations.delete(rid);
+    expect(done.restored_relations).toBe(0);
+    const active = jobs
+      .slice(1)
+      .map((j) => j.to_entity)
+      .sort();
+    for (const year of [2020, 2023]) expect(await jobsAt(expected, `${year}-01-01`)).toEqual(active);
+    for (const at of ["2017-01-01", "2019-01-01", "2020-01-01", "2023-01-01", "2024-01-01", undefined]) {
+      expect(await jobsAt(g, at), at).toEqual(await jobsAt(expected, at));
+    }
+    for (const rel of (await expected.relations.list({ include_invalidated: true })).items) {
+      const actual = (await g.relations.versions(rel.id))[0]!;
+      if (rel.to_entity === "company:globex") {
+        expect(rel.invalidated_at).toEqual(new Date("2019-01-01"));
+        expect(rel.invalidated_by).toBe(relationId("person:ann", "WORKS_AT", "company:initech"));
+      }
+      expect([actual.invalidated_by, actual.invalidated_at]).toEqual([rel.invalidated_by, rel.invalidated_at]);
+    }
+  });
+
+  const displacers = ["delete", "erase"].flatMap((remove) =>
+    ["2012-01-01", "2018-01-01"].flatMap((date) => [true, false].map((first) => [remove, date, first] as const)),
+  );
+  it.each(displacers)("restores a fact after deleting a rival: %s %s %s", async (remove, date, first) => {
+    const people = [...PEOPLE, { type: "Company", name: "Initech" }, { type: "Company", name: "Umbrella" }];
+    const old = { ...WORKS, to_entity: "company:globex" };
+    const early = { ...WORKS, to_entity: "company:initech", event_time: "2016-01-01" };
+    const late = { ...WORKS, to_entity: "company:umbrella", event_time: "2019-01-01" };
+    const id = (job: typeof WORKS) => relationId(job.from_entity, job.type, job.to_entity);
+    const build = async (withRival: boolean, order: string[]) => {
+      const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+      await g.insert.facts({ entities: people });
+      const statements = [{ source_id: "old", job: old, event_time: "2010-01-01" }];
+      if (withRival) statements.splice(first ? 0 : 1, 0, { source_id: "hr", job: WORKS, event_time: date });
+      for (const { source_id, job, event_time } of statements) {
+        await g.insert.facts({ relations: [job] }, { source_id, event_time });
+      }
+      if (order.length === 1) {
+        await g.insert.facts({ relations: [early, late] }, { source_id: "crm" });
+      } else {
+        await g.insert.facts({ relations: [early] }, { source_id: "crm" });
+        await g.insert.facts({ relations: [late] }, { source_id: "other" });
+        await g.sources.retire(order[0]!, { at: "2023-01-01" });
+      }
+      await g.sources.retire(order.at(-1)!, { at: "2024-01-01" });
+      return g;
+    };
+    const current = async (g: SelfGraph) => (await g.relations.list()).items.map((r) => [r.id, r.source_count]);
+    for (const order of [["crm"], ["crm", "other"], ["other", "crm"]]) {
+      const expected = await build(false, order);
+      const g = await build(true, order);
+      const done = remove === "erase" ? await g.sources.erase("hr") : await g.relations.delete(id(WORKS));
+      expect(await current(expected)).toEqual([[id(old), 1]]);
+      expect(await current(g), order.join(",")).toEqual(await current(expected));
+      expect(done.restored_relations).toBe(1);
+      if (order.length === 1) {
+        const b = await g.relations.get(id(old));
+        const a = (await g.relations.versions(id(early)))[0]!;
+        const c = (await g.relations.versions(id(late)))[0]!;
+        expect(b!.event_time).toEqual(new Date("2024-01-01"));
+        expect(c.invalidated_at).toEqual(b!.event_time);
+        expect(c.invalidated_by).toBe((await g.sources.get("crm"))!.versions[0]!.id);
+        expect([a.invalidated_by, a.invalidated_at]).toEqual([c.id, new Date("2019-01-01")]);
+      }
+    }
+  });
+
+  const both = (orders: string[]) => orders.flatMap((o) => ["delete", "erase"].map((remove) => [remove, o] as const));
+  const rooms = both(["hooli umbrella", "umbrella hooli"]);
+  it.each(rooms)("restores every fact with room when deleting a rival: %s %s", async (remove, order) => {
+    const withdrawn = order.split(" ");
+    const cap = { types: ["Person"], max_count: 2 };
+    const schema = { ...SINGLE_EMPLOYER, relations: [{ type: "WORKS_AT", from: cap }] };
+    const jobs = { Globex: 2016, Initech: 2011, Acme: 2021, Umbrella: 2020, Hooli: 2015 };
+    const build = async (withRival: boolean) => {
+      const g = open({ schema, contradiction: "supersede" });
+      for (const [name, year] of Object.entries(jobs)) {
+        if (name === "Acme" && !withRival) continue;
+        const source_id = name.toLowerCase();
+        const relations = [{ ...WORKS, to_entity: `company:${source_id}` }];
+        const facts = { entities: [PEOPLE[0]!, { type: "Company", name }], relations };
+        await g.insert.facts(facts, { source_id, event_time: `${year}-01-01` });
+      }
+      for (const [i, name] of withdrawn.entries()) await g.sources.retire(name, { at: `${2023 + i}-01-01` });
+      return g;
+    };
+    const current = async (g: SelfGraph) =>
+      (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`).sort();
+    const expected = await build(false);
+    const g = await build(true);
+    const before = await current(g);
+    const rid = (to: string) => relationId(WORKS.from_entity, WORKS.type, to);
+    const done = remove === "erase" ? await g.sources.erase("acme") : await g.relations.delete(rid(WORKS.to_entity));
+    const after = await current(g);
+    expect(await current(expected)).toEqual(["company:globex 1", "company:initech 1"]);
+    expect(after).toEqual(await current(expected));
+    expect(done.restored_relations).toBe(after.filter((r) => !before.includes(r)).length);
+    if (withdrawn.at(-1) === "umbrella") {
+      expect((await g.relations.get(rid("company:initech")))!.event_time).toEqual(new Date("2024-01-01"));
+    }
+  });
+
+  it.each(both(["one two", "two one"]))(
+    "ends a fact with its last backfilled version: %s %s",
+    async (remove, order) => {
+      const [first, second] = order.split(" ") as [string, string];
+      const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+      await g.insert.facts({ entities: PEOPLE });
+      const globex = { ...WORKS, to_entity: "company:globex", event_time: "2020-01-01" };
+      const facts = { relations: [globex] };
+      await g.insert.text(first, { source_id: "crm", facts, event_time: "2020-01-01" });
+      await g.insert.facts({ relations: [WORKS] }, { source_id: "hr", event_time: "2021-01-01" });
+      const gone = { source_id: "crm", replace_source: true };
+      const left = { entities: PEOPLE.slice(0, 1) };
+      const last = await g.insert.text("Ann left", { ...gone, facts: left, event_time: "2024-01-01" });
+      await g.insert.text(second, { ...gone, facts, event_time: "2022-01-01" });
+      const acme = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+      await (remove === "erase" ? g.sources.erase("hr") : g.relations.delete(acme));
+      const id = relationId(globex.from_entity, globex.type, globex.to_entity);
+      const ended = (await g.relations.versions(id))[0]!;
+      expect([ended.invalidated_by, ended.invalidated_at]).toEqual([last.source_version, new Date("2024-01-01")]);
+    },
+  );
+
+  it("handles missing replacement history when deleting a rival", async () => {
+    await checkWithdrawnJob("delete", "retire", "legacy");
+  });
+
+  async function checkWithdrawnJob(remove: string, how: string, scenario: string) {
+    const soon = new Date(Date.now() + 3_600_000);
+    const cap = { types: ["Person"], max_count: scenario === "two" ? 2 : 1 };
+    const schema = { ...SINGLE_EMPLOYER, relations: [{ type: "WORKS_AT", [scenario === "to" ? "to" : "from"]: cap }] };
+    const people = [...PEOPLE, { type: "Company", name: "Initech" }, { type: "Company", name: "Umbrella" }];
+    const job = (company: string) => {
+      const target = `company:${company}`;
+      return scenario === "to"
+        ? { ...WORKS, from_entity: target, to_entity: "person:ann" }
+        : { ...WORKS, to_entity: target };
+    };
+    const byHand = scenario === "manual" || scenario === "bare";
+    const addGlobex = async (g: SelfGraph) => {
+      const first = job("globex");
+      if (byHand) {
+        const evidence = scenario === "manual" ? [{ source_id: "note" }] : [];
+        await g.relations.create(first.from_entity, first.type, first.to_entity, {
+          event_time: "2020-01-01",
+          evidence,
+        });
+      } else {
+        const facts = { relations: [first] };
+        const args = [first.from_entity, first.type, first.to_entity] as const;
+        if (scenario === "ended") await g.relations.create(...args, { event_time: "2020-01-01" });
+        await g.insert.text("Ann at Globex", { source_id: "crm", facts, event_time: "2020-01-01" });
+        if (scenario === "ended") await g.relations.end(relationId(...args), { at: soon });
+        if (scenario === "shared" || scenario === "last") {
+          await g.insert.facts(facts, { source_id: "other", event_time: "2020-01-01" });
+        }
+      }
+    };
+    const build = async (withRival: boolean) => {
+      const g = open({ schema, contradiction: "supersede" });
+      await g.insert.facts({ entities: people });
+      if (scenario === "chain" || scenario === "two") {
+        await g.insert.facts({ relations: [job("initech")] }, { source_id: "old", event_time: "2018-01-01" });
+      }
+      await addGlobex(g);
+      if (withRival) {
+        await g.insert.facts({ relations: [job("acme")] }, { source_id: "hr", event_time: "2023-01-01" });
+      }
+      if (["earlier", "later", "two"].includes(scenario)) {
+        const start = scenario === "later" ? "2026-01-01" : "2024-01-01";
+        await g.insert.facts({ relations: [job("umbrella")] }, { source_id: "new", event_time: start });
+      }
+      if (how === "replace") {
+        await g.insert.text("Ann", {
+          source_id: "crm",
+          facts: { entities: PEOPLE.slice(0, 1) },
+          replace_source: true,
+          event_time: "2025-01-01",
+        });
+      } else if (!byHand) {
+        await g.sources.retire("crm", { at: "2025-01-01" });
+      }
+      if (scenario === "last") await g.sources.retire("other", { at: "2025-06-01" });
+      return g;
+    };
+
+    const current = async (graph: SelfGraph, as_of?: string) =>
+      (await graph.relations.list(as_of ? { as_of } : {})).items.map((r) => r.id).sort();
+    const g = await build(true);
+    const expected = await build(false);
+    if (scenario === "ended") vi.useFakeTimers({ toFake: ["Date"], now: soon.getTime() + 3_600_000 });
+    if (scenario === "legacy") {
+      const version = (await g.sources.get("crm"))!.versions[0]!.id;
+      const { replacements_json: _, ...props } = (await g.store.getNode(g.namespace, "SourceVersion", version))!;
+      await g.store.upsertNode(g.namespace, "SourceVersion", version, { ...props, replacements_json: null });
+      await g.store.upsertNode(g.namespace, "SourceVersion", version, props);
+      expect(await g.store.getNode(g.namespace, "SourceVersion", version)).not.toHaveProperty("replacements_json");
+    }
+    const before = await current(g);
+    const acme = job("acme");
+    const rid = relationId(acme.from_entity, acme.type, acme.to_entity);
+    const drop = async () => {
+      if (remove === "erase") return g.sources.erase("hr");
+      if (remove === "batch") return g.relations.deleteMany([rid]);
+      if (remove === "entity") return g.entities.delete("company:acme");
+      if (remove === "prune") {
+        const older_than = new Date(Date.now() + 10000);
+        return (await g.maintenance.prune({ older_than, relation_types: ["WORKS_AT"], dry_run: false })).deleted;
+      }
+      return g.relations.delete(rid);
+    };
+    const done = await drop();
+    const wanted = await current(expected);
+    expect(await current(g), scenario).toEqual(wanted);
+    const back = wanted.filter((id) => !before.includes(id)).length + (scenario === "ended" ? 1 : 0);
+    expect(done?.restored_relations, scenario).toBe(back);
+    for (const year of [2019, 2021, 2023, 2024, 2025, 2026]) {
+      const at = `${year}-07-01`;
+      expect(await current(g, at), `${scenario} ${at}`).toEqual(await current(expected, at));
+    }
+    for (const rel of (await expected.relations.list({ include_invalidated: true })).items) {
+      const actual = (await g.relations.versions(rel.id))[0]!;
+      if (rel.is_current) expect(actual.source_count, scenario).toBe(rel.source_count);
+      expect([actual.event_time, actual.invalidated_by, actual.invalidated_at], scenario).toEqual([
+        rel.event_time,
+        rel.invalidated_by,
+        rel.invalidated_at,
+      ]);
+    }
+  }
 
   it("brings back what an erased source superseded from its own start", async () => {
     const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });

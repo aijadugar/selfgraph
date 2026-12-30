@@ -27,6 +27,7 @@ T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
 SCHEMA_VERSION = 2
 INTERVAL = 60
+CLOSE_TIMEOUT = 1
 DEFAULT_URL = "https://telemetry.hydradb.com/v1/selfgraph-usage"
 NOTICE = (
     "SelfGraph sends anonymous usage counts to HydraDB: which operations run, how long they take, and error codes, "
@@ -475,12 +476,17 @@ class UsageReporter:
         return json.dumps(report).encode()
 
     async def _post(self, payload: bytes) -> int:
-        """Send one HTTP request without following redirects. @return (int): response status."""
+        """Send one HTTP request within 3 seconds through the reply, closing after. @return (int): response status."""
+        loop = asyncio.get_running_loop()
         url = urlsplit(self.url)
-        reader, writer = await asyncio.open_connection(
-            url.hostname,
-            url.port or (443 if url.scheme == "https" else 80),
-            ssl=ssl.create_default_context() if url.scheme == "https" else None,
+        deadline = loop.time() + 3
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                url.hostname,
+                url.port or (443 if url.scheme == "https" else 80),
+                ssl=ssl.create_default_context() if url.scheme == "https" else None,
+            ),
+            deadline - loop.time(),
         )
         try:
             request = (
@@ -489,16 +495,28 @@ class UsageReporter:
                 "Connection: close\r\n\r\n"
             ).encode() + payload
             writer.write(request)
-            await writer.drain()
-            return int((await reader.readline()).split()[1])
+            await asyncio.wait_for(writer.drain(), deadline - loop.time())
+            return int((await asyncio.wait_for(reader.readline(), deadline - loop.time())).split()[1])
         finally:
             writer.close()
+            transport = getattr(writer, "transport", None)
+            try:
+                await asyncio.wait_for(writer.wait_closed(), CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                if transport is not None:
+                    transport.abort()
+            except asyncio.CancelledError:
+                if transport is not None:
+                    transport.abort()
+                raise
+            except OSError:
+                pass
 
     async def _send(self, payload: bytes) -> None:
         """POST one report with bounded retries and no redirects. @return (None): best-effort delivery."""
         for _ in range(2):
             try:
-                status = await asyncio.wait_for(self._post(payload), 3)
+                status = await self._post(payload)
                 if 200 <= status < 300 or (status != 429 and status < 500):
                     return
             except (OSError, ValueError, IndexError, asyncio.TimeoutError):
@@ -506,7 +524,7 @@ class UsageReporter:
 
     async def _run(self) -> None:
         """Send counters periodically outside graph operations. @return (None): until shutdown."""
-        while True:
+        while not self.closed:
             await asyncio.sleep(INTERVAL)
             payload = self._payload("interval")
             if payload is not None:

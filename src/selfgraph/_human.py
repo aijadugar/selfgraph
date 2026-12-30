@@ -124,7 +124,7 @@ def _record_line(item: object, color: bool) -> str | None:
 
 
 def _search(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
-    """Render a search result: one line per hit with kind, id or source, score, and matched terms."""
+    """Render a search result: one line per hit with kind, id or source, score, and matched terms or linking name."""
     hits = data["hits"]
     if quiet:
         return [hit["id"] for hit in hits]
@@ -132,7 +132,8 @@ def _search(data: dict[str, Any], quiet: bool, color: bool) -> list[str]:
     for hit in hits:
         label = hit["passage"]["source_id"] if hit.get("passage") else hit["id"]
         parts = [paint(hit["kind"].ljust(7), "dim", color), paint(label, "cyan", color), _score(hit["score"])]
-        lines.append("  ".join(parts + ([", ".join(hit["matched"])] if hit.get("matched") else [])))
+        why = ", ".join(hit.get("matched") or ()) or (f"via {hit['via']['name']}" if hit.get("via") else "")
+        lines.append("  ".join([*parts, why] if why else parts))
     lines.append(_count(len(hits), "hit"))
     return lines + ([f"reason: {data['reason']}"] if data.get("reason") else [])
 

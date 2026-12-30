@@ -717,7 +717,7 @@ async def _move_evidence(runner: GraphPrimitives, ns: str, moved: Mapping[str, s
     fresh = []
     for row in rows:
         fresh.append(evidence_at(row, moved[row["target_id"]]))
-    await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
+    await runner.upsert_nodes(ns, L_EVIDENCE, await _ops.join_said(runner, ns, fresh))
     await runner.delete_nodes(ns, L_EVIDENCE, [row["id"] for row in rows])
 
 
@@ -957,6 +957,7 @@ async def _retype(
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
     dids = await _move_traces(runner, ns, tids, swap, rids)
     await _move_evidence(runner, ns, {**pids, **dids})
+    await _ops.rename_stated_refs(runner, ns, pids.values(), moved)
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
     await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})

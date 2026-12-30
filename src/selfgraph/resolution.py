@@ -1291,7 +1291,12 @@ class Resolution:
         @param rel (RelationInput): a relation of facts.
         @return (list[str]): the statements.
         """
-        return list(self.via.get(_statement_key(rel), {_ops.DIRECT: None}))
+        return list(self.via.get(_statement_key(rel), {_ops.DIRECT: None})) if self.via else [_ops.DIRECT]
+
+    @property
+    def changed(self) -> bool:
+        """Report whether resolving merged or rewrote anything. @return (bool): False when the facts are the input's."""
+        return bool(self.merges or self.via or self.entity_via or self.held or self.bridges)
 
 
 def _statement_key(rel: RelationInput) -> str:
@@ -1635,6 +1640,8 @@ async def plan_resolution(
     @param created_at (datetime): the insert time.
     @return (Resolution): the rewritten facts, the merges it carries, and merge_self_loop warnings.
     """
+    if all(ent.id is not None and not ent.external_ids for ent in facts.entities):
+        return Resolution(facts)
     key = _type_key
     compatible_of = lru_cache(maxsize=None)(partial(compatible_types, schema=schema))
     keyed = []
@@ -2589,6 +2596,9 @@ async def merge_entities(
         for tid, d, old in zip(dids, [] if dry_run else rewritten.decisions, traces, strict=not dry_run)
     ]
     await _move_evidence(runner, ns, moved)
+    stated = [*moved.values(), *(rw.id for rw, _ in stances_retired)]
+    if not dry_run:
+        await _ops.rename_stated_refs(runner, ns, stated, {absorbed_id: survivor_id}, records[0].id)
     for tid in sorted(() if dry_run else tids):
         if moved.get(tid) != tid:
             await _ops._delete_moved_trace(runner, ns, tid, touching.get(tid, ()))
@@ -3071,7 +3081,8 @@ async def _part_retired(
     with any later ones that only continue them, and the survivor keeps the versions from the first later statement
     on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when
     its revision and its creation time both match, since a relation deleted and stated again starts at revision 1
-    again. When none of them is still stored, nothing moves back.
+    again. When none of them is still stored, nothing moves back. The record of hand updates goes to both, and the
+    one that goes back keeps only those made before the versions that stay.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -3095,6 +3106,8 @@ async def _part_retired(
         statements = _ops.evidence_via(row)
         hit = [s for s in statements if merge_id in s.split()]
         rest = [s for s in statements if s not in hit]
+        if row["source_version"] == _ops.EDITED.source_version:
+            hit, rest = statements, []
         back = _ops._dedup_list(_ops.via_of(m for m in s.split() if m != merge_id) for s in hit)
         for kept, rows in ((back, out.carried), (rest, out.stated)):
             if kept:
@@ -3110,6 +3123,9 @@ async def _part_retired(
     if cut is None and not out.stated:
         return out
     out.back, out.stay = (group, group[-1:]) if cut is None else (group[:cut], group[cut:])
+    out.stated += [row for row in out.carried if row["source_version"] == _ops.EDITED.source_version]
+    if cut is not None:
+        out.carried = _ops.edits_before(out.carried, group[cut]["props"]["created_at"])
     last, newest = out.back[-1], out.stay[-1]
     props = dict(last["props"])
     if not carried(last) and not props.get("invalidated_at"):
@@ -4385,6 +4401,9 @@ async def unmerge(
 
     left = [(rw, to) for rw, to in moved if rw.kind != "relation" and not rw.existed]
     await _move_evidence(runner, ns, {rw.id: to.id for rw, to in left if (rw.kind, rw.id) not in handed})
+    stated = {rw.id for rw in rec.rewrites if rw.kind == "preference"} | {to.id for _, to in moved}
+    stated.update(str(part.rw.original["id"]) for part in stances)
+    await _ops.rename_stated_refs(runner, ns, stated, {rec.survivor_id: absorbed_id}, rec.id, True)
     for tid, found in left_behind:
         await _ops._delete_moved_trace(runner, ns, tid, found)
     gone = [e for e in gone if e is not None]

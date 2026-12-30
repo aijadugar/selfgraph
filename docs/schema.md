@@ -403,10 +403,12 @@ The `contradiction` option decides what happens:
 
 Deleting a relation at a `max_count` endpoint
 [settles](concepts.md#time-and-changing-facts) that endpoint again, as
-`supersede` would have without it. The newest `max_count` relations, retired ones
-included, are current afterwards, and a relation that stays retired is re-pointed
-to the one that now displaces it. Deleting a relation leaves what the LLM judge
-retired for it as it is (see [updating and deleting](resources.md#updating-and-deleting)).
+`supersede` would have without it. Only relations still stated can come back.
+A withdrawn relation still counts for `as_of` until its last source withdrew it
+or a remaining rival displaced it, whichever came first. An older relation it
+displaced can come back from that point. Deleting a relation leaves what the
+LLM judge retired for it as it is (see
+[updating and deleting](resources.md#updating-and-deleting)).
 
 A source that stops stating a relation, through `replace_source`, `sync`, or the
 code index, settles its endpoints the same way. Only a relation still stated

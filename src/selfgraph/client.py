@@ -620,6 +620,7 @@ class SelfGraph:
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         self._answer_index: dict[str, tuple[str | None, tuple]] = {}
+        self._relation_types: dict[str, tuple[str | None, set[str]]] = {}
         self._schedule: dict[str, tuple[tuple[str, str], dict | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -1113,6 +1114,7 @@ class SelfGraph:
         finally:
             self._seed_index.clear()
             self._answer_index.clear()
+            self._relation_types.clear()
             self._schedule.clear()
             if writes:
                 await self._in_tx(_wrote_raw)
@@ -1974,6 +1976,7 @@ class SelfGraph:
             finally:
                 self._seed_index.clear()
                 self._answer_index.clear()
+                self._relation_types.clear()
                 self._schedule.clear()
 
     async def _write(self, op: Callable[..., Awaitable[_T]], *args: object, **kwargs: object) -> _T:
@@ -2173,6 +2176,7 @@ class SelfGraph:
         replace_source: bool = False,
         placeholders: bool = False,
         restated: bool = False,
+        generated: bool = False,
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
@@ -2201,6 +2205,8 @@ class SelfGraph:
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @param restated (bool): set by a writer that restates the whole source, so when the text's version is already
             stored replace_source retires what it no longer yields.
+        @param generated (bool): the caller built the facts with canonical ids for this call alone and reads only the
+            diff and warnings, so the facts are not copied and the result may leave out the records.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
@@ -2246,15 +2252,12 @@ class SelfGraph:
                 facts,
                 rewrite=partial(canonicalize_stored_types, tx, ns, schema=active_schema),
                 placeholders=missing,
+                owned=generated,
             )
             canonical, outdated, start = await _ops.keep_newer(tx, ns, canonical, default_event_time, caps)
             resolution = None
             if active_resolver is not None:
-                dated = [
-                    r if r.event_time is not None else r.model_copy(update={"event_time": start})
-                    for r in canonical.relations
-                ]
-                stamped = canonical.model_copy(update={"relations": dated})
+                stamped = _ops.dated(canonical, start)
                 resolution = await plan_resolution(tx, ns, stamped, active_resolver, active_schema, created_at)
             resolved = resolution.facts if resolution is not None else canonical
             dropped: list[InsertWarning] = []
@@ -2271,7 +2274,9 @@ class SelfGraph:
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
             replaced = source_id if replace_source else None
             prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
-            returned = await _ops.returned_targets(tx, ns, replaced, prior, resolved)
+            plain = restated and fingerprint is None and not (judged or caps or (resolution and resolution.changed))
+            fresh = plain and not prior and await _ops.first_statement(tx, ns, replaced, resolved, warnings)
+            returned = set() if fresh else await _ops.returned_targets(tx, ns, replaced, prior, resolved)
             judgment = None
             if judged and self._judge_llm is not None:
                 planned = await _ops.upsert_relations(
@@ -2299,7 +2304,7 @@ class SelfGraph:
             )
             source_version: str | None = None
             base_evidence = []
-            had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
+            had = [] if fresh or source_id is None else await _ops.current_versions(tx, ns, source_id)
             before = version = None
             if source_id is not None:
                 version = await insert_version(tx, ns, source_id, parsed_text, sizes, facts, replace_source)
@@ -2352,6 +2357,7 @@ class SelfGraph:
                 else {eid: [list(s)] * len(stating) for eid, s in resolution.entity_via.items()},
                 marks=await candidate_marks(tx, ns, resolution) if resolution and source_id is not None else None,
                 sourced=source_id is not None,
+                first=fresh and generated,
                 exported_at=facts.exported_at,
             )
             report(0)
@@ -2378,11 +2384,14 @@ class SelfGraph:
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
                 returned=returned,
+                first=fresh and generated,
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
             report(1)
 
+            values = _ops.stated_facts(resolved.preferences)
+            by_hand = await _ops.hand_facts(tx, ns, values, base_evidence)
             preferences = await _ops.upsert_preferences(
                 tx,
                 ns,
@@ -2436,7 +2445,10 @@ class SelfGraph:
 
             report(3)
             stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
-            await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
+            since = {p.id: p.created_at for p in preferences}
+            await _ops.write_hand_facts(tx, ns, by_hand, stated)
+            given = {t: _ops._said(v, created_at, since.get(t)) for t, v in values.items()}
+            await _ops.record_evidence(tx, ns, stated, base_evidence, created_at, given)
 
             merges = []
             if resolution is not None:
@@ -2455,7 +2467,7 @@ class SelfGraph:
             if (replace_source or completes) and source_id is not None and source_version is not None:
                 if not replace_source:
                     prior = await _ops.source_targets(tx, ns, source_id, only=source_version)
-                produced = {r.id for r in relations}
+                produced = _ops.relation_ids(resolved.relations)
                 at = aware(default_event_time or created_at)
                 stale = prior - produced - stated
                 if stale and not replace_source and self._adds_only:
@@ -2470,7 +2482,7 @@ class SelfGraph:
                 kept = await _ops.keep_held(tx, ns, source_id, source_version, kept, stale, base_evidence, created_at)
                 retired, notes, marks = (
                     ([], [], [])
-                    if withheld or (incomplete and held is None)
+                    if fresh or withheld or (incomplete and held is None)
                     else await _ops.replace_source(
                         tx,
                         ns,
@@ -2490,7 +2502,7 @@ class SelfGraph:
                 loose = stale - kept - {e.id for e in entities} if retried else set()
                 await _ops.drop_stand_ins(tx, ns, source_id, loose, _FALLBACK_TYPE)
                 if replace_source:
-                    touched = [*prior, *(e.id for e in entities)]
+                    touched = [] if fresh else [*prior, *(e.id for e in entities)]
                     trimmed = await _ops.drop_withdrawn_aliases(tx, ns, touched, created_at, marks, spared)
                     entities = [trimmed.get(e.id, e) for e in entities]
                     if marks:
@@ -2512,8 +2524,8 @@ class SelfGraph:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete or withheld, fields)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
-                len(entities),
-                len(relations),
+                len(resolved.entities),
+                len(resolved.relations),
                 len(preferences),
                 len(decisions),
                 source_id,

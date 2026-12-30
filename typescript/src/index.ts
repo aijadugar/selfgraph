@@ -179,6 +179,7 @@ export {
   type SchemaViolation,
   type ScoreParts,
   type SearchHit,
+  type SearchLink,
   type SearchPassage,
   type SearchReason,
   type SearchResult,

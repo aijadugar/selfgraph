@@ -753,7 +753,10 @@ looks like a secret, so it never reaches the LLM provider or the graph's
 history:
 
 - A `<private>...</private>` block becomes `[private]`. One left open runs to
-  the end of the text.
+  the end of the text, also in fenced code. An opening tag that is all there is
+  in an inline code span, as in "wrap it in a `<private>` block", only names the
+  tag and hides nothing, unless a closing tag follows it before the next opening
+  tag. The `redacted` warning says how much of the text the blocks hide.
 - A provider key (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `rk_live_`,
   `sk_test_`, `rk_test_`, `whsec_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
   `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,

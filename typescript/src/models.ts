@@ -1279,6 +1279,7 @@ export interface ScoreParts {
   words: number | null;
   substring: number | null;
   phrase: number | null;
+  link: number | null;
   embedding: number | null;
   rerank: number | null;
 }
@@ -1395,6 +1396,11 @@ export interface SearchPassage {
   text: string;
 }
 
+export interface SearchLink {
+  id: string;
+  name: string;
+}
+
 export interface SearchHit {
   kind: "entity" | "passage";
   id: string;
@@ -1403,6 +1409,7 @@ export interface SearchHit {
   entity: Entity | null;
   passage: SearchPassage | null;
   parts?: ScoreParts;
+  via?: SearchLink;
 }
 
 export interface SearchResult {

@@ -411,11 +411,14 @@ function suite(spec: StoreSpec) {
       expect(result.relations).toHaveLength(257);
       expect(
         execute.mock.calls
-          .filter(([query]) => query.includes("r.sid IN $ids"))
-          .map(([, params]) => (Array.isArray(params?.ids) ? params.ids.length : 0)),
+          .filter(([query]) => query.includes("MATCH (e:E {pk:seek})"))
+          .map(([, params]) => (Array.isArray(params?.pks) ? params.pks.length : 0)),
       ).toEqual([256, 1, 256, 1]);
       expect(
-        execute.mock.calls.filter(([query]) => query.includes("r.sid = $sid") && query.includes("RETURN r.doc")),
+        execute.mock.calls.filter(
+          ([query]) =>
+            query.includes("r.sid IN $ids") || (query.includes("r.sid = $sid") && query.includes("RETURN r.doc")),
+        ),
       ).toEqual([]);
     } finally {
       execute.mockRestore();

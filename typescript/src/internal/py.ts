@@ -226,17 +226,15 @@ const NAMED_ESCAPES: Record<string, string> = {
   "\t": "\\t",
 };
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: JSON escapes control characters.
+const ESCAPED = /["\\\u0000-\u001f]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: JSON escapes control characters.
+const ESCAPED_ASCII = /["\\\u0000-\u001f\u007f-\uffff]/g;
+
+const escapeUnit = (ch: string): string => NAMED_ESCAPES[ch] ?? `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+
 function jsonString(s: string, ensureAscii: boolean): string {
-  let out = '"';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    const code = s.charCodeAt(i);
-    const named = NAMED_ESCAPES[ch];
-    if (named !== undefined) out += named;
-    else if (code < 0x20 || (ensureAscii && code > 0x7e)) out += `\\u${code.toString(16).padStart(4, "0")}`;
-    else out += ch;
-  }
-  return `${out}"`;
+  return `"${s.replace(ensureAscii ? ESCAPED_ASCII : ESCAPED, escapeUnit)}"`;
 }
 
 /**

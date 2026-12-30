@@ -26,6 +26,14 @@ SEARCH = {
     "hits": [
         {"kind": "entity", "id": "person:ann", "score": 1.2876, "matched": ["ann", "annie"], "entity": ANN},
         {"kind": "passage", "id": "passage:1", "score": 0.0625, "matched": [], "passage": {"source_id": "notes.md"}},
+        {
+            "kind": "passage",
+            "id": "passage:2",
+            "score": 0.05,
+            "matched": [],
+            "passage": {"source_id": "ann.md"},
+            "via": {"id": "passage:1", "name": "Ann Lee"},
+        },
     ],
 }
 INSERT = {
@@ -116,12 +124,16 @@ EVIDENCE = {"source_id": "s1", "source_version": "sv:1", "quote": "Ann knows Bob
 @pytest.mark.parametrize(
     ("data", "options", "expected"),
     [
-        (SEARCH, {}, "entity   person:ann  1.288  ann, annie\npassage  notes.md  0.063\n2 hits"),
-        (SEARCH, {"quiet": True}, "person:ann\npassage:1"),
+        (
+            SEARCH,
+            {},
+            "entity   person:ann  1.288  ann, annie\npassage  notes.md  0.063\npassage  ann.md  0.050  via Ann Lee\n3 hits",
+        ),
+        (SEARCH, {"quiet": True}, "person:ann\npassage:1\npassage:2"),
         (
             SEARCH,
             {"verbose": 1},
-            "entity   person:ann  1.288  ann, annie\npassage  notes.md  0.063\n2 hits\ntiers: rerank=off, seeds=bm25",
+            "entity   person:ann  1.288  ann, annie\npassage  notes.md  0.063\npassage  ann.md  0.050  via Ann Lee\n3 hits\ntiers: rerank=off, seeds=bm25",
         ),
         (
             INSERT,

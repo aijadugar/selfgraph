@@ -1261,6 +1261,7 @@ selfgraph.SQLiteStore: class(AutoCommitStore)
   .update_current_edge(self, ns: str, id: str, props: dict) -> None
   .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
   .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+  .upsert_typed_nodes(self, ns: str, label: str, by_type: Mapping[str, list[tuple[str, dict]]]) -> None
   .value_candidates(self, ns: str, spellings: list[list[str]]) -> list[dict]
 selfgraph.SameEntity: class(BaseModel)
   .same: bool
@@ -1290,6 +1291,7 @@ selfgraph.SchemaViolation: class(BaseModel)
   .value: JsonValue = None
 selfgraph.ScoreParts: class(BaseModel)
   .embedding: float | None = None
+  .link: float | None = None
   .phrase: float | None = None
   .rerank: float | None = None
   .substring: float | None = None
@@ -1302,6 +1304,10 @@ selfgraph.SearchHit: class(BaseModel)
   .parts: ScoreParts | None = None
   .passage: SearchPassage | None = None
   .score: float
+  .via: SearchLink | None = None
+selfgraph.SearchLink: class(BaseModel)
+  .id: str
+  .name: str
 selfgraph.SearchPassage: class(BaseModel)
   .section: str = ''
   .source_id: str

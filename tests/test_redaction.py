@@ -56,12 +56,31 @@ def test_a_secret_after_long_text_is_masked_in_linear_time():
         '"auth"\n:\n"a',
         "?sig=a",
         "Authorization: Token a",
+        "`<private>` ",
     ):
         for text in (part * (40_000 // len(part)), part + "a" * 40_000 + "!"):
             started = time.perf_counter()
             masked = redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0]
             assert time.perf_counter() - started < 5, part
             assert masked.endswith(" [redacted]"), part
+
+
+def test_the_warning_says_how_much_of_the_text_private_blocks_hide():
+    g = fresh_graph("redact-share")
+    hidden = "x" * 73 + "🔒"
+    for text, share in (
+        (f"Ann works at Acme. <private>{hidden}", "1 private block, 81% of the text,"),
+        (
+            "Ann works at Acme. " + "Acme is big. " * 200 + "<private>a</private>",
+            "1 private block, less than 1% of the text,",
+        ),
+        ("Ann <private>a</private> and <private>b</private>", "2 private blocks, 81% of the text,"),
+    ):
+        [warning] = [w for w in run(g.insert.text(text)).warnings if w.code == "redacted"]
+        assert f"masked 0 secrets and {share} before the text was stored" in warning.message
+    named = run(g.insert.text("Wrap an address in a `<private>` block. Ann works at Acme.", source_id="named"))
+    assert not [w for w in named.warnings if w.code == "redacted"]
+    assert "Ann works at Acme" in run(g.retrieve("where does Ann work, Acme")).context
 
 
 def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():
@@ -73,7 +92,7 @@ def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():
         (
             "redacted",
             "deploy.md",
-            "masked 1 secret and 1 private block before the text was stored or sent to the LLM",
+            "masked 1 secret and 1 private block, 28% of the text, before the text was stored or sent to the LLM",
         )
     ]
     assert llm.calls and not any(leaks(user) for _, _, user in llm.calls)
@@ -89,7 +108,7 @@ def test_insert_text_masks_the_text_and_the_quotes_of_given_facts():
     text = f"{NOTE}\n{QUOTE}."
     result = run(g.insert.text(text, source_id="note", facts=FACTS))
     assert [w.message for w in result.warnings if w.code == "redacted"] == [
-        "masked 3 secrets and 1 private block before the text was stored or sent to the LLM"
+        "masked 3 secrets and 1 private block, 21% of the text, before the text was stored or sent to the LLM"
     ]
     assert not leaks(stored(g))
     [ev] = run(g.relations.evidence(result.relations[0].id)).items

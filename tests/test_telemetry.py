@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gc
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -132,6 +134,77 @@ def home(tmp_path, monkeypatch):
 
 def fake_graph():
     return SimpleNamespace(namespace="default", store=None, schema=None, _llm=None)
+
+
+class _FakeTransport:
+    def __init__(self):
+        self.aborted = False
+
+    def abort(self):
+        self.aborted = True
+
+
+class _FakeWriter:
+    def __init__(self, drain_error=None, wait_closed_error=None, wait_closed_delay=0):
+        self.written = b""
+        self.closed = False
+        self.wait_closed_calls = 0
+        self.transport = _FakeTransport()
+        self._drain_error = drain_error
+        self._wait_closed_error = wait_closed_error
+        self._wait_closed_delay = wait_closed_delay
+
+    def write(self, data):
+        self.written += data
+
+    async def drain(self):
+        if self._drain_error is not None:
+            raise self._drain_error
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        self.wait_closed_calls += 1
+        if self._wait_closed_delay:
+            await asyncio.sleep(self._wait_closed_delay)
+        if self._wait_closed_error is not None:
+            raise self._wait_closed_error
+
+
+class _BlockedWaitClosedWriter(_FakeWriter):
+    def __init__(self):
+        super().__init__()
+        self.wait_closed_started = asyncio.Event()
+
+    async def wait_closed(self):
+        self.wait_closed_calls += 1
+        self.wait_closed_started.set()
+        await asyncio.Event().wait()
+
+
+class _FakeReader:
+    def __init__(self, line=b"HTTP/1.1 204 No Content\r\n", error=None, hang=False, delay=0):
+        self._line = line
+        self._error = error
+        self._hang = hang
+        self._delay = delay
+
+    async def readline(self):
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        if self._hang:
+            await asyncio.sleep(60)
+        if self._error is not None:
+            raise self._error
+        return self._line
+
+
+def _install_fake_connection(monkeypatch, reader, writer):
+    async def open_connection(*args, **kwargs):
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
 
 
 async def use(graph):
@@ -359,6 +432,180 @@ def test_telemetry_failed_receiver_does_not_fail_graph(receiver, home):
     asyncio.run(check())
 
 
+def test_post_awaits_wait_closed_on_success(monkeypatch):
+    writer = _FakeWriter()
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        assert await reporter._post(b"{}") == 204
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+    assert writer.written.startswith(b"POST /usage HTTP/1.1\r\n")
+
+
+@pytest.mark.parametrize("kind", ["readline_error", "malformed_response", "drain_error"])
+def test_post_awaits_wait_closed_on_failure(monkeypatch, kind):
+    writer = _FakeWriter(drain_error=OSError("reset") if kind == "drain_error" else None)
+    reader = _FakeReader(
+        line=b"garbage\r\n" if kind == "malformed_response" else b"HTTP/1.1 204 No Content\r\n",
+        error=OSError("reset") if kind == "readline_error" else None,
+    )
+    _install_fake_connection(monkeypatch, reader, writer)
+    expected = IndexError if kind == "malformed_response" else OSError
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        with pytest.raises(expected):
+            await reporter._post(b"{}")
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+
+
+def test_post_awaits_wait_closed_on_timeout(monkeypatch):
+    writer = _FakeWriter()
+    _install_fake_connection(monkeypatch, _FakeReader(hang=True), writer)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(reporter._post(b"{}"), 0.1)
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+
+
+def test_post_suppresses_a_wait_closed_error(monkeypatch):
+    writer = _FakeWriter(wait_closed_error=OSError("reset"))
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        assert await reporter._post(b"{}") == 204
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+
+
+def test_post_timeout_is_bounded_when_wait_closed_stalls(monkeypatch):
+    writer = _FakeWriter(wait_closed_delay=60)
+    _install_fake_connection(monkeypatch, _FakeReader(hang=True), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 0.05)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        started = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(reporter._post(b"{}"), 0.1)
+        assert time.monotonic() - started < 1
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+    assert writer.transport.aborted
+
+
+def test_post_aborts_the_transport_when_wait_closed_is_cancelled(monkeypatch):
+    writer = _BlockedWaitClosedWriter()
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 60)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        send = asyncio.create_task(reporter._post(b"{}"))
+        await asyncio.wait_for(writer.wait_closed_started.wait(), 5)
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(send, 5)
+        assert writer.closed and writer.wait_closed_calls == 1
+        assert writer.transport.aborted
+
+    asyncio.run(check())
+
+
+def test_a_late_reply_and_a_hanging_close_send_one_request(monkeypatch):
+    writers = []
+
+    async def open_connection(*args, **kwargs):
+        writer = _BlockedWaitClosedWriter()
+        writers.append(writer)
+        return _FakeReader(delay=2.5), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        started = time.monotonic()
+        await reporter._send(b"{}")
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(check())
+    assert len(writers) == 1
+    assert writers[0].written.startswith(b"POST /usage HTTP/1.1\r\n")
+    assert writers[0].transport.aborted
+    assert elapsed >= 2.5
+
+
+def test_shutdown_is_bounded_when_wait_closed_stalls(home, monkeypatch):
+    writer = _FakeWriter(wait_closed_delay=60)
+    _install_fake_connection(monkeypatch, _FakeReader(), writer)
+    monkeypatch.setattr(_telemetry, "CLOSE_TIMEOUT", 0.05)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        monkeypatch.setattr(reporter, "_hand_off", lambda payload: None)
+        assert await reporter.measure("retrieve", fake_graph(), asyncio.sleep(0, result=42)) == 42
+        started = time.monotonic()
+        await asyncio.wait_for(reporter.close(), 1)
+        assert time.monotonic() - started < 1
+        assert reporter.task.done()
+
+    asyncio.run(check())
+    assert writer.closed and writer.wait_closed_calls == 1
+    assert writer.transport.aborted
+
+
+def test_closing_a_reporter_after_sending_emits_no_unclosed_transport_warnings(receiver, home, monkeypatch):
+    url, reports, _ = receiver
+    real_open_connection = asyncio.open_connection
+    writers, wait_closed_calls = [], []
+
+    async def recording_open_connection(*args, **kwargs):
+        reader, writer = await real_open_connection(*args, **kwargs)
+        writers.append(writer)
+        original_wait_closed = writer.wait_closed
+
+        async def wait_closed():
+            wait_closed_calls.append(True)
+            await original_wait_closed()
+
+        writer.wait_closed = wait_closed
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", recording_open_connection)
+
+    async def check():
+        reporter = UsageReporter(url)
+        monkeypatch.setattr(reporter, "_hand_off", lambda payload: None)
+        assert await reporter.measure("retrieve", fake_graph(), asyncio.sleep(0, result=42)) == 42
+        await reporter.close()
+        assert writers and all(writer.is_closing() for writer in writers)
+
+    gc.collect()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(check())
+        gc.collect()
+    assert len(reports) == 1
+    assert len(wait_closed_calls) == len(writers) == 1
+    assert not [
+        warning
+        for warning in caught
+        if issubclass(warning.category, ResourceWarning) or "unclosed" in str(warning.message).lower()
+    ]
+
+
 @pytest.fixture
 def detached():
     return None
@@ -398,6 +645,41 @@ def test_the_in_process_fallback_has_a_bounded_shutdown(home, monkeypatch):
         await asyncio.wait_for(reporter.close(), 4)
         assert len(calls) == 1
         assert reporter.task.done()
+
+    asyncio.run(check())
+
+
+def test_close_returns_when_the_run_loop_swallows_the_cancel(home, monkeypatch):
+    monkeypatch.setattr(_telemetry, "INTERVAL", 0.001)
+
+    async def check():
+        reporter = UsageReporter("https://example.com/usage")
+        sending = asyncio.Event()
+        posts = []
+
+        async def post(payload):
+            sending.set()
+            posts.append(payload)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            return 204
+
+        monkeypatch.setattr(reporter, "_post", post)
+        monkeypatch.setattr(reporter, "_hand_off", lambda payload: None)
+        assert await reporter.measure("retrieve", fake_graph(), asyncio.sleep(0, result=42)) == 42
+        await asyncio.wait_for(sending.wait(), 5)
+        finished = asyncio.Event()
+        closing = asyncio.create_task(reporter.close())
+        closing.add_done_callback(lambda task: finished.set())
+        try:
+            await asyncio.wait_for(finished.wait(), 5)
+        except (TimeoutError, asyncio.TimeoutError):
+            closing.cancel()
+            raise AssertionError("close() never returned after the lost cancel") from None
+        assert len(posts) == 1
+        assert reporter.task.done() and not reporter.task.cancelled()
 
     asyncio.run(check())
 

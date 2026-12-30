@@ -936,6 +936,8 @@ async def canonicalize_stored_types(
     @param schema (Schema | None): the active schema.
     @return (Extraction): the facts with canonical types.
     """
+    if schema is None:
+        return facts
     refs = [
         *(r for rel in facts.relations for r in (rel.from_entity, rel.to_entity)),
         *(r for p in facts.preferences for r in (p.subject_entity, p.value_entity, p.about_entity)),

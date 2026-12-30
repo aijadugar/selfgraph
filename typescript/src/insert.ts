@@ -59,6 +59,7 @@ import {
 import { type Redact, type Redactor, redactedWarning, redactor } from "./redact.js";
 import {
   candidateMarks,
+  changedFacts,
   type EntityResolver,
   foldBridges,
   mergeBridges,
@@ -614,6 +615,7 @@ async function finishSourceReplacement(
     held_titles: ReadonlySet<string> | undefined;
     held_facts: readonly HeldFact[];
     restates: boolean;
+    fresh: boolean;
     was_current: boolean;
     conflicts: string;
     completes: boolean;
@@ -635,7 +637,7 @@ async function finishSourceReplacement(
   const spared = new Set(held);
   const kept = await ops.keepHeld(tx, ns, source_id, source_version, held, new Set(stale), base_evidence, created_at);
   const [retired, notes, marks] =
-    withheld || (args.incomplete && args.held === null)
+    args.fresh || withheld || (args.incomplete && args.held === null)
       ? [[], [], []]
       : await ops.replaceSource(
           tx,
@@ -659,7 +661,7 @@ async function finishSourceReplacement(
     await ops.dropStandIns(tx, ns, args.source_id, loose, FALLBACK_TYPE);
   }
   if (args.replace) {
-    const touched = [...args.prior, ...written.map((e) => e.id)];
+    const touched = args.fresh ? [] : [...args.prior, ...written.map((e) => e.id)];
     const lost = await ops.dropWithdrawnAliases(tx, ns, touched, created_at, marks, spared);
     written = written.map((e) => lost.get(e.id) ?? e);
   }
@@ -678,6 +680,35 @@ async function finishSourceReplacement(
     notes,
     withheld,
   ];
+}
+
+/**
+ * Read what an insert has to know about the source it replaces: whether the graph never held it, so there is nothing to replace, and which facts it states again after dropping them.
+ *
+ * @param tx (GraphPrimitives): the active write runner.
+ * @param ns (string): the namespace.
+ * @param source (Provenance): the source and provenance fields.
+ * @param facts (ParsedExtraction): the resolved facts.
+ * @param resolution (Resolution | null): the resolution the insert planned.
+ * @param prior (ReadonlySet<string>): the ids the source's current versions support.
+ * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown> }): the contradiction check, which reads what the insert writes.
+ * @return (Promise<[boolean, Set<string>]>): true for a source first stated by this insert, and what ops.returnedTargets lists.
+ */
+async function sourceState(
+  tx: GraphPrimitives,
+  ns: string,
+  source: Provenance,
+  facts: ParsedExtraction,
+  resolution: Resolution | null,
+  prior: ReadonlySet<string>,
+  check: { judged: boolean; caps: ReadonlyMap<string, unknown> },
+): Promise<[boolean, Set<string>]> {
+  const replaced = source.replace_source ? source.source_id : null;
+  const plain = source.restated && source.fingerprint == null && !check.judged && !check.caps.size && !prior.size;
+  if (plain && !(resolution && changedFacts(resolution))) {
+    if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings)) return [true, new Set()];
+  }
+  return [false, await ops.returnedTargets(tx, ns, replaced, prior, facts)];
 }
 
 export class Insert {
@@ -845,7 +876,7 @@ export class Insert {
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
       const replaced = source.replace_source ? source.source_id : null;
       const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
-      const returned = await ops.returnedTargets(tx, ns, replaced, prior, resolved);
+      const [fresh, returned] = await sourceState(tx, ns, source, resolved, resolution, prior, { judged, caps });
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -933,6 +964,8 @@ export class Insert {
       if (judgment !== null) found.push(...(await judgment(createdAt)));
       report(1);
 
+      const values = ops.statedFacts(resolved.preferences);
+      const byHand = await ops.handFacts(tx, ns, [...values.keys()], baseEvidence);
       const written = await ops.upsertPreferences(
         tx,
         ns,
@@ -986,7 +1019,10 @@ export class Insert {
 
       report(3);
       const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
-      await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt);
+      await ops.writeHandFacts(tx, ns, byHand, stated);
+      const since = new Map(preferences.map((p) => [p.id, p.created_at]));
+      const given = new Map([...values].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id))]));
+      await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt, given);
 
       const merges =
         resolution === null
@@ -1018,6 +1054,7 @@ export class Insert {
           held_titles: source.held_titles,
           held_facts: source.held_facts ?? [],
           restates: restates || completes,
+          fresh,
           was_current: had.includes(sourceVersion),
           conflicts,
           caps,
@@ -1268,7 +1305,12 @@ export class Insert {
     if (!pyStrip(text)) throw new ValidationError("text cannot be empty or whitespace");
     let secrets = 0;
     let hidden = 0;
-    if (rules !== null) [text, secrets, hidden] = rules.mask(text);
+    let percent: number | null = null;
+    if (rules !== null) {
+      const whole = text;
+      [text, secrets, hidden] = rules.mask(whole);
+      if (hidden) percent = rules.privatePercent(whole);
+    }
     const sourceId = options.source_id ?? `text:${ids.contentHash(utf8(text))}`;
     await this.graph.ensureReady();
     const activeSchema = asSchema(options.schema);
@@ -1313,7 +1355,7 @@ export class Insert {
           media_type: "text/plain",
           metadata: options.metadata ?? null,
           default_event_time: eventTime,
-          warnings: [...redactedWarning(secrets + found, hidden + held), ...missed],
+          warnings: [...redactedWarning(secrets + found, hidden + held, percent), ...missed],
           replace_source: replaceSource,
           restated: replaceSource && restate,
           chunking,
@@ -1352,7 +1394,7 @@ export class Insert {
     const [facts, missed] = await checkQuotes(extracted, sourceId, text, chunking, sizes);
     const warnings: InsertWarning[] = [
       ...(extractor.popWarnings?.() ?? []),
-      ...redactedWarning(secrets + found, hidden + held),
+      ...redactedWarning(secrets + found, hidden + held, percent),
       ...missed,
     ];
     const { instructions, prompts } = this.setup;

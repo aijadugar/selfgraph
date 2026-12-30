@@ -998,7 +998,10 @@ that text with `redact` off.
 
 `insert.text`, `insert.sync`, and `insert.facts` give it once per insert, with
 the count of secrets and private blocks masked in the text and in relation
-evidence quotes. See [Redacting secrets](inserting.md#redacting-secrets).
+evidence quotes, and how much of the text the private blocks hide, such as
+`1 private block, 92% of the text`. A high share often means a `<private>` tag
+that was never closed: close it and insert the text again. See
+[Redacting secrets](inserting.md#redacting-secrets).
 
 #### `quote_not_in_source`
 

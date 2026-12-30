@@ -12,6 +12,20 @@ async function quotedSources(g: SelfGraph, query: string, options: RetrieveOptio
   return records.filter((r) => r.kind === "passage").map((r) => sources.get(r.id.split(":chunk:")[0]!));
 }
 
+const PEOPLE = [
+  "Ilse Brandt",
+  "Omar Keita",
+  "Lena Voss",
+  "Ravi Menon",
+  "Nora Lind",
+  "Ivo Marsh",
+  "Ada Brook",
+  "Tom Reyes",
+  "Mia Castor",
+  "Leo Hahn",
+  "Uma Patel",
+  "Kai Lund",
+];
 const QUESTION = "Who made the film Night Harbor?";
 
 async function library(g: SelfGraph, scan: boolean): Promise<SelfGraph> {
@@ -52,6 +66,74 @@ await forEachStore("linked passages", (spec) => {
       expect(all).toHaveLength(20);
       for (const n of [0, 1, 2, 5])
         expect(await quotedSources(g, QUESTION, { max_passages: n })).toEqual(all.slice(0, n));
+    });
+
+    it("passage search raises what a name leads to and says why", async () => {
+      const g = await library(open(), scan);
+      const passages = { kinds: ["passage" as const], explain: true };
+      const { hits } = await g.search(QUESTION, passages);
+      const [film, director] = hits;
+      expect([film, director].map((h) => h!.passage!.source_id)).toEqual(["film", "director"]);
+      expect([director!.matched, director!.via]).toEqual([[], { id: film!.id, name: "Ilse Brandt" }]);
+      expect("via" in film!).toBe(false);
+      expect([film!.parts!.link, director!.parts!.words, director!.parts!.phrase]).toEqual([0, 0, 0]);
+      expect(director!.parts!.link).toBeGreaterThan(0);
+      expect(hits.map((h) => h.score)).toEqual(hits.map((h) => h.score).sort((a, b) => b - a));
+      for (const { score, parts } of hits) {
+        expect(score).toBeCloseTo(parts!.words! + parts!.substring! + parts!.phrase! + parts!.link!, 7);
+      }
+      expect((await g.search(QUESTION, { ...passages, k: 2 })).hits).toEqual(hits.slice(0, 2));
+      expect((await g.search(QUESTION, { ...passages, as_of: "2100-01-01" })).hits).toEqual(hits);
+      const some = (await g.search(QUESTION, { ...passages, source_ids: ["film", "film-1"] })).hits;
+      expect(some.map((h) => [h.passage!.source_id, h.via])).toEqual([
+        ["film", undefined],
+        ["film-1", undefined],
+      ]);
+      const ranked = (await g.search(QUESTION, { ...passages, rerank: "lexical" })).hits;
+      expect(ranked.filter((h) => h.via).map((h) => h.score)).toEqual([0]);
+      expect(ranked.every((h) => h.parts!.rerank === h.score)).toBe(true);
+    });
+
+    it("a link never lowers a score and leaves a search with entities alone", async () => {
+      const g = await library(open(), scan);
+      await g.insert.text("Ilse Brandt made a second film.", { source_id: "second" });
+      const both = (await g.search(QUESTION, { k: 100, explain: true })).hits.filter((h) => h.kind === "passage");
+      const { hits } = await g.search(QUESTION, { kinds: ["passage"], k: 100, explain: true });
+      const linked = new Map(hits.map((h) => [h.id, h]));
+      expect(both.every((h) => !h.via && h.matched.length > 0 && h.parts!.link === 0)).toBe(true);
+      for (const h of both) expect(linked.get(h.id)!.score).toBeCloseTo(h.score + linked.get(h.id)!.parts!.link!, 7);
+      const second = hits.find((h) => h.passage!.source_id === "second")!;
+      expect([second.matched.length > 0, second.via?.name]).toEqual([true, "Ilse Brandt"]);
+      expect(Math.min(second.parts!.words!, second.parts!.link!)).toBeGreaterThan(0);
+    });
+
+    it("a link to a repeated text keeps the copy that matched", async () => {
+      const g = open();
+      if (scan) Object.defineProperty(g.store, "passageIndex", { value: undefined });
+      await g.insert.text(`The film Night Harbor was made by ${PEOPLE.join(", ")}.`, { source_id: "film" });
+      for (const name of PEOPLE) {
+        const text = `# Notes\n\n## Life\n\n${name} grew up here.\n\n# Film\n\n## Life\n\n${name} grew up here.`;
+        await g.insert.text(text, { source_id: name, chunking: "markdown" });
+      }
+      const both = (await g.search("Night Harbor film", { k: 100 })).hits.filter((h) => h.kind === "passage");
+      const { hits } = await g.search("Night Harbor film", { kinds: ["passage"], k: 100 });
+      const linked = new Map(hits.map((h) => [h.id, h]));
+      expect([both.length, linked.size, hits.filter((h) => h.via).length]).toEqual([13, 13, 12]);
+      for (const h of both) {
+        expect(linked.get(h.id)!.score).toBeGreaterThanOrEqual(h.score);
+        expect(linked.get(h.id)!.matched).toEqual(h.matched);
+      }
+    });
+
+    it("a text that two sources repeat does not raise itself", async () => {
+      const g = open();
+      if (scan) Object.defineProperty(g.store, "passageIndex", { value: undefined });
+      for (const source_id of ["first", "second"])
+        await g.insert.text(`A harbor film by ${PEOPLE.join(", ")}.`, { source_id });
+      for (let i = 0; i < 12; i++)
+        await g.insert.text(`A film about topic ${i} was shown. ${FILLER}`, { source_id: `film-${i}` });
+      const { hits } = await g.search("harbor", { kinds: ["passage"], explain: true });
+      expect(hits.map((h) => [h.via, h.parts!.link])).toEqual([[undefined, 0]]);
     });
 
     it("a superseded passage a name leads to comes last", async () => {

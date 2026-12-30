@@ -237,25 +237,47 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             await asyncio.sleep(0.02)
         state = {"until": sent + _WRITE_LEASE_MS / 1000}
         held = _HELD.set((self, state))
-        renew = asyncio.create_task(self._renew_lease(key, token, state))
+        done = asyncio.Event()
+        renew = asyncio.create_task(self._renew_lease(key, token, state, done))
         try:
             yield
         finally:
-            renew.cancel()
+            done.set()
             _HELD.reset(held)
-            with suppress(Exception):
-                await self._redis("EVAL", _RELEASE, 1, key, token)
+            await self._release_writers(key, token, renew)
 
-    async def _renew_lease(self, key: str, token: str, state: dict[str, float]) -> None:
+    async def _release_writers(self, key: str, token: str, renew: asyncio.Task[None]) -> None:
+        """Wait a lease term for the last renewal, then free the lease, each step bound on its own.
+
+        Cancelling the renewal would drop the reply to a renewal already sent, leaving that request to reach the server
+        after the release, so the renewal is told to stop instead and its last request is drained first. The drain may
+        time out when the server is slow to reply, but the owner-checked release is still attempted, so a renewal the
+        server granted cannot keep the lease for another term: a renewal that lands after the release finds the key
+        gone or held by another writer, and the script leaves it alone.
+
+        @param key (str): the lease key.
+        @param token (str): this write's token.
+        @param renew (asyncio.Task[None]): the renewal task, told to stop.
+        @return (None): nothing.
+        """
+        with suppress(Exception):
+            await asyncio.wait_for(asyncio.shield(renew), _WRITE_LEASE_MS / 1000)
+        with suppress(Exception):
+            await asyncio.wait_for(self._redis("EVAL", _RELEASE, 1, key, token), _WRITE_LEASE_MS / 1000)
+
+    async def _renew_lease(self, key: str, token: str, state: dict[str, float], done: asyncio.Event) -> None:
         """Extend the write lease while this store still holds it, moving its expiry only when the server renewed it.
 
         @param key (str): the lease key.
         @param token (str): this write's token.
         @param state (dict[str, float]): the confirmed expiry, on the monotonic clock; 0 once the lease is lost.
-        @return (None): nothing; runs until cancelled or the lease is lost.
+        @param done (asyncio.Event): set when the write finishes.
+        @return (None): nothing; returns once done is set, or once the lease is lost.
         """
         while state["until"]:
-            await asyncio.sleep(_WRITE_LEASE_MS / 3000)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(done.wait(), _WRITE_LEASE_MS / 3000)
+                return
             sent = time.monotonic()
             try:
                 renewed = await self._redis("EVAL", _RENEW, 1, key, token, _WRITE_LEASE_MS)

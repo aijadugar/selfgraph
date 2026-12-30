@@ -402,7 +402,10 @@ function suite(spec: StoreSpec): void {
       .sort();
     expect(redacted).toEqual([
       [`commit:${sha}`, "masked 2 secrets and 0 private blocks before the text was stored or sent to the LLM"],
-      ["pullrequest:3", "masked 1 secret and 1 private block before the text was stored or sent to the LLM"],
+      [
+        "pullrequest:3",
+        "masked 1 secret and 1 private block, 41% of the text, before the text was stored or sent to the LLM",
+      ],
     ]);
     expect((await g.entities.get(`commit:${sha}`))?.name).toBe("Rotate [redacted]");
     expect((await g.entities.get("pullrequest:3"))?.name).toBe("Use [redacted]");

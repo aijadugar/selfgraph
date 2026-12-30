@@ -102,6 +102,7 @@ __all__ = [
     "RelationConflict",
     "CitationReport",
     "UnsupportedSentence",
+    "SearchLink",
     "SearchPassage",
     "SearchHit",
     "SearchResult",
@@ -1831,6 +1832,7 @@ class ScoreParts(BaseModel):
     words: float | None = None
     substring: float | None = None
     phrase: float | None = None
+    link: float | None = None
     embedding: float | None = None
     rerank: float | None = None
 
@@ -1966,6 +1968,11 @@ class SearchPassage(BaseModel):
     text: str
 
 
+class SearchLink(BaseModel):
+    id: str
+    name: str
+
+
 class SearchHit(BaseModel):
     kind: Literal["entity", "passage"]
     id: str
@@ -1974,17 +1981,19 @@ class SearchHit(BaseModel):
     entity: Entity | None = None
     passage: SearchPassage | None = None
     parts: ScoreParts | None = None
+    via: SearchLink | None = None
 
     @model_serializer(mode="wrap")
     def _omit_parts(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Serialize the model, leaving out parts when the score was not explained.
+        """Serialize the model, leaving out parts when the score was not explained and via when no link raised it.
 
         @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
         @return (dict[str, Any]): the serialized model.
         """
         data = handler(self)
-        if self.parts is None:
-            data.pop("parts", None)
+        for key in ("parts", "via"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
         return data
 
 

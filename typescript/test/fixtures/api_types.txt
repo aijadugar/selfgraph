@@ -443,6 +443,8 @@ type src/index.ts GraphPrimitives
   .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions | undefined) => Promise<void>
   .upsertNodes: (ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>
   .upsertNewNodes?: ((ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>) | undefined
+  .upsertTypedNodes?: ((ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>) => Promise<void>) | undefined
+  .holdWrites?: (() => void) | undefined
   .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
   .matchNodes: (ns: string, label: string, options?: MatchNodesOptions | undefined) => Promise<Props[]>
   .countNodesInNs: (ns: string, label: string) => Promise<number>
@@ -1045,6 +1047,7 @@ type src/index.ts ScoreParts
   .words: number | null
   .substring: number | null
   .phrase: number | null
+  .link: number | null
   .embedding: number | null
   .rerank: number | null
 type src/index.ts SearchHit
@@ -1055,6 +1058,10 @@ type src/index.ts SearchHit
   .entity: Entity | null
   .passage: SearchPassage | null
   .parts?: ScoreParts | undefined
+  .via?: SearchLink | undefined
+type src/index.ts SearchLink
+  .id: string
+  .name: string
 type src/index.ts SearchOptions
   .types?: readonly string[] | null | undefined
   .kinds?: readonly SearchKind[] | null | undefined

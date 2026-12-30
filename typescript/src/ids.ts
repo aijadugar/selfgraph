@@ -522,6 +522,19 @@ export function sourceVersionId(sourceId: string, contentHashHex: string): strin
   return tagged("sv", hashParts(sourceId, contentHashHex));
 }
 
+let lastDigest: readonly [string, string] | null = null;
+
+/**
+ * The digest of a source text, kept for the last text, since an insert asks for one text's digest several times.
+ *
+ * @param text (string): the source text.
+ * @return (string): contentHash of its UTF-8 bytes.
+ */
+function lastTextDigest(text: string): string {
+  if (lastDigest?.[0] !== text) lastDigest = [text, contentHash(utf8(text))];
+  return lastDigest[1];
+}
+
 /**
  * The version id of a source text, the one helper every text insert, check, and extractor builds it with. Text
  * chunked at the default sizes keeps the id of its text alone; other sizes add the size and overlap to the digest,
@@ -544,7 +557,7 @@ export function textVersionId(sourceId: string, text: string, sizes: [number, nu
  * @return (string): the digest.
  */
 export function textDigest(text: string, sizes: [number, number] | null = null): string {
-  const digest = contentHash(utf8(text));
+  const digest = lastTextDigest(text);
   return sizes === null ? digest : contentHash(utf8(`${digest}:${sizes[0]}:${sizes[1]}`));
 }
 

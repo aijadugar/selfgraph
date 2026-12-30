@@ -3,15 +3,17 @@ from __future__ import annotations
 import json
 import posixpath
 from collections.abc import Collection, Iterable
+from functools import cache
 from itertools import count
 from typing import Any
 
-from ..ids import canonical_entity_id, content_hash
+from ..ids import _canonical_id, canonical_entity_id, content_hash
+from ..models import EntityInput, EvidenceInput, Extraction, RelationInput
 from ._languages import DATA, tables
 from ._model import FileModel, ProjectModel, ResolvedEdge, Span
 from ._resolve import FUNC_KINDS, PLACES
 
-__all__ = ["CALL_EDGES", "MAX_ID_BYTES", "assign_ids", "file_facts"]
+__all__ = ["CALL_EDGES", "MAX_ID_BYTES", "as_extraction", "assign_ids", "file_facts"]
 
 CALL_EDGES = frozenset({"CALLS", "CONSTRUCTS"})
 MAX_ID_BYTES = 1000
@@ -292,3 +294,42 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
     digest = {"text": content_hash(source.text.encode("utf-8")), "facts": facts}
     file_entity["properties"]["digest"] = content_hash(json.dumps(digest, sort_keys=True).encode("utf-8"))
     return facts
+
+
+@cache
+def _templates() -> tuple[EntityInput, RelationInput, EvidenceInput]:
+    """The models as_extraction copies, made on first use since checking one compiles the name patterns.
+
+    @return (tuple[EntityInput, RelationInput, EvidenceInput]): one model of each kind.
+    """
+    return (
+        EntityInput(type="File", name="file"),
+        RelationInput(from_entity="file:a", type="CONTAINS", to_entity="file:b"),
+        EvidenceInput(source_id="file"),
+    )
+
+
+def as_extraction(facts: dict[str, Any]) -> Extraction:
+    """Build the models of one file's facts, with canonical ids and unchecked, since the insert checks every field.
+
+    @param facts (dict[str, Any]): what file_facts returned.
+    @return (Extraction): the facts.
+    """
+    an_entity, a_relation, an_evidence = _templates()
+    entities = []
+    for entity in facts["entities"]:
+        values = {
+            "aliases": [],
+            "external_ids": {},
+            **entity,
+            "id": _canonical_id(entity["id"]),
+            "name": entity["name"].strip(),
+        }
+        entities.append(an_entity.model_copy(update=values))
+    relations = []
+    for relation in facts["relations"]:
+        evidence = [an_evidence.model_copy(update=ev) for ev in relation["evidence"]]
+        ends = {key: _canonical_id(relation[key]) for key in ("from_entity", "to_entity")}
+        values = {**relation, **ends, "evidence": evidence, "certifications": []}
+        relations.append(a_relation.model_copy(update=values))
+    return Extraction().model_copy(update={"entities": entities, "relations": relations})

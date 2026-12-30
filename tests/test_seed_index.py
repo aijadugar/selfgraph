@@ -187,11 +187,14 @@ def test_seed_index_serves_as_of_and_known_at_reads(monkeypatch):
         assert [h.id for h in (await g.search("ann")).hits] == ["person:ann", "person:ann-card"]
         indexed = [await reads(at) for at in times]
         assert len(scans) == 1
+        typed = await g.retrieve("WORKS_AT", as_of="2999-01-01")
+        assert [s.id for s in typed.seeds] == ["person:ann-card", "company:acme"]
         with pytest.raises(ValidationError, match="in the future"):
             await g.search("ann", known_at="2999-01-01")
         with monkeypatch.context() as m:
             m.setattr(retrieval, "_seed_index", _no_index)
             assert [await reads(at) for at in times] == indexed
+            assert (await g.retrieve("WORKS_AT", as_of="2999-01-01")).seeds == []
 
     run(check())
 

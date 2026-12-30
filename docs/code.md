@@ -1065,6 +1065,10 @@ Run `graph.code.index` again after an edit and only what changed is written:
   because a file it uses changed or was deleted, is `updated` too, and the edges
   it no longer states are retired.
 - A new file is `added`.
+- A run that is stopped part way leaves the files before that point indexed, and
+  the next run finishes the rest. SQLite and Kuzu commit each new file as a whole.
+  On a store that commits every statement on its own, the file being written can
+  be stored in part until the next run completes it.
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, ignored, or skipped as
   `too_large`, `binary`, `not_utf8`, or `unparsable`, is
@@ -1078,6 +1082,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   skipped as `source_taken`. The run neither replaces nor retires that source, and
   an earlier index of the file stays as it was. Other files link only to what that
   index holds.
+
+A second index of an unchanged folder with the same options skips parsing and returns
+the recorded result, unless something else wrote to the namespace in between. The
+record is kept per SDK: after a run from the other SDK, the next run parses again.
+The read-only `postgres` store keeps no record, so parsing is never skipped there.
 
 Each file that retired relations adds one `fact_retired_by_source` warning that
 counts them, such as `40 relations were retired: source util/text.py was

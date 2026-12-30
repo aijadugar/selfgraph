@@ -65,6 +65,7 @@ from .models import (
     RetrievalSeed,
     ScoreParts,
     SearchHit,
+    SearchLink,
     SearchPassage,
     SearchResult,
     Subgraph,
@@ -296,6 +297,7 @@ _LINK_REPEAT = 0.5
 _LINK_STEP = 0.8
 _LINK_START = 0.5
 _LINK_TURNS = 2
+_LINK_SCORE = 0.7
 _WHOLE_PERCENT = 30
 _CUT_TOKENS = 80
 _FILLER_WEIGHT = 0.25
@@ -313,6 +315,9 @@ _GREP_MIN_ASCII = 3
 STRATEGIES = ("bfs", "dfs", "ppr")
 _POOL_FACTOR = 4
 _WEAK_RESTART = 1e-6
+_RELATION_SEEDS = 10
+_WRITTEN_TYPE = re.compile(r"[A-Za-z0-9_]+")
+_RELATION_ASKING = frozenset({"where", "whom", "whose"})
 _PPR_DAMPING = 0.5
 _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
@@ -1677,6 +1682,22 @@ async def _seed(
     return scored, tier, tokens
 
 
+def _named_seeds(scored: list[tuple[Entity, float]], tokens: set[str], short: set[str]) -> set[str]:
+    """Pick the seeds whose whole name or alias the query spells.
+
+    @param scored (list[tuple[Entity, float]]): the entities the query matched, with their scores.
+    @param tokens (set[str]): the content tokens from the query.
+    @param short (set[str]): the query's one-character tokens, which name an entity whose whole name equals one.
+    @return (set[str]): the ids of the named seeds.
+    """
+    stems = _stems(tokens)
+    return {
+        e.id
+        for e, _ in scored
+        if _plain(e.name) in short or any(spells(n, stems, _tokens) for n in (e.name, *e.aliases))
+    }
+
+
 def _seed_parts(
     entity: Entity, ranked: Mapping[str, Mapping[str, float]], tokens: set[str], exact: set[str]
 ) -> ScoreParts:
@@ -1721,9 +1742,7 @@ def _type_only_seeds(scored: list[tuple[Entity, float]], found: set[str]) -> set
     return typed if other else set()
 
 
-def _weak_seeds(
-    scored: list[tuple[Entity, float]], tier: str, tokens: set[str], short: set[str], found: set[str]
-) -> set[str]:
+def _weak_seeds(scored: list[tuple[Entity, float]], tier: str, named: set[str], found: set[str]) -> set[str]:
     """Pick the seeds the query does not name that score below the best, when it names another seed, else those
     matched only on their type, when another matches on its name or content (see _type_only_seeds).
 
@@ -1731,19 +1750,12 @@ def _weak_seeds(
 
     @param scored (list[tuple[Entity, float]]): the entities the query matched, with their scores, best first.
     @param tier (str): the seeding tier that ran.
-    @param tokens (set[str]): the content tokens from the query.
-    @param short (set[str]): the query's one-character tokens, which name an entity whose whole name equals one.
+    @param named (set[str]): the ids of the seeds the query names (see _named_seeds).
     @param found (set[str]): the query tokens the entities were matched on.
     @return (set[str]): the weak seed ids.
     """
     if tier == "embeddings":
         return set()
-    stems = _stems(tokens)
-    named = {
-        e.id
-        for e, _ in scored
-        if _plain(e.name) in short or any(spells(n, stems, _tokens) for n in (e.name, *e.aliases))
-    }
     if not named:
         return _type_only_seeds(scored, found)
     return {e.id for e, score in scored if score < scored[0][1] and e.id not in named}
@@ -2525,6 +2537,132 @@ async def _record_seeds(
     return [*scored, *((e, ranked[e.id]) for e in found[: k - len(scored)])], matched
 
 
+def _queried_types(
+    stored: Iterable[str], schema: Schema | None, query: str, stems: set[str], synonyms: bool, partial: bool
+) -> tuple[list[str], set[str]]:
+    """Pick the relation types a query names, by the type, a schema alias, or a schema synonym.
+
+    @param stored (Iterable[str]): the stored relation types.
+    @param schema (Schema | None): the active schema.
+    @param query (str): the query text; a synonym of several words must stand in it side by side.
+    @param stems (set[str]): the query's stems.
+    @param synonyms (bool): also match the schema's synonyms.
+    @param partial (bool): when the query spells no type, take those whose name holds every query stem.
+    @return (tuple[list[str], set[str]]): the matching types, sorted, and the stems of the names that matched. A name
+        of a type with no stored relation gives neither.
+    """
+    forms = {rtype: relation_type_forms(rtype, schema) for rtype in sorted(stored)}
+    held = {n for names in forms.values() for n in names}
+    named: set[str] = set()
+    words: set[str] = set()
+    if synonyms:
+        phrases, said = relation_phrases(schema, _phrase), [_phrase(query)]
+        for form, terms in schema_forms(schema)["relation"].items():
+            if spells(form, stems, _tokens) and _says(form, phrases, said):
+                names = held.intersection(n for term, _ in terms for n in relation_type_forms(term, schema))
+                if names:
+                    named |= names
+                    words |= _stems(_tokens(form))
+    spelled = {n for n in held if spells(n, stems, _tokens)}
+    found = [t for t, names in forms.items() if names & (named | spelled)]
+    if found or not partial:
+        return found, words.union(*(_stems(_tokens(n)) for n in spelled))
+    return [t for t, names in forms.items() if any(stems <= _stems(_tokens(n)) for n in names)], stems
+
+
+async def _stored_relation_types(graph: SelfGraph, ns: str, asked: AsOf | None) -> set[str] | None:
+    """List the relation types a read may find, kept on the graph until the namespace's write token changes.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param asked (AsOf | None): the time the caller asked for, or None for a default read.
+    @return (set[str] | None): the current types, or with asked the types of every relation version, or None for a
+        namespace with no index.
+    """
+    if asked is None:
+        index = await _answer_index(graph, ns)
+        return None if index is None else set((await index[1]())["relation_types"])
+    if await _seed_index(graph, ns) is None:
+        return None
+    token = graph._seed_index[ns][0]
+    held = graph._relation_types.get(ns)
+    if held is None or held[0] != token:
+        held = token, await _ops.relation_types_ever(graph.store, ns)
+        graph._relation_types[ns] = held
+    return held[1]
+
+
+async def _relation_seeds(
+    graph: SelfGraph,
+    ns: str,
+    query: str,
+    tokens: set[str],
+    scored: list[tuple[Entity, float]],
+    k: int,
+    synonyms: bool,
+    as_of: AsOf | None,
+    asked: AsOf | None,
+    valid: list[Preference] | None,
+    follow: frozenset[str] | None = None,
+) -> list[tuple[Entity, float]]:
+    """Seed the entities at both ends of the relations whose type the query names.
+
+    A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation
+    types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about
+    the payments entity, not about every OWNS relation. When its other words match nothing, the query gives seeds only
+    if it writes a type it names as stored, as `What WORKS_AT relationships are recorded?` does. A type with no
+    relation at the time of the read is ignored.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param query (str): the query text.
+    @param tokens (set[str]): the content tokens from the query.
+    @param scored (list[tuple[Entity, float]]): the other seeds; with none, a type matches on part of its name too.
+    @param k (int): the maximum number of seeds, the others included.
+    @param synonyms (bool): also match the schema's synonyms.
+    @param as_of (AsOf | None): the time of the read, a default read's scheduled time included, or None for now.
+    @param asked (AsOf | None): the time the caller asked for, or None for a default read.
+    @param valid (list[Preference] | None): the preference versions valid at asked, or None for a default read.
+    @param follow (frozenset[str] | None): the relation types the walk keeps, the only ones that seed, or None for all.
+    @return (list[tuple[Entity, float]]): up to _RELATION_SEEDS more seeds at score 1.0, taking one relation of each
+        type in turn, in id order.
+    """
+    stems, room = _stems(tokens), min(_RELATION_SEEDS, k - len(scored))
+    if not stems or room <= 0 or getattr(graph.store, "seed_candidates", None) is not None:
+        return []
+    stored = await _stored_relation_types(graph, ns, asked)
+    if stored is None:
+        return []
+    docs = [_entity_doc(entity) for entity, _ in scored]
+    written = set(_WRITTEN_TYPE.findall(query))
+    read: dict[str, list[Relation]] = {}
+    while True:
+        live = [t for t in stored if read.get(t) != []]
+        types, words = _queried_types(live, graph.schema, query, stems, synonyms, not scored)
+        others = {t for t in tokens if stem(t) not in words and t not in _RELATION_ASKING}
+        types = [t for t in types if follow is None or t in follow]
+        if others and (written.isdisjoint(types) or any(_matched(others, folded, _stems(doc)) for folded, doc in docs)):
+            return []
+        unread = [t for t in types[:_RELATION_SEEDS] if t not in read]
+        if not unread:
+            break
+        for rtype in unread:
+            read[rtype] = await _ops.list_relations(
+                graph.store, ns, from_entity=None, type=rtype, to_entity=None, skip=0, limit=_RELATION_SEEDS, at=as_of
+            )
+    listed = [read[t] for t in types[:_RELATION_SEEDS]]
+    have = {e.id for e, _ in scored}
+    turns = [rels[i] for i in range(_RELATION_SEEDS) for rels in listed if i < len(rels)]
+    ids = dict.fromkeys(eid for rel in turns for eid in (rel.from_entity, rel.to_entity) if eid not in have)
+    known: dict[str, Entity] = {}
+    await _load(graph, ns, known, ids)
+    found = [known[eid] for eid in ids if eid in known]
+    if asked is not None:
+        visible = await _visible_at(graph, ns, found, asked, valid or [])
+        found = [e for e in found if e.id in visible]
+    return [(e, 1.0) for e in found[:room]]
+
+
 async def _visible_decisions(
     graph: SelfGraph,
     ns: str,
@@ -2941,7 +3079,7 @@ async def _score_rows(
         bonus = _sum(next_to) if next_to else 0.0
         scores[no] = round(score + bonus, _SCORE_DIGITS) if next_to else score
         if parts is not None:
-            parts[no] = ScoreParts(words=score, substring=0.0, phrase=bonus)
+            parts[no] = ScoreParts(words=score, substring=0.0, phrase=bonus, link=0.0)
     return scores
 
 
@@ -3014,14 +3152,14 @@ def _best_sections(index: PassageIndex, scores: dict[int, float], k: int, by: Li
     return [no for _, _, no in heapq.nsmallest(k, best.values())]
 
 
-async def _linked_rows(
+async def _links(
     source: PassageSource,
     ns: str,
     index: PassageIndex,
-    names: dict[int, list[frozenset[str]]],
+    names: dict[int, dict[frozenset[str], str]],
     terms: set[str],
     scored: tuple[dict[int, float], dict[str, float], float],
-) -> list[int]:
+) -> list[tuple[float, int, int, str]]:
     """Follow the names in the best passages to the other passages that hold them.
 
     A name counts when at least two and at most _LINK_SHARED chunks hold all of its stems, and counts more the fewer
@@ -3031,10 +3169,11 @@ async def _linked_rows(
     @param source (PassageSource): what the index was read from.
     @param ns (str): the namespace.
     @param index (PassageIndex): the namespace's chunks and the query stems each holds.
-    @param names (dict[int, list[frozenset[str]]]): the chunks to start from and the stems of each name in them.
+    @param names (dict[int, dict[frozenset[str], str]]): the chunks to start from and the names in them by their stems.
     @param terms (set[str]): the query stems.
     @param scored (tuple[dict[int, float], dict[str, float], float]): what _indexed_scores returned for the index.
-    @return (list[int]): the chunks of the best links, each start before what it leads to.
+    @return (list[tuple[float, int, int, str]]): the best links, best first: the value, the chunk it starts from, the
+        one it leads to, and the rarest name both hold.
     """
     rows, held = index
     scores, idf, avgdl = scored
@@ -3045,26 +3184,28 @@ async def _linked_rows(
         zip(distinct, await source.passage_holders(ns, [sorted(name) for name in distinct], _LINK_SHARED), strict=True)
     )
     best = max(scores.values(), default=0.0) or 1.0
-    links: list[tuple[float, int, int]] = []
+    links: list[tuple[float, int, int, str]] = []
     for start, found in names.items():
         covered = {word for word, chunks in held.items() if start in chunks}
         rest = {t: weight * (_LINK_REPEAT if t in covered else 1) for t, weight in idf.items()}
         shared: dict[int, float] = {}
-        for name in found:
+        rarest: dict[int, tuple[float, str]] = {}
+        for name, text in found.items():
             both = holding[name] & rows.keys()
             if 2 <= len(both) <= _LINK_SHARED:
                 rarity = _score_log(1 + len(rows) / len(both)) / _score_log(1 + len(rows) / 2)
                 for other in both - {start}:
                     had = shared.get(other, 0.0)
                     shared[other] = max(had, rarity) + 0.15 * min(had, rarity)
+                    if other not in rarest or rarity > rarest[other][0]:
+                        rarest[other] = rarity, text
         for other, weight in shared.items():
             counts = {word: n for word, (_, n) in _words_in(held, other).items()}
             own = _bm25_counts(terms, rest, (rows[other].length, counts), avgdl, _PASSAGE_BM25) / best
-            links.append(
-                (_LINK_START * scores.get(start, 0.0) / best + _LINK_STEP * (own + _LINK_WEIGHT * weight), start, other)
-            )
-    links.sort(key=lambda link: (-round(link[0], _SCORE_DIGITS), rows[link[1]].id, rows[link[2]].id))
-    return list(dict.fromkeys(no for _, start, other in links[:_LINK_PATHS] for no in (start, other)))
+            value = _LINK_START * scores.get(start, 0.0) / best + _LINK_STEP * (own + _LINK_WEIGHT * weight)
+            links.append((round(value, _SCORE_DIGITS), start, other, rarest[other][1]))
+    links.sort(key=lambda link: (-link[0], rows[link[1]].id, rows[link[2]].id))
+    return links[:_LINK_PATHS]
 
 
 async def _choose_passages(
@@ -3117,8 +3258,9 @@ async def _choose_passages(
     order = _best_sections(index, scored[0], _PASSAGE_POOL, "body")
     starts = order[:_LINK_FROM]
     chunks.update(await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [rows[no].id for no in starts]))
-    names = {no: _name_stems(chunks[rows[no].id].get("text") or "", terms) for no in starts if rows[no].id in chunks}
-    linked = await _linked_rows(source, ns, index, names, terms, scored)
+    names = {no: _names_in(chunks[rows[no].id].get("text") or "", terms) for no in starts if rows[no].id in chunks}
+    links = await _links(source, ns, index, names, terms, scored)
+    linked = list(dict.fromkeys(no for _, start, other, _ in links for no in (start, other)))
     kept = {rows[no].body: no for no in order[:_LINK_KEEP]}
     for i in range(max(len(linked), len(order))):
         for no in (*linked[_LINK_TURNS * i : _LINK_TURNS * (i + 1)], *order[i : i + 1]):
@@ -3254,17 +3396,65 @@ def _cut_passage(chunk: Mapping[str, Any], weights: Mapping[str, float]) -> tupl
     return _quoted(section, run.strip()), start, start + len(run.strip())
 
 
-def _name_stems(text: str, terms: set[str]) -> list[frozenset[str]]:
-    """List the stems of each name in a passage that says more than the query.
+def _names_in(text: str, terms: set[str]) -> dict[frozenset[str], str]:
+    """List the names in a passage that say more than the query.
 
     @param text (str): the passage.
     @param terms (set[str]): the query stems.
-    @return (list[frozenset[str]]): the first _LINK_NAMES names' stems, in text order.
+    @return (dict[frozenset[str], str]): the first _LINK_NAMES names by their stems, in text order, each as the
+        passage first writes it.
     """
     from .extraction.basic import capitalized_names
 
-    names = dict.fromkeys(frozenset(_stems(_tokens(name))) for name in capitalized_names(text))
-    return [name for name in names if not name <= terms][:_LINK_NAMES]
+    names: dict[frozenset[str], str] = {}
+    for name in capitalized_names(text):
+        names.setdefault(frozenset(_stems(_tokens(name))), name)
+    return dict(islice(((stems, name) for stems, name in names.items() if not stems <= terms), _LINK_NAMES))
+
+
+async def _raise_linked(
+    graph: SelfGraph,
+    ns: str,
+    source: PassageSource,
+    index: PassageIndex,
+    search: tuple[set[str], Sequence[tuple[str, str]], list[int]],
+    scored: tuple[dict[int, float], dict[str, float], float],
+    parts: dict[int, ScoreParts],
+) -> dict[int, SearchLink]:
+    """Raise the score of the passages a name links to the best ones, never lowering any.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param source (PassageSource): what the index was read from.
+    @param index (PassageIndex): the chunks and the query stems each holds.
+    @param search (tuple[set[str], Sequence[tuple[str, str]], list[int]]): the query's stems, its adjacent stem pairs,
+        and the best chunks, best first.
+    @param scored (tuple[dict[int, float], dict[str, float], float]): what _indexed_scores returned; the scores of the
+        linked chunks are added and raised here.
+    @param parts (dict[int, ScoreParts]): the parts of each score, updated with them.
+    @return (dict[int, SearchLink]): the link behind each raised score, by chunk number.
+    """
+    rows, (terms, pairs, starts), scores = index[0], search, scored[0]
+    chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [rows[no].id for no in starts])
+    names = {no: _names_in(chunks[rows[no].id].get("text") or "", terms) for no in starts if rows[no].id in chunks}
+    best = scores[starts[0]]
+    found = await _links(source, ns, index, names, terms, scored)
+    links = [link for link in found if rows[link[1]].body != rows[link[2]].body]
+    twins = _corpus(rows, lambda row: row.identity).twins
+    fresh = [group for group in _groups([link[2] for link in links], twins) if scores.keys().isdisjoint(group)]
+    plain = await _score_rows(source, index, terms, pairs, scored[1:], [no for group in fresh for no in group], parts)
+    for group in fresh:
+        for no in [no for no in group if no in plain] or group:
+            scores[no] = plain.get(no, 0.0)
+            parts.setdefault(no, ScoreParts(words=0.0, substring=0.0, phrase=0.0, link=0.0))
+    shown = {rows[no].body: no for no in _best_rows(index, scores, len(scores))}
+    via: dict[int, SearchLink] = {}
+    for value, start, other, name in links:
+        no, score = shown[rows[other].body], round(_LINK_SCORE * best * value, _SCORE_DIGITS)
+        if score > scores[no]:
+            parts[no] = parts[no].model_copy(update={"link": round(score - scores[no], _SCORE_DIGITS)})
+            scores[no], via[no] = score, SearchLink(id=rows[start].id, name=name)
+    return via
 
 
 async def _spread_sources(
@@ -3303,6 +3493,7 @@ async def _indexed_hits(
     k: int,
     pairs: Sequence[tuple[str, str]],
     explain: bool,
+    linked: PassageSource | None = None,
 ) -> list[SearchHit]:
     """Rank the namespace's passages through a passage index, as _passage_hits does by reading every chunk.
 
@@ -3312,14 +3503,22 @@ async def _indexed_hits(
     @param query_tokens (set[str]): the query tokens.
     @param k (int): the most passages to keep.
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
-    @param explain (bool): give each hit the BM25 and phrase parts of its score.
+    @param explain (bool): give each hit the parts of its score.
+    @param linked (PassageSource | None): what the index was read from, to raise the passages that names link to the
+        best ones, or None to rank by the query alone.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     rows, held = index
     parts: dict[int, ScoreParts] = {}
-    source = cast(PassageSource, graph.store)
-    scores, _, _ = await _indexed_scores(source, index, _stems(query_tokens), pairs, lambda row: row.identity, parts, k)
+    source, terms = linked or cast(PassageSource, graph.store), _stems(query_tokens)
+    wanted = k if linked is None else max(k, _LINK_KEEP)
+    scored = await _indexed_scores(source, index, terms, pairs, lambda row: row.identity, parts, wanted)
+    scores, via = scored[0], {}
     top = _best_rows(index, scores, k)
+    if linked is not None and top:
+        starts = _best_rows(index, scores, _LINK_KEEP)
+        via = await _raise_linked(graph, ns, source, index, (terms, pairs, starts), scored, parts)
+        top = _best_rows(index, scores, k)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [rows[no].id for no in top])
     versions = await _ops._nodes_by_id(
         graph.store, ns, L_SOURCE_VERSION, list(dict.fromkeys(rows[no].version for no in top))
@@ -3336,7 +3535,9 @@ async def _indexed_hits(
             text=chunk["text"].strip(),
         )
         matched = _matched(query_tokens, "", _words_in(held, no))
-        hit = SearchHit(kind="passage", id=rows[no].id, score=scores[no], matched=matched, passage=passage)
+        hit = SearchHit(
+            kind="passage", id=rows[no].id, score=scores[no], matched=matched, passage=passage, via=via.get(no)
+        )
         hit.parts = parts[no] if explain else None
         hits.append(hit)
     return hits
@@ -4240,7 +4441,9 @@ async def retrieve(
     summary, or rationale holds a query stem seed the entities they name, and those decisions are collected (see
     _record_seeds). When the query names a seed, the other matched entities that score below the best are weak; when
     it names none, those matched only on their type are, if another matches on its name or content. The walk and the
-    context take them last (see _weak_seeds).
+    context take them last (see _weak_seeds). When it names no entity, the ends of relations whose type it names, and
+    relation_types allows, fill free seed places, up to _RELATION_SEEDS (see _relation_seeds). Beside any other seed
+    they are weak and do not break ties between equally close relations.
     With entity_ids, those entities are the seeds at score 1.0, all of them whatever k is.
 
     Entities with at least HUB_DEGREE relations reached by the walk are listed in hubs, and a context line through
@@ -4298,6 +4501,7 @@ async def retrieve(
     valid = None if asked is None else await _ops.preferences_as_of(graph.store, ns, asked)
     matched: list[DecisionTrace] = []
     weak: set[str] = set()
+    first: list[str] = []
     ranked: dict[str, dict[str, float]] = {}
     seed_tokens: set[str] = set()
     held_words: set[str] = set()
@@ -4314,9 +4518,19 @@ async def retrieve(
             graph, ns, query, k, seeds, asked, valid, ranked=ranked, lead=True
         )
         held_words = {e.id for e, _ in seeds_scored}
-        weak = _weak_seeds(seeds_scored, seed_tier, query_tokens, _short_tokens(query), seed_tokens)
+        named = _named_seeds(seeds_scored, query_tokens, _short_tokens(query))
+        weak = _weak_seeds(seeds_scored, seed_tier, named, seed_tokens)
         seeds_scored, matched = await _record_seeds(graph, ns, query_tokens, seeds_scored, k, as_of, asked, valid)
+        if not named:
+            ends = await _relation_seeds(
+                graph, ns, query, query_tokens, seeds_scored, k, seeds != "bm25", as_of, asked, valid, relation_types
+            )
+            if seeds_scored:
+                weak = weak.union(e.id for e, _ in ends)
+                first = [e.id for e, _ in seeds_scored]
+            seeds_scored = [*seeds_scored, *ends]
     seed_ids = [e.id for e, _ in seeds_scored]
+    first = first or seed_ids
     known = {e.id: e for e, _ in seeds_scored}
 
     walk = "dfs" if strategy == "dfs" else "bfs"
@@ -4440,7 +4654,7 @@ async def retrieve(
         marked,
         numbered,
         order,
-        sorted(seed_ids, key=weak.__contains__) if seed_ids and seed_ids[0] in weak else seed_ids,
+        sorted(first, key=weak.__contains__) if first and first[0] in weak else first,
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
         terms,
@@ -4573,6 +4787,7 @@ async def _passage_hits(
     pairs: Sequence[tuple[str, str]] = (),
     explain: bool = False,
     sources: Collection[str] | None = None,
+    link: bool = False,
 ) -> list[SearchHit]:
     """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
 
@@ -4586,9 +4801,21 @@ async def _passage_hits(
     @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
     @param explain (bool): give each hit the BM25 and phrase parts of its score.
     @param sources (Collection[str] | None): read only the versions of these sources, or None for all.
+    @param link (bool): raise the passages that names link to the best ones.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
+    if link:
+
+        async def linked() -> list[SearchHit]:
+            """Read the passages and rank them with their links.
+
+            @return (list[SearchHit]): the best k passage hits.
+            """
+            source, index = await _passage_source(graph, ns, terms, as_of, sources)
+            return await _indexed_hits(graph, ns, index, query_tokens, k, pairs, explain, source)
+
+        return await _look_again(linked)
     lone = _lone_terms(terms)
 
     async def indexed() -> list[SearchHit] | None:
@@ -4621,7 +4848,7 @@ async def _passage_hits(
     hits = []
     for cid, p, doc in found.values():
         score, words, phrase = _passage_score(terms, pairs, idf, doc, avgdl)
-        parts = ScoreParts(words=words, substring=0.0, phrase=phrase) if explain else None
+        parts = ScoreParts(words=words, substring=0.0, phrase=phrase, link=0.0) if explain else None
         hits.append(
             SearchHit(
                 kind="passage", id=cid, score=score, matched=_matched(query_tokens, "", doc[1]), passage=p, parts=parts
@@ -4675,7 +4902,10 @@ async def search(
     if "passage" in kinds:
         words = _search_tokens(_code_words(query))
         pairs = _query_pairs(query, _stems(words))
-        hits += await _passage_hits(graph, ns, words, k, as_of, pairs=pairs, explain=explain, sources=source_ids)
+        alone = "entity" not in kinds
+        hits += await _passage_hits(
+            graph, ns, words, k, as_of, pairs=pairs, explain=explain, sources=source_ids, link=alone
+        )
     if rerank != "off" and hits:
         texts = [_entity_text(h.entity) if h.entity else h.passage.text for h in hits]
         scores = await _rerank_scores(graph, rerank, query, texts)

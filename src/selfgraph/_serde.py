@@ -168,7 +168,7 @@ def aware(dt: datetime) -> datetime:
 def to_iso(dt: datetime | None) -> str | None:
     if dt is None:
         return None
-    return aware(dt).astimezone(timezone.utc).isoformat()
+    return (dt if dt.tzinfo is timezone.utc else aware(dt).astimezone(timezone.utc)).isoformat()
 
 
 def json_iso(dt: datetime | None) -> str | None:
@@ -252,9 +252,14 @@ def from_iso(value: object) -> datetime | None:
     return _cached_iso(value) if isinstance(value, str) and len(value) <= 40 else _parse_iso(cast(str, value))
 
 
+_encode = json.JSONEncoder(sort_keys=True, allow_nan=False).encode
+
+
 def _dumps(value: object) -> str:
+    if type(value) is dict and not value:
+        return "{}"
     try:
-        return json.dumps(value, sort_keys=True, allow_nan=False)
+        return _encode(value)
     except ValueError as exc:
         raise ValidationError(f"value is not JSON-serializable: {str(exc).partition(': ')[0]}") from exc
     except (TypeError, RecursionError) as exc:
@@ -323,7 +328,7 @@ def _stored_json(props: Mapping[str, Any], key: str, fallback: _T, expect: type 
 
 
 def encode_evidence_props(*, ns: str, id: str, target_id: str, evidence: Evidence) -> dict[str, Any]:
-    return {"id": id, "ns": ns, "target_id": target_id, **evidence.model_dump()}
+    return {"id": id, "ns": ns, "target_id": target_id, **evidence.__dict__}
 
 
 def _stored_decode(fn):

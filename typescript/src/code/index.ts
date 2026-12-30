@@ -1,6 +1,6 @@
 import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
-import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId } from "../ids.js";
+import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId, textDigest } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { activeGenTrack } from "../internal/execution.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
@@ -498,17 +498,19 @@ export class Code {
    * Mask a commit or pull request text with the graph's redactor, as insert.text does.
    *
    * @param text (string): the text.
-   * @return ([string, number, number]): the masked text, the secrets masked, and the private blocks masked.
+   * @return ([string, number, number, number | null]): the masked text, the secrets masked, the private blocks masked, and the percent of the text those hide, or null without any.
    */
-  private masked(text: string): [string, number, number] {
-    return this.redact === null ? [text, 0, 0] : this.redact.mask(text);
+  private masked(text: string): [string, number, number, number | null] {
+    if (this.redact === null) return [text, 0, 0, null];
+    const [out, secrets, hidden] = this.redact.mask(text);
+    return [out, secrets, hidden, hidden ? this.redact.privatePercent(text) : null];
   }
 
   /**
    * Write a commit or pull request source unless its text and digested facts are unchanged.
    *
    * @param sourceId (string): the source id; a pull request replaces its source, a commit only adds to it.
-   * @param masked ([string, number, number]): the source text, masked when the graph redacts, with the secrets and private blocks masked.
+   * @param masked ([string, number, number, number | null]): the source text, masked when the graph redacts, with the secrets and private blocks masked and the percent of the text the blocks hide.
    * @param facts (CommitFacts): the facts, whose first entity carries their digest.
    * @param metadata (JsonObject): the source metadata.
    * @param eventTime (string | null): the ISO 8601 event time, or null.
@@ -518,14 +520,15 @@ export class Code {
    */
   private async source(
     sourceId: string,
-    masked: [string, number, number],
+    masked: [string, number, number, number | null],
     facts: CommitFacts,
     metadata: JsonObject,
     eventTime: string | null,
     state: SourceState,
     warnings: InsertWarning[],
   ): Promise<SyncedSource> {
-    let [text, secrets, hidden] = masked;
+    const [text, , , percent] = masked;
+    let [, secrets, hidden] = masked;
     const current = state[1].get(sourceId) ?? [];
     const stored = state[0].get(canonicalEntityId(sourceId));
     const version = sourceVersionId(sourceId, contentHash(utf8(text)));
@@ -566,7 +569,7 @@ export class Code {
         media_type: "text/plain",
         metadata,
         default_event_time: parseTime(eventTime, "event_time"),
-        warnings: [...(extracted?.[1] ?? []), ...redactedWarning(secrets, hidden)],
+        warnings: [...(extracted?.[1] ?? []), ...redactedWarning(secrets, hidden, percent)],
         replace_source: replace,
         restated: replace,
         held_facts: extracted?.[2] ?? [],
@@ -817,7 +820,7 @@ export class Code {
     for (const [model, fact] of facts) {
       const source = model.source;
       const path = source.source_id;
-      const version = sourceVersionId(path, contentHash(utf8(source.text)));
+      const version = sourceVersionId(path, textDigest(source.text));
       const current = versions.get(path) ?? [];
       const counts = { entities: fact.entities.length, relations: fact.relations.length };
       const props = stored.get(model.id);

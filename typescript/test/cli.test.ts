@@ -13,6 +13,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -649,6 +650,65 @@ describe("built CLI against Kuzu", () => {
     expect(result.err).toContain("field: directory");
     expect(readFileSync(outside, "utf8")).toBe("precious");
     expect(existsSync(join(base, "missing.md"))).toBe(false);
+  });
+
+  it("follows a link that goes up from another link as the file system does when it exports", () => {
+    const ns = ["--namespace", "cli_export_up"];
+    seed(ns, "Ann");
+    for (const planted of ["existing", "dangling", "stale"]) {
+      const outer = join(dir, `up-${planted}`);
+      const vault = join(outer, "vault");
+      for (const folder of [join(outer, "sub"), join(outer, "notes"), join(vault, "notes")])
+        mkdirSync(folder, { recursive: true });
+      symlinkSync(join(outer, "sub"), join(vault, "mid"), "dir");
+      if (planted !== "dangling") writeFileSync(join(outer, "notes/Ann.md"), "precious");
+      if (planted === "stale") {
+        symlinkSync("mid/../notes", join(vault, "link"), "dir");
+        const notes = { "link/Ann.md": sha256("precious") };
+        writeFileSync(join(vault, ".selfgraph-export.json"), JSON.stringify({ notes }));
+      } else symlinkSync("mid/../notes/Ann.md", join(vault, "Ann.md"));
+
+      const result = cli([...kuzu, ...ns, "export", "obsidian", vault, "--force"]);
+
+      expect([planted, result.code]).toEqual([planted, planted === "stale" ? 0 : 2]);
+      if (planted === "dangling") expect(existsSync(join(outer, "notes/Ann.md"))).toBe(false);
+      else expect(readFileSync(join(outer, "notes/Ann.md"), "utf8")).toBe("precious");
+    }
+
+    const outer = join(dir, "unmade-export");
+    const vault = join(outer, "vault");
+    mkdirSync(vault, { recursive: true });
+    writeFileSync(join(outer, "victim"), "precious");
+    symlinkSync(join(outer, "victim"), join(vault, "trap"));
+    for (const [path, target] of [
+      [".selfgraph-export.json", "decisions/../trap"],
+      ["Ann.md", "decisions/new/../../trap"],
+    ] as const) {
+      symlinkSync(target, join(vault, path));
+      const result = cli([...kuzu, ...ns, "export", "obsidian", vault, "--force"]);
+      expect([path, result.code]).toEqual([path, 2]);
+      expect(result.err).toContain(`${pyRepr(path)} resolves outside it`);
+      expect(readFileSync(join(outer, "victim"), "utf8")).toBe("precious");
+      rmSync(join(vault, path));
+    }
+    symlinkSync("Ann.md", join(vault, "Ann.md"));
+    expect(cli([...kuzu, ...ns, "export", "obsidian", vault, "--force"]).code).not.toBe(0);
+  });
+
+  it("writes, cleans, and records an export in the folder that a link followed by .. leads to", () => {
+    const ns = ["--namespace", "cli_export_alias"];
+    seed(ns, "Ann");
+    const outer = join(dir, "alias-export");
+    mkdirSync(join(outer, "real/sub"), { recursive: true });
+    mkdirSync(join(outer, "here"));
+    symlinkSync(join(outer, "real/sub"), join(outer, "here/alias"), "dir");
+    const vault = `${join(outer, "here/alias")}/../vault`;
+
+    expect(cli([...kuzu, ...ns, "export", "obsidian", vault]).out).toMatchObject({ directory: vault, notes: 1 });
+    expect(readdirSync(join(outer, "real/vault")).sort()).toEqual([".selfgraph-export.json", "Ann.md"]);
+    const empty = ["--namespace", "cli_export_alias_empty"];
+    expect(cli([...kuzu, ...empty, "export", "obsidian", vault, "--force"]).out).toMatchObject({ removed: 1 });
+    expect(existsSync(join(outer, "here/vault"))).toBe(false);
   });
 
   it("keeps proto and nested source metadata keys in diff JSON", async () => {

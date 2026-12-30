@@ -150,6 +150,8 @@ export function mask(value: unknown): unknown {
           return [k, "<ts>"];
         if (Object.hasOwn(MASKED, k)) return [k, MASKED[k]];
         if (k === "evidence_json" && typeof v === "string") return [k, mask(v)];
+        if (k === "values_json" && typeof v === "string")
+          return [k, mask(v.replace(/, "\d{4}-\d\d-\d\dT[^"]*"(?=[,\]])/g, ', "<ts>"'))];
         if (k === "history_json" && typeof v === "string") return [k, mask(JSON.parse(v))];
         return [mask(k) as string, mask(v)];
       }),

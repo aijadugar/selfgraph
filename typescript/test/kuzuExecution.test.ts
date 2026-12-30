@@ -17,7 +17,7 @@ it("adjacent writes share execution", async () => {
       { source_id: "source" },
     );
     expect(result.entities.map((entity) => entity.id)).toEqual(["t:c", "t:a", "t:b"]);
-    expect(execute.mock.calls.filter(([query]) => query.includes("MERGE "))).toHaveLength(7);
+    expect(execute.mock.calls.filter(([query]) => query.includes("MERGE "))).toHaveLength(6);
     expect((await graph.entities.get("t:a"))!.source_count).toBe(1);
     const rows = await store.matchNodes("default", "Entity", {
       any_of: { id: ["t:c", "t:a", "t:a", "t:b"] },

@@ -207,11 +207,14 @@ await forEachStore("seed index", (spec) => {
     expect((await g.search("ann")).hits.map((h) => h.id)).toEqual(["person:ann", "person:ann-card"]);
     const indexed = await timed();
     expect(scans).toHaveLength(1);
+    const typed = async () => (await g.retrieve("WORKS_AT", { as_of: "2999-01-01" })).seeds.map((s) => s.id);
+    expect(await typed()).toEqual(["person:ann-card", "company:acme"]);
     const access = (g as unknown as { graph: Access }).graph;
-    const index = access.seedIndex;
-    access.seedIndex = null;
+    const index = access.seedIndex as Map<string, [string, unknown]>;
+    access.seedIndex = new Map([[g.namespace, [index.get(g.namespace)![0], null]]]);
     try {
       expect(await timed()).toEqual(indexed);
+      expect(await typed()).toEqual([]);
     } finally {
       access.seedIndex = index;
     }

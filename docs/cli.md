@@ -146,7 +146,7 @@ Text mode summarizes these results, the same way in both CLIs:
 
 | Result | Text |
 |--------|------|
-| `search` | One line per hit: kind, id (the source id for a passage), score to three decimals, and matched terms; then `N hits` and any `reason`. |
+| `search` | One line per hit: kind, id (the source id for a passage), score to three decimals, and matched terms, or `via NAME` for a passage that holds none; then `N hits` and any `reason`. |
 | `upsert` and `insert` | `source ID (VERSION)`, then counts of the entities and relations it created, updated, or left unchanged, preferences and decisions when there are any, and `retired: N relations` when the source lost some. |
 | `sync` and `code commits` | One line per changed source, such as `added notes.md (2 added, 0 kept, 0 retired)`, then a total such as `3 sources: 1 added, 2 unchanged`. |
 | `code index` | One line per changed file, then a total with the file statuses, skipped files by reason, entities, and relations. |

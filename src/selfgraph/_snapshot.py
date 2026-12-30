@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import json
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from functools import partial
 from hashlib import sha256
-from json import dumps
+from math import isfinite
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -18,11 +19,15 @@ from ._serde import (
     L_ENTITY,
     L_ENTITY_KEY,
     L_EVIDENCE,
+    L_MERGE,
+    L_MERGE_ENTRY,
     L_PROFILE,
+    L_SCHEDULE,
     L_SCHEMA,
     L_SOURCE,
     L_SOURCE_COUNT,
     L_SOURCE_VERSION,
+    L_STEP,
     L_TOMBSTONE,
     L_TRACE,
     L_WRITE_GENERATION,
@@ -35,6 +40,7 @@ from ._serde import (
     decode_tombstone,
     decode_trace,
     encode_evidence_props,
+    from_iso,
     preference_stance_of,
 )
 from .errors import StoreError, ValidationError
@@ -44,6 +50,7 @@ from .protocols import GraphPrimitives
 from .schema import Schema, as_schema
 
 SNAPSHOT_VERSION = 1
+_MAX_COUNT = 1_000_000
 _DERIVED_LABELS = (L_WRITE_GENERATION, L_SOURCE_COUNT, L_CODE_INDEX)
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_ENTITY_KEY, *_DERIVED_LABELS))
 
@@ -64,6 +71,97 @@ _NODE_DECODERS = {
     L_SOURCE_VERSION: decode_source_version,
     L_TOMBSTONE: decode_tombstone,
     L_TRACE: partial(decode_trace, steps=[]),
+}
+_FIELD_CHECKS: dict[str, tuple[str, Callable[[Any], object]]] = {
+    field: (holds, check)
+    for holds, check, fields in (
+        (
+            "a string",
+            lambda value: isinstance(value, str),
+            "type name text section title summary rationale status key kind cause reason note actor quote alignment "
+            "media_type source_id source_version chunk_id target_id merge_id merge_to retype_to survivor_id "
+            "absorbed_id relation_id subject_entity about_entity actor_entity outcome_entity from_entity to_entity "
+            "replaced_by invalidated_by certified_by sync_folder sync_path",
+        ),
+        ("a whole number", int, "index DecisionStep.order seq revision"),
+        ("a whole number", lambda value: int("0" if value == "" else value), "source_count"),
+        (
+            f"a whole number up to {_MAX_COUNT}",
+            lambda value: int("0" if value == "" else value) <= _MAX_COUNT,
+            "source_entries rewrite_entries",
+        ),
+        (f"a whole number up to {_MAX_COUNT}", lambda value: int(value) <= _MAX_COUNT, "month"),
+        (
+            "a whole number",
+            lambda value: _is_number(value) and value % 1 == 0,
+            "start_offset end_offset",
+        ),
+        ("a finite number", lambda value: isfinite(float(value)), "relevance strength"),
+        ("a number", lambda value: _is_number(value), "confidence"),
+        ("a number", lambda value: float("0" if value == "" else value), "EntityMerge.confidence"),
+        (
+            "a list of numbers",
+            lambda value: isinstance(value, list) and [float(x) for x in value if x is not None],
+            "vector",
+        ),
+        ("a list of strings", lambda value: isinstance(value, list) and _all_strings(value), "aliases via"),
+        (
+            "an ISO 8601 date or time",
+            from_iso,
+            "created_at updated_at deleted_at event_time invalidated_at invalidated_known_at relevance_at certified_at "
+            "replaced_at reverted_at direct_at ended_at sourced_from",
+        ),
+        (
+            "a JSON object",
+            lambda value: _json_of(value, dict),
+            "properties_json metadata_json absorbed_json values_json source_aliases_json",
+        ),
+        (
+            "the text of a JSON object",
+            lambda value: isinstance(value, str) and _json_of(value, dict),
+            "applied_json undo_json",
+        ),
+        (
+            "a JSON array",
+            lambda value: _json_of(value, list),
+            "status_history_json certifications_json corrections_json",
+        ),
+        (
+            "a JSON array of objects",
+            lambda value: all(isinstance(item, dict) for item in _json_of(value, list)),
+            "versions_json replacements_json",
+        ),
+        ("the text of a JSON array", lambda value: isinstance(value, str) and _json_of(value, list), "history_json"),
+        (
+            "a JSON object of strings",
+            lambda value: _all_strings(_json_of(value, dict).values()),
+            "external_ids_json ids",
+        ),
+        (
+            "a JSON array of strings",
+            lambda value: _all_strings(_json_of(value, list)),
+            "alternative_entities_json matched_json added_aliases_json replaced_aliases_json added_external_ids_json "
+            "added_properties_json",
+        ),
+        ("'source' or 'rewrite'", lambda value: value in ("source", "rewrite"), "EntityMergeEntry.kind"),
+        ("a JSON string", lambda value: isinstance(_json_of(value), str), "source.value_json"),
+        (
+            "a JSON object with a kind and an id",
+            lambda value: _is_rewrite(_json_of(value, dict)),
+            "rewrite.value_json",
+        ),
+    )
+    for field in fields.split()
+}
+_REQUIRED_FIELDS = {
+    L_CHUNK: ("index", "text"),
+    L_EVIDENCE: ("target_id",),
+    L_MERGE: ("survivor_id", "absorbed_id", "created_at"),
+    L_MERGE_ENTRY: ("merge_id", "kind", "seq", "value_json"),
+    L_PROFILE: ("subject_entity", "created_at"),
+    L_SCHEDULE: ("ids",),
+    L_SOURCE: ("source_id",),
+    L_STEP: ("order", "relation_id", "from_entity", "to_entity"),
 }
 _DROP_COUNTS = {
     "entities": L_ENTITY,
@@ -209,6 +307,94 @@ def _valid_row(row: object) -> bool:
     )
 
 
+def _is_number(value: object) -> bool:
+    """Whether a stored value is a number.
+
+    @param value (object): the value.
+    @return (bool): True for an int or float, False for a bool.
+    """
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _is_rewrite(held: dict[str, Any]) -> bool:
+    """Whether a decoded merge entry names the record the merge rewrote.
+
+    @param held (dict[str, Any]): the decoded value.
+    @return (bool): True when it has the kind and id a MergeRewrite needs.
+    """
+    return held.get("kind") in ("relation", "preference", "decision") and isinstance(held.get("id"), str)
+
+
+def _all_strings(items: Iterable[object]) -> bool:
+    """Whether every item is a string.
+
+    @param items (Iterable[object]): the items.
+    @return (bool): True when each one is.
+    """
+    return all(isinstance(item, str) for item in items)
+
+
+def _json_of(value: object, shape: type | None = None) -> Any:
+    """Decode a stored *_json value as a read does.
+
+    @param value (object): the JSON text, or the object or list it stands for.
+    @param shape (type | None): dict, list, or None for any JSON value.
+    @return (Any): the decoded value; raises StoreError when it is not JSON of that shape.
+    """
+    return _stored_json({"value": value}, "value", None, shape)
+
+
+def _row_name(row: dict) -> str:
+    """Name a node or edge row in an error message.
+
+    @param row (dict): a node or edge row.
+    @return (str): its label or type, and its id.
+    """
+    what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
+    return f"{what} {row['props'].get('id')!r}"
+
+
+def _field_check(label: str, props: dict, field: str) -> tuple[str, Callable[[Any], object]] | None:
+    """Find the check of a stored field, which can mean another thing on another label or kind of merge entry.
+
+    @param label (str): the node label, or "" for an edge.
+    @param props (dict): the stored properties.
+    @param field (str): the field.
+    @return (tuple[str, Callable[[Any], object]] | None): what the field holds and its check, or None when any value
+        reads.
+    """
+    if label == L_SCHEDULE and _ops._SCHEDULE_MONTH.fullmatch(field):
+        field = "month"
+    scope = props.get("kind") if label == L_MERGE_ENTRY and field == "value_json" else label
+    return _FIELD_CHECKS.get(f"{scope}.{field}") or _FIELD_CHECKS.get(field)
+
+
+def _check_fields(i: int, row: dict) -> None:
+    """Check that each stored field of a node or edge row is one that reads take, which a store does not check.
+
+    @param i (int): the row's index in the snapshot.
+    @param row (dict): a node or edge row.
+    @return (None): raises ValidationError naming the row and the field.
+    """
+    props, label = row["props"], row.get("label", "")
+    required = _REQUIRED_FIELDS.get(label, ())
+    for field in (*required, *props):
+        value = props.get(field)
+        found = _field_check(label, props, field)
+        if found is None or (value is None and field not in required):
+            continue
+        holds, check = found
+        try:
+            fits = value is not None and check(value) is not False
+        except (StoreError, TypeError, ValueError, OverflowError):
+            fits = False
+        if not fits:
+            raise ValidationError(
+                f"snapshot row {i} holds {_row_name(row)} whose {field} is not {holds}; nothing was written",
+                field="snapshot",
+            )
+
+
 def _row_decoder(row: dict) -> Callable[[dict], Any] | None:
     """The decoder a read applies to a node or edge row, or None for a row no typed read decodes.
 
@@ -237,10 +423,8 @@ def _check_decodes(i: int, row: dict) -> None:
         if decode is not None:
             decode(row)
     except (StoreError, ValidationError):
-        what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
         raise ValidationError(
-            f"snapshot row {i} holds a malformed {what} {row['props'].get('id')!r} that reads would reject; "
-            "nothing was written",
+            f"snapshot row {i} holds a malformed {_row_name(row)} that reads would reject; nothing was written",
             field="snapshot",
         ) from None
 
@@ -318,6 +502,7 @@ def check_snapshot(rows: object) -> list[dict[str, Any]]:
                     "is not a node row in the snapshot",
                     field="snapshot",
                 )
+        _check_fields(i, row)
         _check_decodes(i, row)
     return list(rows[1:-1])
 
@@ -348,7 +533,7 @@ async def holds_rows(runner: GraphPrimitives, ns: str) -> bool:
 def _fingerprint(*parts: object) -> bytes:
     """Ignore top-level null properties, which native Cypher removes on write."""
     props = {key: value for key, value in cast(Mapping[str, object], parts[-1]).items() if value is not None}
-    return sha256(dumps((*parts[:-1], props), sort_keys=True).encode()).digest()
+    return sha256(json.dumps((*parts[:-1], props), sort_keys=True).encode()).digest()
 
 
 class ImportReceipt:

@@ -285,7 +285,7 @@ are reserved in any case and raise `ValidationError`:
 
 - entity types `Entity`, `Profile`, `DecisionTrace`, `DecisionStep`, `Source`,
   `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `EntityMergeEntry`,
-  `Tombstone`, `EntityEmbedding`, `EdgeKey`, and `EntityKey`;
+  `Tombstone`, `EntityEmbedding`, `EdgeKey`, `EntityKey`, and `CodeIndexState`;
 - entity id prefixes `relation:`, `preference:`, `decision:`, `decisionstep:`, `profile:`,
   `source:`, `sv:`, `evidence:`, `entitymerge:`, `tombstone:`, and `entityembedding:`.
 
@@ -366,19 +366,24 @@ counted, so the total is the same in any delete order, in one batch, and in
 
 Deleting a relation at an endpoint the schema's `max_count` constrains settles
 that endpoint again, as [`supersede`](schema.md#contradictions) would have
-settled it without the deleted relation. This covers `relations.delete`, a
-relation removed with an entity, and `maintenance.prune`.
+settled it without the deleted relation. This covers `relations.delete`,
+`relations.delete_many`, relations removed with an entity, and `maintenance.prune`.
 
-- Every relation `supersede` retired there is ranked again with the current ones,
-  and the newest `max_count` stay current. Each one is settled at both of its
-  endpoints, with retired relations counted, as an insert settles it, so a
-  relation still displaced at its other endpoint stays retired.
-- A retired relation that makes the cut comes back as a new current revision
-  with its old properties and its original effective time, so `as_of` reads show
-  it valid from its start. `restored_relations` in the delete result counts them.
-- A retired relation that does not make the cut stays retired. It takes a new
-  revision whose `invalidated_by` and `invalidated_at` name the relation that now
-  displaces it, so they never name a deleted relation.
+- The newest `max_count` relations that are still stated win at each endpoint.
+  A relation counts as stated if a current source states it, it was added by
+  hand, or it has no evidence.
+- A relation displaced at either endpoint stays retired. Its latest revision
+  records the remaining rival's id in `invalidated_by` and the time it took over
+  in `invalidated_at`. It never points to a deleted rival.
+- A withdrawn relation stays retired even if no rival remains. It ends when its
+  last source withdrew it, with that source version (`sv:...`) as
+  `invalidated_by`, unless a remaining rival displaced it earlier.
+- A restored relation gets a new revision with its old properties and a count
+  of its live sources. `as_of` reads show it from its original start. If a
+  withdrawn relation displaced it, the older relation resumes when the withdrawn
+  one ended. A later rival can still end that interval.
+  `restored_relations` counts restorations. Correcting a retirement alone
+  leaves the count unchanged.
 - A retirement by the [LLM judge](schema.md#llm-judged-contradictions) or by
   [`replace_source`](inserting.md#replacing-a-source) is left as it is.
   `sources.retire` and `sources.erase` do bring back what the judge retired.
@@ -637,6 +642,13 @@ changed mind is a new preference. When a preference is created or upserted:
   source or a hand write still states it (see [replacing a
   source](inserting.md#replacing-a-source)). If nothing did when the other stance
   was deleted, the next insert that states it makes it current.
+- Opposite stances in one insert also rank by effective time, whichever is
+  listed first. A stored preference that the insert moves to another time
+  ranks by the new one. When the times differ, `InsertResult.preferences`
+  includes both stances in input order. When the times are equal or both are
+  missing, the last stance listed wins, and only that one is written and
+  returned, without a warning, unless the insert moves the other one from a
+  later stored time.
 - Current preferences with the same stance and key but another value stay
   current, and the new one carries a `preference_value_changed` warning naming
   them. `retrieve` marks them as a [conflict](retrieval.md#conflicting-facts).
@@ -802,21 +814,25 @@ await graph.sources.erase("crm-export-2024");
   references. A fact or entity also written without a source stays, with
   `source_count` 0, and so do the values that write gave, whichever of the two
   came first. A decision that uses a deleted relation as a step goes with it, as
-  in `relations.delete`, and is listed in `erased`. A relation that a deleted one
-  had superseded under `max_count`, or that the
-  [LLM judge](schema.md#llm-judged-contradictions) retired for it,
-  comes back from its own start, as in `relations.delete`, and counts in
-  `restored_relations`. An entity made with `entities.create` is never deleted, even when
+  in `relations.delete`, and is listed in `erased`. Under `max_count`, erase
+  follows the [delete rules](#updating-and-deleting) above. Withdrawn relations
+  stay retired and still count for `as_of` until they ended. A relation the
+  [LLM judge](schema.md#llm-judged-contradictions) retired for a deleted one can
+  come back from its own start and counts in `restored_relations`.
+  A preference that a deleted opposite stance had superseded comes back from its
+  own start too.
+  An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,
   so the entity stays with `source_count` 0. Merging a created entity into
   another keeps the survivor the same way. Every merge record that moved this
-  source's evidence is deleted too, so a later `unmerge` of it raises
-  `NotFoundError` instead of bringing back what the source wrote; the merge
-  stays in place. An entity or relation that stays loses the property values
+  source's evidence, or that keeps a value only it stated of a preference, is
+  deleted too, so a later `unmerge` of it raises `NotFoundError` instead of
+  bringing back what the source wrote; the merge stays in place. An entity or relation that stays loses the property values
   and aliases only this source stated, in every version and in the entity's
   earlier property sets: a property goes back to the newest value another
   source states for it, or is dropped when none does, and a value written
-  later by hand or by another source stays. Each evidence record keeps the
+  later by hand or by another source stays. The same goes for a preference's
+  `strength`, `about_entity`, and properties. Each evidence record keeps the
   values its source stated, which is how erase tells them apart. Then it deletes
   the source's evidence, passages, versions, and the source itself, so `as_of`
   and `search` no longer see them. The

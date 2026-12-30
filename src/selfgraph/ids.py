@@ -81,17 +81,22 @@ _MAX_JSON_DEPTH = 64
 MAX_SAFE_INTEGER = 2**53 - 1
 
 
+_ATOMS = frozenset({str, int, float, bool, type(None)})
+
+
 def _reject_proto_keys(value: _T) -> _T:
     """Reject __proto__ keys before property or external-id values are parsed.
 
     @param value (_T): the raw input, traversed through mappings and sequences.
     @return (_T): the unchanged input; raises ValidationError for a __proto__ key.
     """
+    if type(value) is dict and "__proto__" not in value and all(type(item) in _ATOMS for item in value.values()):
+        return value
     pending = [value]
     seen = set()
     while pending:
         item = pending.pop()
-        if not isinstance(item, Mapping | list | tuple) or id(item) in seen:
+        if type(item) in _ATOMS or not isinstance(item, Mapping | list | tuple) or id(item) in seen:
             continue
         seen.add(id(item))
         if isinstance(item, Mapping):
@@ -392,17 +397,8 @@ def _hash(*parts: str | None) -> str:
     @param parts (str | None): the parts to hash, in order.
     @return (str): a 24-hex-char digest.
     """
-    h = hashlib.blake2b(digest_size=12)
-    for part in parts:
-        if part is None:
-            h.update(b"N\x00")
-            continue
-        h.update(b"S")
-        h.update(str(len(part)).encode("utf-8"))
-        h.update(b"\x00")
-        h.update(part.encode("utf-8"))
-        h.update(b"\x00")
-    return h.hexdigest()
+    text = "".join("N\x00" if part is None else f"S{len(part)}\x00{part}\x00" for part in parts)
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=12).hexdigest()
 
 
 def _is_mark(ch: str) -> bool:
@@ -582,8 +578,10 @@ def _memo(fn: _F) -> _F:
 
     @wraps(fn)
     def call(*args: object, **kwargs: object) -> object:
-        plain = all(type(arg) is str for arg in (*args, *kwargs.values()))
-        return cached(*args, **kwargs) if plain else fn(*args, **kwargs)
+        for arg in (*args, *kwargs.values()) if kwargs else args:
+            if type(arg) is not str:
+                return fn(*args, **kwargs)
+        return cached(*args, **kwargs)
 
     return cast(_F, call)
 

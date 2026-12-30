@@ -2039,7 +2039,7 @@ export function changeStates(changes: Change[], home: string): FileState[] {
     const state = changed ? (present ? "outdated" : "missing") : c.kept?.length ? "edited" : "current";
     const scope = c.user ? ["--global"] : [];
     const hook = hooked.has(c.agent) ? ["--session-hook"] : [];
-    const fix = ["selfgraph install", c.agent, ...scope, ...flags.map(shellQuote), ...hook].join(" ");
+    const fix = [`${selfgraphCommand()} install`, c.agent, ...scope, ...flags.map(shellQuote), ...hook].join(" ");
     rows.push({ agent: c.agent, shown: c.shown, state, fix: changed ? `${fix} --dry-run` : null });
     const missing = c.packages ? missingPackages(home, c.packages) : [];
     const npm = ["npm", "install", "--prefix", serverFolder(home), ...missing].map(shellQuote).join(" ");
@@ -2083,7 +2083,7 @@ export function entryStates(project: string, home: string): Array<[string, strin
       } catch (exc) {
         if (!(exc instanceof ValidationError)) throw exc;
         const status = text === null || text.includes("selfgraph") ? "fail" : "warn";
-        rows.push([status, `${name}: ${exc.message}`, `correct ${shown}, then run selfgraph doctor again`]);
+        rows.push([status, `${name}: ${exc.message}`, `correct ${shown}, then run ${selfgraphCommand()} doctor again`]);
       }
     }
   }
@@ -2422,8 +2422,8 @@ export function applyChanges(changes: Change[], dryRun: boolean, diffs = dryRun)
 
 export const SHARED_NAMESPACE =
   "the git hooks and the agents' MCP server both use the namespace 'default', so indexed code and saved notes share " +
-  "one graph, and code can push a note out of retrieve; to keep them apart, run selfgraph --namespace code code hook " +
-  "install";
+  "one graph, and code can push a note out of retrieve; to keep them apart, run " +
+  `${selfgraphCommand()} --namespace code code hook install`;
 
 /**
  * Whether this working tree's git hook indexes code into the namespace default.
@@ -2734,7 +2734,7 @@ function checkHook(shown: string, text: string | null): void {
   if (!SH_SHELLS.has(shell))
     throw new ValidationError(
       `${shown} runs with ${shell}, not sh, so the selfgraph lines would break it; ` +
-        "call selfgraph code index from it by hand",
+        `call ${selfgraphCommand()} code index from it by hand`,
     );
   const lines = text
     .split("\n")
@@ -2743,7 +2743,7 @@ function checkHook(shown: string, text: string | null): void {
   if (HOOK_EXEC.test(text) || /^exit\b/.test(lines.at(-1) ?? ""))
     throw new ValidationError(
       `${shown} can stop at exec or exit, so lines added at its end would never run; ` +
-        "call selfgraph code index from it by hand before that line",
+        `call ${selfgraphCommand()} code index from it by hand before that line`,
     );
 }
 

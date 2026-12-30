@@ -591,6 +591,7 @@ export class SelfGraph {
     } finally {
       this.graph.seedIndex.clear();
       this.graph.answerIndex.clear();
+      this.graph.relationTypes.clear();
       this.graph.schedule.clear();
       if (writes) await this.graph.write(async () => undefined);
     }
@@ -744,7 +745,7 @@ export class SelfGraph {
    *
    * @param query (string): the query.
    * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type, and a type its subtypes), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of, known_at, valid_from, valid_to, and valid_mode, read as retrieve reads them; signal, an AbortSignal that rejects the call with its reason when it fires.
-   * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
+   * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, with via on a passage raised by a linked name, best first, ties by id, and the tiers that ran.
    */
   async search(query: string, options: SearchOptions & Abortable = {}): Promise<SearchResult> {
     return traced(

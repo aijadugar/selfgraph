@@ -657,7 +657,8 @@ to find a decision or preference.
 Use `graph.search` to inspect ranked entity and passage hits and their scores.
 Use `graph.retrieve` to seed a graph walk and assemble budgeted context with
 relations, preferences, decisions, entities, and source passages for an answer.
-Search stops at the hits; retrieve follows connections from its seeds.
+Search stops at the hits; retrieve follows connections from its seeds. For
+passages that lead from one to the next, use `search` with `kinds=["passage"]`.
 
 ## Search
 
@@ -673,7 +674,7 @@ found.hits[0].id  # "function:src/billing.py:charge_card"
 
 | Field | Holds |
 |-------|-------|
-| `hits` | Each hit as `{kind, id, score, matched, entity, passage}`, best first, then by id. `kind` is `entity` or `passage`, and the other of `entity` and `passage` is null. `matched` lists the query words the hit holds. With `explain=True`, each also has `parts`; see [score parts](#score-parts). |
+| `hits` | Each hit as `{kind, id, score, matched, entity, passage}`, best first, then by id. `kind` is `entity` or `passage`, and the other of `entity` and `passage` is null. `matched` lists the query words the hit holds. With `explain=True`, each also has `parts`; see [score parts](#score-parts). A passage raised by a [linked name](#linked-passages) has `via`, as `{id, name}`. |
 | `tiers` | `seeds` and `rerank`, the tiers that ran. |
 
 - Entities come from the [seeding tiers](#seeding-tiers), with their seed
@@ -729,6 +730,31 @@ and is counted afresh.
 
 CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 
+### Linked passages
+
+With `kinds=["passage"]`, a rare name in one of the best three passages raises
+the other passages that hold it. So a question that needs two texts finds both:
+
+```python
+found = await graph.search("Who made the film Night Harbor?", kinds=["passage"])
+found.hits[0].passage.text  # "The film Night Harbor was directed by Ilse Brandt."
+found.hits[1].passage.text  # "Ilse Brandt grew up near the coast."
+found.hits[1].via  # id of the first passage, name "Ilse Brandt"
+```
+
+- A name counts when 2 to 60 passages hold it, and counts more the fewer do.
+- A link only raises a score. Every other passage keeps the score it has
+  without links, and may move down the list.
+- A raised passage can hold no word of the query, so `matched` can be empty.
+  `via` says why the passage is there: the name, and the `id` of the passage it
+  was reached from. To keep only passages that hold a query word, skip hits with
+  an empty `matched`.
+- A threshold on `score` lets more passages through than the query words alone
+  would. To judge a passage by the query words alone, pass `explain=True` and
+  use `words + phrase`.
+- Links apply only when `kinds` is `["passage"]`. Next to entities, passages rank
+  by the query alone.
+
 ### Score parts
 
 `explain=True` on `retrieve` or `search` gives each seed or hit a `parts` object
@@ -736,7 +762,7 @@ that splits its score. Without it, results have no `parts`.
 
 ```python
 found = await graph.search("charge card", explain=True)
-found.hits[0].parts  # words, substring, phrase, embedding, rerank
+found.hits[0].parts  # words, substring, phrase, link, embedding, rerank
 ```
 
 | Part | Holds |
@@ -744,11 +770,12 @@ found.hits[0].parts  # words, substring, phrase, embedding, rerank
 | `words` | The BM25 word match. For an entity it is divided, like the score, by the log of its source count. |
 | `substring` | For an entity, the boost for query words found inside its text and for a short query word equal to its whole name, divided the same way. `0` for a passage. |
 | `phrase` | For a passage, the bonus for query words next to each other. `0` for an entity. |
+| `link` | For a passage, what a [linked name](#linked-passages) adds, `0` without one. Null for an entity. |
 | `embedding` | The embedder similarity, when `seeds="embeddings"` ranked the entity. |
 | `rerank` | In `search`, the score the rerank tier gave the hit, which is then its `score`. |
 
 A part is null when that ranking did not score the item. Without embeddings or
-rerank, `words + substring + phrase` is the score, to 9 decimals. With
+rerank, `words + substring + phrase + link` is the score, to 8 decimals. With
 `seeds="embeddings"`, an entity's score fuses its place in the two rankings, so
 the parts do not add up to it. A seed from `entity_ids`, or one added from a
 matching preference or decision, has every part null.
@@ -924,7 +951,13 @@ cursor carries the range as given, so pass the same range on every page.
    a fact held only in passage text is quoted even when no entity names it,
    and a preference key or a decision's title, summary, or rationale that holds
    a query word seeds the entities that record names. Such a decision is
-   collected too.
+   collected too. When no seed matches a word outside it, a relation type the
+   query names (`works at` for `WORKS_AT`), by the type or a schema alias, or by a
+   schema synonym from the `synonyms` tier up, seeds the entities at both ends
+   of its relations. A query with other words that match nothing, such as
+   `who owns payments` with no payments entity, gets these seeds only when it
+   writes the type as stored (`What WORKS_AT relationships are recorded?`). These take only seed places left free, at most 10. Beside
+   other seeds they are walked last, as weak ones are.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph. An
    entity's relations whose type a query word names (`use` names `USES`) are
