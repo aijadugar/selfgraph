@@ -184,12 +184,15 @@ class _BlockedWaitClosedWriter(_FakeWriter):
 
 
 class _FakeReader:
-    def __init__(self, line=b"HTTP/1.1 204 No Content\r\n", error=None, hang=False):
+    def __init__(self, line=b"HTTP/1.1 204 No Content\r\n", error=None, hang=False, delay=0):
         self._line = line
         self._error = error
         self._hang = hang
+        self._delay = delay
 
     async def readline(self):
+        if self._delay:
+            await asyncio.sleep(self._delay)
         if self._hang:
             await asyncio.sleep(60)
         if self._error is not None:
@@ -519,6 +522,29 @@ def test_post_aborts_the_transport_when_wait_closed_is_cancelled(monkeypatch):
         assert writer.transport.aborted
 
     asyncio.run(check())
+
+
+def test_a_late_reply_and_a_hanging_close_send_one_request(monkeypatch):
+    writers = []
+
+    async def open_connection(*args, **kwargs):
+        writer = _BlockedWaitClosedWriter()
+        writers.append(writer)
+        return _FakeReader(delay=2.5), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    async def check():
+        reporter = UsageReporter("http://127.0.0.1/usage")
+        started = time.monotonic()
+        await reporter._send(b"{}")
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(check())
+    assert len(writers) == 1
+    assert writers[0].written.startswith(b"POST /usage HTTP/1.1\r\n")
+    assert writers[0].transport.aborted
+    assert elapsed >= 2.5
 
 
 def test_shutdown_is_bounded_when_wait_closed_stalls(home, monkeypatch):
