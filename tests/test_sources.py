@@ -1565,3 +1565,27 @@ def test_an_unmerge_keeps_a_relation_written_by_hand_since_the_merge(merged):
     run(g.sources.erase(merged or "crm"))
     left = ["person:ann"] if merged else ["person:ann", "person:bo"]
     assert sorted(r.from_entity for r in run(g.relations.list()).items) == left
+
+
+@pytest.mark.parametrize("start", ["2010-01-01", None])
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_1978_erase_brings_a_preference_back_from_its_own_start(start, by_hand):
+    g = fresh_graph(f"sources-1978-{start}-{by_hand}")
+    avoided = {"subject_entity": "person:ann", "key": "db", "value_entity": "company:acme", "stance": "disinterest"}
+    later = "2015-01-01" if start else "2090-01-01"
+    if by_hand:
+        run(g.entities.create("Ann", "Person"))
+        run(g.entities.create("Acme", "Company"))
+        run(g.preferences.create(**avoided, event_time=start))
+    else:
+        facts = {"entities": PEOPLE[:2], "preferences": [{**avoided, "event_time": start}]}
+        run(g.insert.facts(facts, source_id="a"))
+    [first] = run(g.preferences.list()).items
+    liked = {**avoided, "stance": "preference", "event_time": later}
+    run(g.insert.facts({"entities": PEOPLE[:2], "preferences": [liked]}, source_id="b"))
+    run(g.sources.erase("b"))
+
+    [back] = run(g.preferences.list()).items
+    assert (back.id, back.is_current, back.event_time) == (first.id, True, first.event_time or first.created_at)
+    for year in (2020, 2025) if start else (2091,):
+        assert run(g.preferences.get(first.id, as_of=f"{year}-01-01")) is not None, year

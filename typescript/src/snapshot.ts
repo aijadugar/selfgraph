@@ -4,6 +4,7 @@ import { StoreError, ValidationError } from "./errors.js";
 import { evidenceId } from "./ids.js";
 import { loadsStored } from "./internal/json.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
+import { fromIso } from "./internal/time.js";
 import {
   L_CHUNK,
   L_CODE_INDEX,
@@ -11,11 +12,15 @@ import {
   L_ENTITY,
   L_ENTITY_KEY,
   L_EVIDENCE,
+  L_MERGE,
+  L_MERGE_ENTRY,
   L_PROFILE,
+  L_SCHEDULE,
   L_SCHEMA,
   L_SOURCE,
   L_SOURCE_COUNT,
   L_SOURCE_VERSION,
+  L_STEP,
   L_TOMBSTONE,
   L_TRACE,
   L_WRITE_GENERATION,
@@ -28,16 +33,20 @@ import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { asSchema, type ParsedSchema } from "./schema.js";
 import {
+  count,
   decodeEntity,
   decodeEvidence,
   decodeSourceVersion,
   decodeTombstone,
   decodeTrace,
   encodeEvidenceProps,
+  pyFloat,
+  pyInt,
 } from "./serde.js";
 import { typeName } from "./validate.js";
 
 const SNAPSHOT_VERSION = 1;
+const MAX_COUNT = 1_000_000;
 const DERIVED_LABELS = [L_WRITE_GENERATION, L_SOURCE_COUNT, L_CODE_INDEX];
 const SNAPSHOT_LABELS = LABELS.filter(
   (label) => label !== L_EDGE_KEY && label !== L_ENTITY_KEY && !DERIVED_LABELS.includes(label),
@@ -49,6 +58,78 @@ const NODE_DECODERS: Readonly<Record<string, (props: Props) => unknown>> = {
   [L_SOURCE_VERSION]: decodeSourceVersion,
   [L_TOMBSTONE]: decodeTombstone,
   [L_TRACE]: (props) => decodeTrace(props, []),
+};
+const isString = (value: unknown): value is string => typeof value === "string";
+const isNumber = (value: unknown): boolean => typeof value === "number" || typeof value === "bigint";
+const isRewrite = (value: unknown): boolean => {
+  const { kind, id } = value as Record<string, unknown>;
+  return ["relation", "preference", "decision"].includes(kind as string) && isString(id);
+};
+const jsonOf = (value: unknown, shape?: "object" | "array"): unknown => loadsStored({ value }, "value", null, shape);
+const jsonIn = (value: unknown): unknown => (isString(value) ? JSON.parse(value) : null);
+const holdsStrings = (value: unknown): boolean => Object.values(value as object).every(isString);
+const FIELD_CHECKS = new Map(
+  (
+    [
+      [
+        "a string",
+        isString,
+        "type name text section title summary rationale status key kind cause reason note actor quote alignment " +
+          "media_type source_id source_version chunk_id target_id merge_id merge_to retype_to survivor_id absorbed_id " +
+          "relation_id subject_entity about_entity actor_entity outcome_entity from_entity to_entity replaced_by " +
+          "invalidated_by certified_by sync_folder sync_path",
+      ],
+      ["a whole number", pyInt, "index DecisionStep.order seq revision"],
+      ["a whole number", count, "source_count"],
+      [`a whole number up to ${MAX_COUNT}`, (value) => count(value) <= MAX_COUNT, "source_entries rewrite_entries"],
+      [`a whole number up to ${MAX_COUNT}`, (value) => pyInt(value) <= MAX_COUNT, "month"],
+      ["a whole number", (value) => typeof value === "bigint" || Number.isInteger(value), "start_offset end_offset"],
+      ["a finite number", (value) => Number.isFinite(pyFloat(value)), "relevance strength"],
+      ["a number", isNumber, "confidence"],
+      ["a number", (value) => pyFloat(value === "" ? 0 : value), "EntityMerge.confidence"],
+      ["a list of numbers", (value) => Array.isArray(value) && value.filter((x) => x !== null).map(pyFloat), "vector"],
+      ["a list of strings", (value) => Array.isArray(value) && value.every(isString), "aliases via"],
+      [
+        "an ISO 8601 date or time",
+        fromIso,
+        "created_at updated_at deleted_at event_time invalidated_at invalidated_known_at relevance_at certified_at " +
+          "replaced_at reverted_at direct_at ended_at sourced_from",
+      ],
+      [
+        "a JSON object",
+        (value) => jsonOf(value, "object"),
+        "properties_json metadata_json absorbed_json values_json source_aliases_json",
+      ],
+      ["the text of a JSON object", (value) => isPlainObject(jsonIn(value)), "applied_json undo_json"],
+      ["a JSON array", (value) => jsonOf(value, "array"), "status_history_json certifications_json corrections_json"],
+      [
+        "a JSON array of objects",
+        (value) => (jsonOf(value, "array") as unknown[]).every(isPlainObject),
+        "versions_json replacements_json",
+      ],
+      ["the text of a JSON array", (value) => Array.isArray(jsonIn(value)), "history_json"],
+      ["a JSON object of strings", (value) => holdsStrings(jsonOf(value, "object")), "external_ids_json ids"],
+      [
+        "a JSON array of strings",
+        (value) => holdsStrings(jsonOf(value, "array")),
+        "alternative_entities_json matched_json added_aliases_json replaced_aliases_json added_external_ids_json " +
+          "added_properties_json",
+      ],
+      ["'source' or 'rewrite'", (value) => value === "source" || value === "rewrite", "EntityMergeEntry.kind"],
+      ["a JSON string", (value) => isString(jsonOf(value)), "source.value_json"],
+      ["a JSON object with a kind and an id", (value) => isRewrite(jsonOf(value, "object")), "rewrite.value_json"],
+    ] satisfies [string, (value: unknown) => unknown, string][]
+  ).flatMap(([holds, check, fields]) => fields.split(" ").map((field) => [field, { holds, check }] as const)),
+);
+const REQUIRED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  [L_CHUNK]: ["index", "text"],
+  [L_EVIDENCE]: ["target_id"],
+  [L_MERGE]: ["survivor_id", "absorbed_id", "created_at"],
+  [L_MERGE_ENTRY]: ["merge_id", "kind", "seq", "value_json"],
+  [L_PROFILE]: ["subject_entity", "created_at"],
+  [L_SCHEDULE]: ["ids"],
+  [L_SOURCE]: ["source_id"],
+  [L_STEP]: ["order", "relation_id", "from_entity", "to_entity"],
 };
 
 export interface SnapshotHeader {
@@ -310,6 +391,57 @@ export function snapshotSchema(rows: (SnapshotNode | SnapshotEdge)[]): ParsedSch
 }
 
 /**
+ * Name a node or edge row in an error message.
+ *
+ * @param row (SnapshotNode | SnapshotEdge): a node or edge row.
+ * @return (string): its label or type, and its id.
+ */
+function rowName(row: SnapshotNode | SnapshotEdge): string {
+  return `${row.kind === "node" ? `${row.label} node` : `${row.type} edge`} ${pyRepr(row.props.id)}`;
+}
+
+/**
+ * Find the check of a stored field, which can mean another thing on another label or kind of merge entry.
+ *
+ * @param label (string): the node label, or "" for an edge.
+ * @param props (Props): the stored properties.
+ * @param name (string): the field.
+ * @return ({ holds: string; check: (value: unknown) => unknown } | undefined): what the field holds and its check, or undefined when any value reads.
+ */
+function fieldCheck(label: string, props: Props, name: string) {
+  const field = label === L_SCHEDULE && ops.SCHEDULE_MONTH.test(name) ? "month" : name;
+  const scope = label === L_MERGE_ENTRY && field === "value_json" ? props.kind : label;
+  return FIELD_CHECKS.get(`${scope}.${field}`) ?? FIELD_CHECKS.get(field);
+}
+
+/**
+ * Check that each stored field of a node or edge row is one that reads take, which a store does not check.
+ *
+ * @param i (number): the row's index in the snapshot.
+ * @param row (SnapshotNode | SnapshotEdge): a node or edge row.
+ * @return (void): throws ValidationError naming the row and the field.
+ */
+function checkFields(i: number, row: SnapshotNode | SnapshotEdge): void {
+  const label = row.kind === "node" ? row.label : "";
+  const required = REQUIRED_FIELDS[label] ?? [];
+  for (const field of [...required, ...Object.keys(row.props)]) {
+    const value = row.props[field];
+    const type = fieldCheck(label, row.props, field);
+    if (type === undefined || (value == null && !required.includes(field))) continue;
+    let fits = false;
+    try {
+      fits = value != null && type.check(value) !== false;
+    } catch {}
+    if (!fits) {
+      throw new ValidationError(
+        `snapshot row ${i} holds ${rowName(row)} whose ${field} is not ${type.holds}; nothing was written`,
+        { field: "snapshot" },
+      );
+    }
+  }
+}
+
+/**
  * The decoder a read applies to a node or edge row, or null for a row no typed read decodes.
  *
  * @param row (SnapshotNode | SnapshotEdge): a node or edge row.
@@ -342,9 +474,8 @@ function checkDecodes(i: number, row: SnapshotNode | SnapshotEdge): void {
     rowDecoder(row)?.(row);
   } catch (err) {
     if (!(err instanceof StoreError || err instanceof ValidationError)) throw err;
-    const what = row.kind === "node" ? `${row.label} node` : `${row.type} edge`;
     throw new ValidationError(
-      `snapshot row ${i} holds a malformed ${what} ${pyRepr(row.props.id)} that reads would reject; nothing was written`,
+      `snapshot row ${i} holds a malformed ${rowName(row)} that reads would reject; nothing was written`,
       { field: "snapshot" },
     );
   }
@@ -438,6 +569,7 @@ export function checkSnapshot(rows: unknown): (SnapshotNode | SnapshotEdge)[] {
         );
       }
     }
+    checkFields(i + 1, row);
     checkDecodes(i + 1, row);
   });
   return checked;

@@ -285,7 +285,7 @@ are reserved in any case and raise `ValidationError`:
 
 - entity types `Entity`, `Profile`, `DecisionTrace`, `DecisionStep`, `Source`,
   `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `EntityMergeEntry`,
-  `Tombstone`, `EntityEmbedding`, `EdgeKey`, and `EntityKey`;
+  `Tombstone`, `EntityEmbedding`, `EdgeKey`, `EntityKey`, and `CodeIndexState`;
 - entity id prefixes `relation:`, `preference:`, `decision:`, `decisionstep:`, `profile:`,
   `source:`, `sv:`, `evidence:`, `entitymerge:`, `tombstone:`, and `entityembedding:`.
 
@@ -806,7 +806,8 @@ await graph.sources.erase("crm-export-2024");
   had superseded under `max_count`, or that the
   [LLM judge](schema.md#llm-judged-contradictions) retired for it,
   comes back from its own start, as in `relations.delete`, and counts in
-  `restored_relations`. An entity made with `entities.create` is never deleted, even when
+  `restored_relations`. A preference that a deleted opposite stance had
+  superseded comes back from its own start too. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,
   so the entity stays with `source_count` 0. Merging a created entity into
   another keeps the survivor the same way. Every merge record that moved this

@@ -496,6 +496,7 @@ def _jv(value: object) -> str:
 
 _BY_SID = "MATCH (a:N {pk:$src})-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid"
 _MERGE_EDGE_KEY = " WITH a, row, row.k AS k MERGE (e:E {pk: k}) SET e.src = a.pk"
+_STORED_EDGE_KEYS = "UNWIND $pks AS seek MATCH (e:E {pk:seek}) RETURN e.pk AS pk"
 _UPSERT_NODES = (
     "UNWIND $rows AS row WITH row, row.pk AS k MERGE (n:N {pk: k}) "
     "SET n.id = row.id, n.ns = $ns, n.label = $label, n.doc = row.doc"
@@ -1324,7 +1325,7 @@ class KuzuStore(AutoCommitStore):
         found: set[str] = set()
         for batch in _batches(list(dict.fromkeys(ids)), _SEEK_BATCH):
             res = await self._run(
-                self._on(label, "MATCH (n:N) WHERE n.pk IN $pks AND n.label = $label RETURN n.pk AS pk"),
+                self._on(label, "UNWIND $pks AS seek MATCH (n:N {pk:seek}) WHERE n.label = $label RETURN n.pk AS pk"),
                 {"pks": [_pk(ns, id) for id in batch], "label": label},
             )
             hits = {row["pk"] for row in res.rows}
@@ -1423,6 +1424,17 @@ class KuzuStore(AutoCommitStore):
             write = (_CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES) + ("" if no_sid else _MERGE_EDGE_KEY)
             await self._run(_EDGE_ROWS + write, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
 
+    async def _stored_edge_keys(self, keys: list[str]) -> set[str]:
+        """Find which edge keys are stored.
+
+        @param keys (list[str]): the edge keys.
+        @return (set[str]): the stored ones.
+        """
+        found: set[str] = set()
+        for batch in _batches(keys, _SEEK_BATCH):
+            found.update(r["pk"] for r in (await self._run(_STORED_EDGE_KEYS, {"pks": batch})).rows)
+        return found
+
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
         return None
 
@@ -1442,18 +1454,20 @@ class KuzuStore(AutoCommitStore):
             return []
         where = ["n.ns = $ns", "n.label = $label"]
         params: dict[str, Any] = {"ns": ns, "label": label}
+        any_of = dict(any_of or {})
+        ids = any_of.get("id")
+        match = "MATCH (n:N)"
+        if isinstance((equals or {}).get("id"), str):
+            params["seek"] = _pk(ns, equals["id"])
+            match = "MATCH (n:N {pk:$seek})"
+        elif ids:
+            del any_of["id"]
+            params["seek"] = [_pk(ns, id) for id in dict.fromkeys(ids)]
+            match = "UNWIND $seek AS seek MATCH (n:N {pk:seek})"
         _where_doc_equals("n", equals, where, params)
         _where_doc_any_of(ns, any_of, where, params)
         where_after("n.id", id_gt, where, params)
         ob = "n.id" if order_by == "id" else f"json_extract(n.doc, '{require_identifier(order_by, 'order_by')}')"
-        match = "MATCH (n:N)"
-        ids = (any_of or {}).get("id")
-        if isinstance((equals or {}).get("id"), str):
-            params["seek"] = _pk(ns, equals["id"])
-            match = "MATCH (n:N {pk:$seek})"
-        elif ids and len(set(ids)) == 1:
-            params["seek"] = _pk(ns, ids[0])
-            match = "MATCH (n:N {pk:$seek})"
         query = (
             f"{match} WHERE {' AND '.join(where)} "
             f"RETURN n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns"
@@ -1704,10 +1718,15 @@ class KuzuStore(AutoCommitStore):
         """
         if len(ids) > 256:
             return None
-        if not ids:
+        order = {rid: i for i, rid in enumerate(ids)}
+        stored = ids
+        if self._edge_keys and ids:
+            pks = {_pk(ns, rid): rid for rid in ids}
+            stored = [pks[key] for key in sorted(await self._stored_edge_keys(list(pks)))]
+        if not stored:
             return []
         where = ["r.ns = $ns", "r.sid IN $ids"]
-        params: dict[str, Any] = {"ns": ns, "ids": ids}
+        params: dict[str, Any] = {"ns": ns, "ids": stored}
         for alias, label in (("a", from_label), ("b", to_label)):
             if label is not None:
                 where.append(f"{alias}.label = ${alias}_label")
@@ -1718,7 +1737,6 @@ class KuzuStore(AutoCommitStore):
             params,
         )
         rows = [edge_row(row) for row in result.rows]
-        order = {rid: i for i, rid in enumerate(ids)}
         return sorted(rows, key=lambda row: order[row["props"]["id"]])
 
     async def update_current_edge(self, ns: str, id: str, props: dict) -> None:

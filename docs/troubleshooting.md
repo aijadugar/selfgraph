@@ -32,7 +32,7 @@ Read `reason` in the result.
 |----------|-------|
 | `empty_graph` | The namespace holds nothing. See [above](#the-graph-looks-empty). |
 | `no_terms` | The query has only stopwords and question words, such as `where is it`. Name what you look for. |
-| `stored_later` | The query matches only entities, records, or passages stored after `as_of` or `known_at`, so the graph held none of them then. |
+| `stored_later` | The query matches only entities, records, or passages stored after `as_of` or `known_at`, or all the given `entity_ids` were stored later, so the graph held none of them then. |
 | `no_seeds_matched` | No entity matched the words of the query. Name an entity, or add [synonyms](ontology.md#terms) to the schema. |
 | `no_visible_context` | Entities matched, but nothing passed the read's time and size limits. Check `as_of` and `budget_tokens`. |
 

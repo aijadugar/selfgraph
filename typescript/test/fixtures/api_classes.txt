@@ -298,6 +298,7 @@ src/index.ts SQLiteStore: class extends AutoCommitStore
   .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
   .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
   .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .upsertTypedNodes: (ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>) => Promise<void>
   .removeNodeLabel: () => Promise<void>
   .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
   .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>

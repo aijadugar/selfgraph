@@ -22,6 +22,7 @@ import {
   WARNING_HINTS,
 } from "../src/errors.js";
 import {
+  type ErrorCode,
   Extraction,
   FalkorDBStore,
   HydraDBCloudStore,
@@ -34,7 +35,7 @@ import {
   setLogger,
   TransientError,
 } from "../src/index.js";
-import { planInstall } from "../src/install.js";
+import { entryStates, planInstall } from "../src/install.js";
 import { Lazy } from "../src/internal/lazy.js";
 import { buildLlmClient } from "../src/llm/index.js";
 import { callTool, configure, TOOLS, unknownTool } from "../src/mcp.js";
@@ -260,6 +261,33 @@ describe("error text", () => {
       expect(selfgraphCommand()).toBe("selfgraph");
       process.argv[1] = "/home/u/.npm/_npx/0a1b/node_modules/.bin/selfgraph";
       expect(selfgraphCommand()).toBe("npx @hydradb/selfgraph");
+      const project = mkdtempSync(join(tmpdir(), "sg-npx-"));
+      writeFileSync(join(project, ".mcp.json"), "{selfgraph");
+      expect(entryStates(project, project)[0]![2]).toBe(
+        "correct .mcp.json, then run npx @hydradb/selfgraph doctor again",
+      );
+      const hint = new StoreError("", { code: "store_migration_required" }).hint;
+      expect(hint).toContain("run `npx @hydradb/selfgraph migrate`");
+      expect(hint).toContain("run `npx @hydradb/selfgraph install` again");
+      for (const code of Object.keys(HINTS) as ErrorCode[])
+        expect(new StoreError("", { code }).hint).not.toContain("`selfgraph ");
+      vi.resetModules();
+      const { SHARED_NAMESPACE } = await import("../src/install.js");
+      expect(SHARED_NAMESPACE).toMatch(/run npx @hydradb\/selfgraph --namespace code code hook install$/);
+      const { TOOLS } = await import("../src/mcp.js");
+      expect(TOOLS.find((t) => t.name === "sync_folder")!.description).toContain("npx @hydradb/selfgraph sync");
+      const { main } = await import("../src/cli.js");
+      const out: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((text) => out.push(String(text)) > 0);
+      try {
+        for (const command of ["install", "retrieve", "query"]) await main([command, "--help"]);
+      } finally {
+        stdout.mockRestore();
+      }
+      const help = out.join("").replace(/\s+/g, " ");
+      expect(help).toContain("runs npx @hydradb/selfgraph code index");
+      expect(help).toContain("examples: npx @hydradb/selfgraph retrieve who");
+      expect(help).toContain("npx @hydradb/selfgraph query");
     } finally {
       process.argv[1] = script!;
       vi.unstubAllEnvs();

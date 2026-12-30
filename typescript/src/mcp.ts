@@ -11,7 +11,14 @@ import { buildGraph, SelfGraph } from "./client.js";
 import { CONTEXT_FORMATS } from "./context.js";
 import { neighborsMermaid, subgraphMermaid } from "./diagram.js";
 import { diffTimelineView } from "./diff.js";
-import { internalError, mcpWarningHints, SelfGraphError, surfaceHint, ValidationError } from "./errors.js";
+import {
+  internalError,
+  mcpWarningHints,
+  SelfGraphError,
+  selfgraphCommand,
+  surfaceHint,
+  ValidationError,
+} from "./errors.js";
 import { toOssie } from "./export.js";
 import {
   BLANK,
@@ -928,7 +935,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "sync_folder",
     description:
-      "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
+      `Sync a folder of text files into the graph, as the CLI's ${selfgraphCommand()} sync does: each file is a source whose id ` +
       "is the folder's name and its path inside it, such as notes/a.md, and only the files whose text or extraction settings changed are extracted " +
       "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
       "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +

@@ -204,6 +204,13 @@ export interface GraphPrimitives {
    * @param options (UpsertNodeOptions): an additional label for every node.
    */
   upsertNewNodes?(ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions): Promise<void>;
+  /**
+   * Merge many nodes of one label in one call, given by the second label each takes, for a store that keeps no second label.
+   * @param ns (string): the namespace.
+   * @param label (string): the primary label matched on.
+   * @param byType (ReadonlyMap<string, readonly NodeRow[]>): (node id, properties) pairs by second label.
+   */
+  upsertTypedNodes?(ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>): Promise<void>;
   removeNodeLabel(ns: string, label: string, id: string, dropLabel: string): Promise<void>;
   matchNodes(ns: string, label: string, options?: MatchNodesOptions): Promise<Props[]>;
   countNodesInNs(ns: string, label: string): Promise<number>;
