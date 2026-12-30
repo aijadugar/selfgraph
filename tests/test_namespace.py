@@ -503,6 +503,167 @@ def test_cancelled_close_still_closes_the_store(monkeypatch):
     run(body())
 
 
+def test_close_from_inside_store_close_returns_without_waiting(monkeypatch):
+    g = new_graph(namespace=unique_ns("close-reentrant"))
+    closed = []
+    store_close = g.store.close
+
+    async def close():
+        """Call graph.close() from inside store.close(), then finish closing. @return (None): nothing."""
+        closed.append(True)
+        await g.close()
+        await store_close()
+
+    monkeypatch.setattr(g.store, "close", close)
+
+    async def body():
+        await g.initialize()
+        await asyncio.wait_for(g.close(), 1.0)
+        assert closed == [True]
+
+    run(body())
+
+
+def test_close_from_a_running_write_returns_without_waiting():
+    g = new_graph(namespace=unique_ns("close-in-write"))
+
+    async def body():
+        await g.initialize()
+        entered, gate = asyncio.Event(), asyncio.Event()
+        inner = g.store.transaction
+
+        @asynccontextmanager
+        async def transaction():
+            """Hold the write open, then call graph.close() from inside it. @return (Any): the transaction."""
+            async with inner() as tx:
+                entered.set()
+                await gate.wait()
+                await g.close()
+                yield tx
+
+        g.store.transaction = transaction
+        write = asyncio.create_task(g.entities.create("Ann", "Person"))
+        await entered.wait()
+        closing = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        gate.set()
+        assert (await asyncio.wait_for(write, 1.0)).name == "Ann"
+        await asyncio.wait_for(closing, 1.0)
+
+    run(body())
+
+
+def test_close_from_a_task_started_in_a_finished_write_still_waits():
+    g = new_graph(namespace=unique_ns("close-child-after-write"))
+
+    async def body():
+        await g.initialize()
+        after_first = asyncio.Event()
+        child_holder: list[asyncio.Task[None]] = []
+        inner = g.store.transaction
+        first_tx = True
+
+        @asynccontextmanager
+        async def transaction():
+            """Spawn a task in the first write that closes the graph later. @return (Any): the transaction."""
+            nonlocal first_tx
+            async with inner() as tx:
+                if first_tx:
+                    first_tx = False
+
+                    async def later_close():
+                        """Wait until the first write ends, then close the graph. @return (None): nothing."""
+                        await after_first.wait()
+                        await g.close()
+
+                    child_holder.append(asyncio.create_task(later_close()))
+                yield tx
+
+        g.store.transaction = transaction
+        await g.entities.create("First", "Person")
+        entered, gate = _gated(g)
+        write = asyncio.create_task(g.entities.create("Second", "Person"))
+        await entered.wait()
+        closing = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        after_first.set()
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        assert not child_holder[0].done()
+        gate.set()
+        await asyncio.wait_for(closing, 1.0)
+        await asyncio.wait_for(child_holder[0], 1.0)
+        assert (await write).name == "Second"
+
+    run(body())
+
+
+def test_cancelling_the_first_close_keeps_the_second_waiting_until_store_closes(monkeypatch):
+    g = new_graph(namespace=unique_ns("close-cancel-second"))
+    closed = []
+    finished = []
+    entered, gate = asyncio.Event(), asyncio.Event()
+    store_close = g.store.close
+
+    async def close():
+        """Pause store.close() until the gate opens. @return (None): nothing."""
+        closed.append(True)
+        entered.set()
+        await gate.wait()
+        await store_close()
+        finished.append(True)
+
+    monkeypatch.setattr(g.store, "close", close)
+
+    async def body():
+        await g.initialize()
+        first = asyncio.create_task(g.close())
+        await entered.wait()
+        second = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0.05)
+        assert not second.done()
+        assert finished == []
+        gate.set()
+        await asyncio.wait_for(second, 1.0)
+        assert closed == [True]
+        assert finished == [True]
+
+    run(body())
+
+
+def test_overlapping_close_receives_shutdown_failure(monkeypatch):
+    g = new_graph(namespace=unique_ns("close-failure"))
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def close():
+        """Pause store.close(), then raise. @return (None): nothing."""
+        entered.set()
+        await gate.wait()
+        raise RuntimeError("close boom")
+
+    monkeypatch.setattr(g.store, "close", close)
+
+    async def body():
+        await g.initialize()
+        first = asyncio.create_task(g.close())
+        await entered.wait()
+        second = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        gate.set()
+        with pytest.raises(RuntimeError, match="close boom"):
+            await first
+        with pytest.raises(RuntimeError, match="close boom"):
+            await second
+        await g.close()
+
+    run(body())
+
+
 def test_new_namespaces_follow_the_name_rules_and_existing_ones_stay_usable(monkeypatch):
     store = make_store()
     hidden = unique_ns("te\u200bam")
