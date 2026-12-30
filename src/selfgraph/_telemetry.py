@@ -524,7 +524,7 @@ class UsageReporter:
 
     async def _run(self) -> None:
         """Send counters periodically outside graph operations. @return (None): until shutdown."""
-        while True:
+        while not self.closed:
             await asyncio.sleep(INTERVAL)
             payload = self._payload("interval")
             if payload is not None:

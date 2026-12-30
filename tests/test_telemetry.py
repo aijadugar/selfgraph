@@ -649,6 +649,41 @@ def test_the_in_process_fallback_has_a_bounded_shutdown(home, monkeypatch):
     asyncio.run(check())
 
 
+def test_close_returns_when_the_run_loop_swallows_the_cancel(home, monkeypatch):
+    monkeypatch.setattr(_telemetry, "INTERVAL", 0.001)
+
+    async def check():
+        reporter = UsageReporter("https://example.com/usage")
+        sending = asyncio.Event()
+        posts = []
+
+        async def post(payload):
+            sending.set()
+            posts.append(payload)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            return 204
+
+        monkeypatch.setattr(reporter, "_post", post)
+        monkeypatch.setattr(reporter, "_hand_off", lambda payload: None)
+        assert await reporter.measure("retrieve", fake_graph(), asyncio.sleep(0, result=42)) == 42
+        await asyncio.wait_for(sending.wait(), 5)
+        finished = asyncio.Event()
+        closing = asyncio.create_task(reporter.close())
+        closing.add_done_callback(lambda task: finished.set())
+        try:
+            await asyncio.wait_for(finished.wait(), 5)
+        except (TimeoutError, asyncio.TimeoutError):
+            closing.cancel()
+            raise AssertionError("close() never returned after the lost cancel") from None
+        assert len(posts) == 1
+        assert reporter.task.done() and not reporter.task.cancelled()
+
+    asyncio.run(check())
+
+
 def test_telemetry_periodic_batches_do_not_repeat_completed_counts(home, monkeypatch):
     monkeypatch.setattr(_telemetry, "INTERVAL", 0.001)
 
