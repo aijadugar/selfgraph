@@ -689,6 +689,7 @@ class SelfGraph:
         self._adds_only = False
         self._ready = False
         self._closed = False
+        self._closing: Future[None] | None = None
         self._writes: set[Future[None]] = set()
         self._abandoned = False
 
@@ -1001,19 +1002,26 @@ class SelfGraph:
 
     async def close(self) -> None:
         """Wait for running reads and writes, close the store if no other open SelfGraph holds it; later calls fail."""
-        if self._closed:
+        if self._closing is not None:
+            if not self._closing.done():
+                await asyncio.shield(asyncio.wrap_future(self._closing))
             return
         self._closed = True
+        closing: Future[None] = Future()
+        self._closing = closing
         try:
-            if self._writes:
-                await asyncio.wait({asyncio.wrap_future(done) for done in self._writes.copy()}, timeout=_CLOSE_WAIT)
-        finally:
-            self._abandoned = bool(self._writes)
             try:
-                await release_store(self.store)
+                if self._writes:
+                    await asyncio.wait({asyncio.wrap_future(done) for done in self._writes.copy()}, timeout=_CLOSE_WAIT)
             finally:
-                if self._telemetry is not None:
-                    await self._telemetry.close()
+                self._abandoned = bool(self._writes)
+                try:
+                    await release_store(self.store)
+                finally:
+                    if self._telemetry is not None:
+                        await self._telemetry.close()
+        finally:
+            closing.set_result(None)
 
     async def __aenter__(self) -> SelfGraph:
         """Initialize the store and return the graph for use in an async with block, closing it when that fails."""

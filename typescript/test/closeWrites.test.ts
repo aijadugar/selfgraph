@@ -14,7 +14,12 @@ afterEach(() => {
  *
  * @return ({ g: SelfGraph; entered: Promise<void>; open: () => void }): the graph, a promise kept once a write is inside, and the gate.
  */
-async function gated(): Promise<{ g: SelfGraph; entered: Promise<void>; open: () => void }> {
+async function gated(): Promise<{
+  g: SelfGraph;
+  store: SQLiteStore;
+  entered: Promise<void>;
+  open: () => void;
+}> {
   const store = new SQLiteStore(":memory:");
   const g = new SelfGraph(store);
   await g.initialize();
@@ -33,7 +38,7 @@ async function gated(): Promise<{ g: SelfGraph; entered: Promise<void>; open: ()
       await gate;
       return fn(tx);
     });
-  return { g, entered, open };
+  return { g, store, entered, open };
 }
 
 it.skipIf(sqlite === undefined)("close waits for a running write", async () => {
@@ -49,6 +54,35 @@ it.skipIf(sqlite === undefined)("close waits for a running write", async () => {
   open();
   await closing;
   expect((await write).name).toBe("Ann");
+});
+
+it.skipIf(sqlite === undefined)("a second close waits for the same shutdown", async () => {
+  const { g, store, entered, open } = await gated();
+  const closeStore = vi.spyOn(store, "close");
+  const write = g.entities.create("Ann", "Person");
+  await entered;
+  let firstDone = false;
+  let secondDone = false;
+  const first = g.close().then(() => {
+    firstDone = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const second = g.close().then(() => {
+    secondDone = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(firstDone).toBe(false);
+  expect(secondDone).toBe(false);
+  await expect(g.entities.create("Bo", "Person")).rejects.toMatchObject({
+    code: "graph_closed",
+    message: "this SelfGraph is closed; create a new SelfGraph to keep using the store",
+  });
+  open();
+  await first;
+  await second;
+  await g.close();
+  expect((await write).name).toBe("Ann");
+  expect(closeStore).toHaveBeenCalledTimes(1);
 });
 
 it.skipIf(sqlite === undefined)("close past the wait fails the write as graph_closed", async () => {

@@ -183,6 +183,7 @@ function sameWarning(a: InsertWarning, b: InsertWarning): boolean {
 export class GraphAccess {
   private readonly ready: Lazy<void>;
   private closed = false;
+  private closing: Promise<void> | null = null;
   private readonly writes = new Set<Promise<unknown>>();
   private abandoned = false;
   schemaUnsaved: boolean;
@@ -328,21 +329,29 @@ export class GraphAccess {
    * Wait up to 30 seconds for running reads and writes, then close the store unless another open SelfGraph uses it; every later call fails with StoreError.
    */
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closing !== null) return this.closing;
     this.closed = true;
-    if (this.writes.size > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const waited = new Promise((resolve) => {
-        timer = setTimeout(resolve, CLOSE_WAIT_MS);
-      });
-      await Promise.race([Promise.allSettled([...this.writes]), waited]);
-      clearTimeout(timer);
-      this.abandoned = this.writes.size > 0;
-    }
+    let finish!: () => void;
+    this.closing = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
     try {
-      await releaseStore(this.store);
+      if (this.writes.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const waited = new Promise((resolve) => {
+          timer = setTimeout(resolve, CLOSE_WAIT_MS);
+        });
+        await Promise.race([Promise.allSettled([...this.writes]), waited]);
+        clearTimeout(timer);
+        this.abandoned = this.writes.size > 0;
+      }
+      try {
+        await releaseStore(this.store);
+      } finally {
+        await this.telemetry?.close();
+      }
     } finally {
-      await this.telemetry?.close();
+      finish();
     }
   }
 
