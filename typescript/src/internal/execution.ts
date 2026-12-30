@@ -7,7 +7,9 @@ export const activeWriteWarnings = new AsyncLocalStorage<InsertWarning[]>();
 
 export const activeStores = new AsyncLocalStorage<Map<object, { started: boolean }>>();
 
-export const activeWrites = new AsyncLocalStorage<ReadonlySet<object>>();
+export const activeWrites = new AsyncLocalStorage<ReadonlyMap<object, Promise<void>>>();
+
+export const activeClosing = new AsyncLocalStorage<ReadonlySet<object>>();
 
 export const activeGenTrack = new AsyncLocalStorage<[string | null, boolean, boolean, object]>();
 
