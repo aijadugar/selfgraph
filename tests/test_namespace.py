@@ -218,6 +218,41 @@ def test_close_waits_for_a_running_write():
     assert run(body()).name == "Ann"
 
 
+def test_a_second_close_waits_for_the_same_shutdown(monkeypatch):
+    g = new_graph(namespace=unique_ns("close-twice"))
+    closed = []
+    store_close = g.store.close
+
+    async def close():
+        """Record the store close, then close it. @return (None): nothing."""
+        closed.append(True)
+        await store_close()
+
+    monkeypatch.setattr(g.store, "close", close)
+
+    async def body():
+        entered, gate = _gated(g)
+        write = asyncio.create_task(g.entities.create("Ann", "Person"))
+        await entered.wait()
+        first = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(g.close())
+        await asyncio.sleep(0.05)
+        assert not first.done()
+        assert not second.done()
+        with pytest.raises(StoreError) as err:
+            await g.entities.create("Bo", "Person")
+        assert (err.value.code, str(err.value)) == ("graph_closed", CLOSED_MESSAGE)
+        gate.set()
+        await first
+        await second
+        await g.close()
+        assert closed == [True]
+        return await write
+
+    assert run(body()).name == "Ann"
+
+
 def test_close_past_the_wait_fails_the_write_as_graph_closed(monkeypatch):
     monkeypatch.setattr("selfgraph.client._CLOSE_WAIT", 0.05)
 
