@@ -3694,7 +3694,17 @@ async def sources_erase(graph):
     )
     undone = await capped.sources.erase("bad")
     history = await capped.relations.versions(ids.relation_id(**works))
+    stance = {"subject_entity": "person:ann", "key": "job", "value_entity": "company:acme"}
+    for source, held, start in (("old", "disinterest", "2010-01-01"), ("new", "preference", "2015-01-01")):
+        stated = {**stance, "stance": held, "event_time": start}
+        await capped.insert.facts({"entities": people[:2], "preferences": [stated]}, source_id=source)
+    await capped.sources.erase("new")
+    [back] = (await capped.preferences.list()).items
     return {
+        "stance": [
+            [v.stance, v.revision, v.is_current, json_iso(v.event_time), json_iso(v.invalidated_at)]
+            for v in await capped.preferences.versions(back.id)
+        ],
         "plan": counts(plan),
         "done": [*counts(done), done.deleted_relation_versions],
         "left": [s.source_id for s in (await g.sources.list()).items],
@@ -8527,6 +8537,39 @@ async def snapshot_case(graph):
             {**entity, "props": {**entity["props"], "created_at": "yesterday"}},
             {"kind": "end", "nodes": 1, "edges": 0},
         ],
+    ]
+    merge = {"survivor_id": "a", "absorbed_id": "b", "created_at": "2024-01-01"}
+    fields = [
+        ("Chunk", {"index": 0, "text": 123}),
+        ("Chunk", {"index": "x", "text": "a"}),
+        ("Chunk", {"index": 0, "text": "a", "start_offset": "0"}),
+        ("EntityEmbedding", {"vector": ["a"]}),
+        ("DecisionStep", {"order": 0}),
+        ("Source", {"source_id": None}),
+        ("SourceVersion", {"replaced_at": "soon"}),
+        ("Entity", {"aliases": "Ann"}),
+        ("Entity", {"external_ids_json": '{"crm": 5}'}),
+        ("Entity", {"history_json": "[NaN]"}),
+        ("SourceVersion", {"applied_json": '{"a": NaN}', "replacements_json": "[5]"}),
+        ("SourceVersion", {"replacements_json": "[5]"}),
+        ("EntityMerge", {**merge, "confidence": "0.5", "note": 5}),
+        ("EntityMerge", {**merge, "confidence": "high"}),
+        ("EntityMerge", {**merge, "undo_json": '{"a": NaN}'}),
+        ("EntityMergeEntry", {"merge_id": "m", "kind": "source", "seq": 0, "value_json": "{}"}),
+        ("EntityMergeEntry", {"merge_id": "m", "kind": "rewrite", "seq": 0, "value_json": "{}"}),
+        ("EntityMergeEntry", {"merge_id": "m", "kind": "other", "seq": 0, "value_json": "{}"}),
+        ("GraphSchedule", {"m202701": 0}),
+        ("GraphSchedule", {"ids": "{}", "m202701": 2**53}),
+        ("EntityMerge", {**merge, "rewrite_entries": 2**53}),
+        ("Entity", {"relevance": float("nan")}),
+    ]
+    bad += [
+        [
+            rows[0],
+            {"kind": "node", "label": label, "props": {"id": "n", **props}},
+            {"kind": "end", "nodes": 1, "edges": 0},
+        ]
+        for label, props in fields
     ]
     return {
         "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],

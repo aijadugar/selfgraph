@@ -2,7 +2,15 @@ import { existsSync, type Stats, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { SelfGraph } from "./client.js";
-import { internalError, maskUri, SelfGraphError, StoreError, splitScheme, surfaceHint } from "./errors.js";
+import {
+  internalError,
+  maskUri,
+  SelfGraphError,
+  StoreError,
+  selfgraphCommand,
+  splitScheme,
+  surfaceHint,
+} from "./errors.js";
 import { entryStates, llmServerPackages, writable } from "./install.js";
 import { packageRequire } from "./internal/optional.js";
 import { pyRepr } from "./internal/py.js";
@@ -36,7 +44,7 @@ const EXTRAS: Record<string, string> = {
   mcp: "@modelcontextprotocol/sdk",
   postgres: "pg",
 };
-const INIT = "selfgraph init, with the same flags";
+const INIT = `${selfgraphCommand()} init, with the same flags`;
 
 /**
  * Name the store the settings open and where its data is.
@@ -239,6 +247,8 @@ export async function doctorReport(given: GraphSettings): Promise<{ ok: boolean;
   const agents = entryStates(process.cwd(), homedir());
   rows.push(...agents.map((row) => check("agents", ...row)));
   if (!agents.length)
-    rows.push(check("agents", "ok", "no agent config here starts selfgraph; selfgraph install AGENT adds it"));
+    rows.push(
+      check("agents", "ok", `no agent config here starts selfgraph; ${selfgraphCommand()} install AGENT adds it`),
+    );
   return { ok: rows.every((row) => row.status !== "fail"), checks: rows };
 }

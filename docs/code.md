@@ -1079,6 +1079,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   an earlier index of the file stays as it was. Other files link only to what that
   index holds.
 
+A second index of an unchanged folder with the same options skips parsing and returns
+the recorded result, unless something else wrote to the namespace in between. The
+record is kept per SDK: after a run from the other SDK, the next run parses again.
+The read-only `postgres` store keeps no record, so parsing is never skipped there.
+
 Each file that retired relations adds one `fact_retired_by_source` warning that
 counts them, such as `40 relations were retired: source util/text.py was
 removed`, and its `source_diff.retired` lists their ids. `totals.retired` sums

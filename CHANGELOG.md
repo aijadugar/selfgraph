@@ -55,6 +55,8 @@ under Unreleased here.
 - The MCP `maintenance_decay` tool returns at most the 50 lowest entity and relation scores, with `counts` and `truncated`; `full_result: true` returns every score. The MCP tools refuse `globs: []` on `sync_folder` and `tables: []` on `draft_schema_from_tables`. **Python**: the MCP server no longer answers `prompts/*`, `resources/*`, or `subscriptions/*`, which it never served anything for (#2020).
 - `search -`, `retrieve -`, and `query -` read the query from stdin instead of using `-` as the query (#2014).
 - `install claude` in a project fails with `invalid_argument` when a skill file is a symlink to another file, instead of writing through it and overwriting that file (#2146).
+- A new SQLite file uses 16 KB pages and a node table with row ids; existing files keep their layout (#2136).
+- `CodeIndexState` is a reserved label, so it cannot be used as an entity type (#2137).
 
 ### Fixed
 
@@ -66,6 +68,7 @@ under Unreleased here.
 - With `rerank="embeddings"`, `retrieve` uses the embedder to choose the passages and not only to reorder the chosen ones, and keeps the three that match the words best first. It embeds up to about 100 passages for each query (#2165).
 - `search` and `retrieve` rank a passage that is about the subject of a query above one that only names it: a repeated word counts more, and scores of passages change (#2167).
 - `retrieve` quotes later passages as extracts, so more sources fit: after the first 30% of `budget_tokens`, a long passage is cut to its best run of whole sentences. The `text`, `start_offset`, and `end_offset` of its record cover only the extract. `max_passages` is 40 by default, and a `reranker=` gets as many. Filler words of a question count less when passages are scored (#2183).
+- A preference that comes back after `sources.erase` deletes the opposite stance that superseded it starts from its own start again, not from the time of the erase, so `as_of` reads have no gap (#1978).
 
 ## 0.4.0
 

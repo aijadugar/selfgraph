@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from helpers import AUTO_COMMIT, WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
+from helpers import AUTO_COMMIT, KUZU, SQLITE, WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
 from pydantic import TypeAdapter
 
 from selfgraph import (
@@ -18,16 +18,22 @@ from selfgraph import (
     SnapshotRow,
     SQLiteStore,
     ValidationError,
+    _ops,
     relation_id,
 )
 from selfgraph._serde import (
     L_CHUNK,
+    L_EMBEDDING,
     L_ENTITY,
     L_EVIDENCE,
     L_MERGE,
+    L_MERGE_ENTRY,
+    L_PROFILE,
+    L_SCHEDULE,
     L_SCHEMA,
     L_SOURCE,
     L_SOURCE_VERSION,
+    L_STEP,
     L_TOMBSTONE,
     L_TRACE,
     LABELS,
@@ -281,29 +287,92 @@ def test_import_snapshot_refuses_a_row_a_read_would_reject_before_writing():
     g, _ = _filled()
     run(g.preferences.create("person:ann", "employer", "company:acme"))
     run(g.decisions.create("Join Acme", steps=[ANN_ACME], actor_entity="person:ann"))
+    run(g.entities.create("Anna", "Person"))
+    run(g.relations.create("person:anna", "KNOWS", "company:acme", event_time=utc(2099, 1)))
+    run(g.entities.merge("person:ann", "person:anna"))
+    run(_ops.store_embeddings(g.store, g.namespace, {"person:ann": ("k", [0.5, 2.0])}))
     rows = _rows(g)
     back = _graph()
-    picks = [
-        next(i for i, r in enumerate(rows) if r.get("label") == L_ENTITY),
-        next(i for i, r in enumerate(rows) if r.get("label") == L_TRACE),
-        next(i for i, r in enumerate(rows) if r.get("type") == "WORKS_AT"),
-        next(i for i, r in enumerate(rows) if r.get("type") == "PREFERS"),
+    cases = [
+        (L_CHUNK, "text", 123, "a string"),
+        (L_CHUNK, "text", None, "a string"),
+        (L_CHUNK, "index", "first", "a whole number"),
+        (L_CHUNK, "end_offset", "9", "a whole number"),
+        (L_ENTITY, "created_at", "yesterday", "an ISO 8601 date or time"),
+        (L_ENTITY, "aliases", ["Ann", 5], "a list of strings"),
+        (L_ENTITY, "external_ids_json", '{"crm": 5}', "a JSON object of strings"),
+        (L_ENTITY, "history_json", [], "the text of a JSON array"),
+        (L_EVIDENCE, "values_json", "[]", "a JSON object"),
+        (L_EVIDENCE, "confidence", "high", "a number"),
+        (L_SOURCE, "source_id", 5, "a string"),
+        (L_SOURCE_VERSION, "replaced_at", "soon", "an ISO 8601 date or time"),
+        (L_SOURCE_VERSION, "applied_json", "{", "the text of a JSON object"),
+        (L_SOURCE_VERSION, "replacements_json", "{}", "a JSON array of objects"),
+        (L_MERGE, "note", 5, "a string"),
+        (L_MERGE, "matched_json", "[5]", "a JSON array of strings"),
+        (L_MERGE, "confidence", "high", "a number"),
+        (L_MERGE_ENTRY, "kind", "other", "'source' or 'rewrite'"),
+        (L_MERGE_ENTRY, "value_json", '{"kind": "relation"}', "a JSON object with a kind and an id"),
+        (L_SCHEDULE, "ids", None, "a JSON object of strings"),
+        (L_SOURCE_VERSION, "replacements_json", "[5]", "a JSON array of objects"),
+        (L_SOURCE_VERSION, "applied_json", '{"a": NaN}', "the text of a JSON object"),
+        (L_MERGE, "undo_json", '{"a": NaN}', "the text of a JSON object"),
+        (L_ENTITY, "history_json", "[NaN]", "the text of a JSON array"),
+        (L_STEP, "order", None, "a whole number"),
+        (L_PROFILE, "subject_entity", 5, "a string"),
+        (L_EMBEDDING, "vector", ["a"], "a list of numbers"),
+        (L_SCHEDULE, "m209901", "x", "a whole number up to 1000000"),
+        (L_SCHEDULE, "m209901", 2**53, "a whole number up to 1000000"),
+        (L_MERGE, "rewrite_entries", 1_000_001, "a whole number up to 1000000"),
+        (L_MERGE, "source_entries", 2**53, "a whole number up to 1000000"),
+        (L_ENTITY, "relevance", float("nan"), "a finite number"),
+        ("WORKS_AT", "relevance", float("inf"), "a finite number"),
+        (L_TRACE, "title", 5, "a string"),
+        ("WORKS_AT", "certified_by", 5, "a string"),
+        ("PREFERS", "strength", "strong", "a finite number"),
+        (L_TRACE, "status", "paused", None),
     ]
-    for i in picks:
+    for kind, name, value, holds in cases:
+        i = next(i for i, r in enumerate(rows) if kind in (r.get("label"), r.get("type")))
         row = rows[i]
-        what = f"{row['label']} node" if row["kind"] == "node" else f"{row['type']} edge"
-        bad = [*rows[:i], {**row, "props": {**row["props"], "created_at": "yesterday"}}, *rows[i + 1 :]]
+        what = f"{kind} {row['kind']} {row['props']['id']!r}"
+        bad = [*rows[:i], {**row, "props": {**row["props"], name: value}}, *rows[i + 1 :]]
         with pytest.raises(ValidationError) as err:
             run(back.import_snapshot(bad))
+        problem = f"{what} whose {name} is not {holds}" if holds else f"a malformed {what} that reads would reject"
         assert (str(err.value), err.value.code, err.value.field) == (
-            f"snapshot row {i} holds a malformed {what} {row['props']['id']!r} that reads would reject; "
-            "nothing was written",
+            f"snapshot row {i} holds {problem}; nothing was written",
             "invalid_argument",
             "snapshot",
         )
     assert _rows(back)[1:] == [END]
     assert run(back.import_snapshot(rows)).edges == rows[-1]["edges"]
-    assert _rows(back)[1:] == rows[1:]
+    assert json.dumps(_rows(back)[1:], sort_keys=True) == json.dumps(rows[1:], sort_keys=True)
+
+
+@pytest.mark.skipif(not (SQLITE or KUZU), reason="a server store does not take an object or a mixed list as a property")
+def test_import_snapshot_takes_values_that_reads_convert():
+    g, _ = _filled()
+    run(g.entities.create("Anna", "Person"))
+    run(g.entities.merge("person:ann", "person:anna"))
+    run(_ops.store_embeddings(g.store, g.namespace, {"person:ann": ("k", [float("nan"), float("inf")])}))
+    rows = _rows(g)
+    back = _graph()
+    run(back.import_snapshot(rows))
+    assert json.dumps(_rows(back)[1:], sort_keys=True) == json.dumps(rows[1:], sort_keys=True)
+    for row in rows[1:-1]:
+        props = row["props"]
+        props.update({key: str(props[key]) for key in ("index", "seq", "revision") if key in props})
+        if row.get("label") == L_MERGE:
+            props["confidence"] = str(props["confidence"])
+        if row.get("label") == L_EMBEDDING:
+            props["vector"] = [None, "1", 2]
+        if row.get("label") == L_EVIDENCE:
+            props["end_offset"] = 2**53
+        props.update({key: json.loads(props[key]) for key in ("properties_json", "matched_json") if key in props})
+    converted = _graph()
+    run(converted.import_snapshot(rows))
+    assert _view(converted, instant()) == _view(back, instant())
 
 
 def test_import_snapshot_refuses_a_schema_a_read_would_reject_before_writing():

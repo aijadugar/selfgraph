@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 from helpers import AB_FACTS, extracting_llm, run
@@ -945,3 +945,48 @@ def test_read_only_store_on_a_missing_file_is_database_not_found(tmp_path):
         SQLiteStore(str(path), read_only=True)
     assert (raised.value.code, raised.value.field) == ("database_not_found", "uri")
     assert not path.exists()
+
+
+def test_many_entities_are_written_and_keyed_in_blocks(tmp_path):
+    store = SQLiteStore(str(tmp_path / "blocks.sqlite"))
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    statements = []
+    execute = store._execute
+    store._execute = lambda sql, *args: statements.append(sql) or execute(sql, *args)
+    facts = {"entities": [{"type": kind, "name": f"{kind} {i}"} for kind in ("Person", "Company") for i in range(300)]}
+    run(g.insert.facts(facts))
+    assert len([sql for sql in statements if sql.startswith(("INSERT", "DELETE"))]) < 60
+    rows = {
+        table: run(store._rows(f"SELECT count(DISTINCT id) AS n FROM {table}"))[0]["n"]
+        for table in ("entity_keys", "entity_terms_v5", "entity_terms_v5_dirty")
+    }
+    assert rows == {"entity_keys": 600, "entity_terms_v5": 600, "entity_terms_v5_dirty": 0}
+    assert [m.entity.id for m in run(g.entities.find("Company 299", limit=1))] == ["company:company-299"]
+    run(g.close())
+
+
+@pytest.mark.parametrize("page_size", [4096, 16384])
+def test_the_log_is_copied_at_the_same_size_whatever_the_page_size(tmp_path, page_size):
+    path = str(tmp_path / "pages.sqlite")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA page_size = {page_size}")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("CREATE TABLE older(x)")
+    store = SQLiteStore(path)
+    g = SelfGraph(store=store, namespace="sq")
+
+    def log_mb():
+        pages = store._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        return pages * store._conn.execute("PRAGMA page_size").fetchone()[0] / 2**20
+
+    assert run(store._rows("PRAGMA page_size"))[0]["page_size"] == page_size
+    assert run(store._off(log_mb)) == 32
+    run(g.insert.text("Ann works at Acme.", source_id="a.md"))
+    during = []
+    write = store._write_words
+    store._write_words = lambda *args: during.append(log_mb()) or write(*args)
+    assert run(g.search("Acme")).hits
+    assert during == [64]
+    assert run(store._off(log_mb)) == 32
+    run(g.close())

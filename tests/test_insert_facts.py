@@ -486,9 +486,9 @@ def test_relation_id_preflight_batches_kuzu_reads(monkeypatch):
     single_reads = []
 
     async def capture(query, params=None, **kwargs):
-        if "r.sid IN $ids" in query:
-            batches.append(len(params["ids"]))
-        if "r.sid = $sid" in query and "RETURN r.doc" in query:
+        if "MATCH (e:E {pk:seek})" in query:
+            batches.append(len(params["pks"]))
+        if "r.sid IN $ids" in query or ("r.sid = $sid" in query and "RETURN r.doc" in query):
             single_reads.append(query)
         return await original(query, params, **kwargs)
 

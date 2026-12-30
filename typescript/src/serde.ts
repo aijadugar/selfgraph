@@ -59,7 +59,7 @@ const str = (v: unknown): string => {
 const optStr = (v: unknown): string | null => (v === undefined || v === null ? null : (v as string));
 const INT_TEXT = /^[+-]?\d(?:_?\d)*$/;
 const FLOAT_TEXT = /^[+-]?(?:\d(?:_?\d)*(?:\.\d(?:_?\d)*|\.)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/;
-const pyInt = (v: unknown): number => {
+export const pyInt = (v: unknown): number => {
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "bigint") {
     const n = Number(v);
@@ -77,7 +77,7 @@ const pyInt = (v: unknown): number => {
   if (!Number.isFinite(n)) throw new Error();
   return n;
 };
-const pyFloat = (v: unknown): number => {
+export const pyFloat = (v: unknown): number => {
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "bigint") {
     const n = Number(v);
@@ -106,7 +106,7 @@ const date = (v: unknown): Date => {
   if (value === null) throw new Error();
   return value;
 };
-const count = (v: unknown): number =>
+export const count = (v: unknown): number =>
   pyInt(v === undefined || v === null || v === false || v === 0 || v === "" ? 0 : v);
 const reqBool = (v: unknown): boolean => {
   if (v === undefined) throw new Error();

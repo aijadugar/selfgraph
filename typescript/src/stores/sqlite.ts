@@ -16,6 +16,7 @@ import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, pyStr, pyStrip } from "../
 import { sleep } from "../internal/time.js";
 import { L_CHUNK, L_ENTITY, L_SOURCE_VERSION, R_HAS_CHUNK } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
+import { batches } from "../ops.js";
 import {
   type AnswerVocabulary,
   type CountEdgesOptions,
@@ -52,7 +53,7 @@ import { type PlanOps, renderPlan } from "./plans.js";
 
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS nodes(ns TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, doc TEXT NOT NULL, " +
-    "PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    "PRIMARY KEY(ns, id))",
   "CREATE INDEX IF NOT EXISTS nodes_label ON nodes(label, ns, id)",
   "CREATE TABLE IF NOT EXISTS edges(seq INTEGER PRIMARY KEY, ns TEXT NOT NULL, sid TEXT, etype TEXT NOT NULL, " +
     "from_id TEXT NOT NULL, to_id TEXT NOT NULL, is_current INTEGER, revision INTEGER, doc TEXT NOT NULL)",
@@ -161,6 +162,7 @@ const SCHEMA_NAMES = Array.from(
 );
 const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
+const ROWS = 200;
 const BUSY_MS = 5000;
 const MAX_BACKOFF_MS = 100;
 const NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls";
@@ -179,6 +181,7 @@ const PLAN_OPS: PlanOps = {
   in: (column, param) => `${column} IN (SELECT value FROM json_each(${param}))`,
   starts_with: (column, param) => `instr(${column}, ${param}) = 1`,
 };
+const byKey = (a: unknown[], b: unknown[]): number => ((a[1] as string) < (b[1] as string) ? -1 : 1);
 const marks = (values: readonly unknown[]): string => values.map(() => "?").join(", ");
 const flag = (value: unknown): number | null => (value == null ? null : value ? 1 : 0);
 const bind = (value: unknown): SQLInputValue =>
@@ -390,8 +393,11 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
       this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);
       if (this.path !== ":memory:" && !readOnly) {
+        this.db.exec("PRAGMA page_size = 16384");
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
+        this.checkpointEvery(32);
+        this.db.exec("PRAGMA cache_size = -16384");
         this.db.exec("PRAGMA secure_delete = ON");
       }
       this.db.exec("PRAGMA busy_timeout = 0");
@@ -495,6 +501,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return this.execute(sql, params) as CypherRow[];
   }
 
+  /**
+   * Set how large the log grows before SQLite copies it into the file, whatever page size the file has.
+   *
+   * @param megabytes (number): the log size.
+   */
+  private checkpointEvery(megabytes: number): void {
+    const { page_size } = this.db.prepare("PRAGMA page_size").get() as { page_size: number };
+    this.db.exec(`PRAGMA wal_autocheckpoint = ${Math.floor((megabytes * 2 ** 20) / page_size)}`);
+  }
+
   private read(sql: string, params: readonly unknown[] | Props = []): Promise<CypherRow[]> {
     return this.retry(() => this.rows(sql, params));
   }
@@ -588,7 +604,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           } catch {
             continue;
           }
-          this.writeKeys(row.ns as string, row.id as string, props);
+          this.writeKeys(row.ns as string, new Map([[row.id as string, props]]));
         }
       }
       if (!TERM_NAMES.every((name) => this.schemaNames().has(name))) {
@@ -613,17 +629,43 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Replace the key rows of one entity, one per lookup key, so entitiesMatching reads it without a scan.
+   * Insert rows a block per statement, since a statement per row costs more than the row.
+   *
+   * @param into (string): the table and its columns.
+   * @param rows (readonly unknown[][]): one value per column.
+   * @param conflict (string): the ON CONFLICT clause, or "" for none.
+   */
+  private insert(into: string, rows: readonly unknown[][], conflict = ""): void {
+    for (const block of batches(rows, ROWS)) {
+      const values = Array(block.length)
+        .fill(`(${marks(block[0]!)})`)
+        .join(", ");
+      this.write(`INSERT INTO ${into} VALUES ${values}${conflict}`, block.flat());
+    }
+  }
+
+  /**
+   * Replace the lookup-key and answer-key rows of some entities, so neither table needs a scan to be read.
    *
    * @param ns (string): namespace.
-   * @param id (string): the entity id.
-   * @param props (Props): the encoded entity properties.
+   * @param entities (ReadonlyMap<string, Props>): the encoded entity properties by id, at most one batch.
    */
-  private writeKeys(ns: string, id: string, props: Props): void {
-    this.write("DELETE FROM entity_keys WHERE ns = ? AND id = ?", [ns, id]);
-    for (const key of [...entityKeys(props)].sort()) {
-      this.write("INSERT INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", [ns, key, id]);
-    }
+  private indexEntities(ns: string, entities: ReadonlyMap<string, Props>): void {
+    if (this.keyed) this.writeKeys(ns, entities);
+    if (this.termed) this.writeTerms(ns, entities);
+  }
+
+  /**
+   * Replace the key rows of some entities, one per lookup key, so entitiesMatching reads them without a scan.
+   *
+   * @param ns (string): namespace.
+   * @param entities (ReadonlyMap<string, Props>): the encoded entity properties by id, at most one batch.
+   */
+  private writeKeys(ns: string, entities: ReadonlyMap<string, Props>): void {
+    const ids = [...entities.keys()];
+    this.write(`DELETE FROM entity_keys WHERE ns = ? AND id IN (${marks(ids)})`, [ns, ...ids]);
+    const rows = [...entities].flatMap(([id, props]) => [...entityKeys(props)].map((key) => [ns, key, id]));
+    this.insert("entity_keys(ns, key, id)", rows.sort(byKey));
   }
 
   /**
@@ -643,23 +685,23 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private createTerms(): void {
     for (const stmt of TERMS) this.write(stmt);
     for (const row of this.rows("SELECT ns, id, doc FROM nodes WHERE label = ?", [L_ENTITY])) {
-      this.writeTerms(row.ns as string, row.id as string, JSON.parse(row.doc as string) as Props);
+      this.writeTerms(row.ns as string, new Map([[row.id as string, JSON.parse(row.doc as string) as Props]]));
     }
   }
 
   /**
-   * Replace an entity's rows in the answer-key table with the keys of its names.
+   * Replace some entities' rows in the answer-key table with the keys of their names.
    *
    * @param ns (string): namespace.
-   * @param id (string): entity id.
-   * @param props (Props): the entity's encoded properties.
+   * @param entities (ReadonlyMap<string, Props>): the encoded entity properties by id, at most one batch.
    */
-  private writeTerms(ns: string, id: string, props: Props): void {
-    this.dropTerms(ns, [id]);
-    const names = [props.name, ...((props.aliases as unknown[] | undefined) ?? [])];
-    for (const key of [...answerKeys(names.filter((n) => typeof n === "string"))].sort(comparePy)) {
-      this.write("INSERT INTO entity_terms_v5(ns, key, id) VALUES (?, ?, ?)", [ns, key, id]);
-    }
+  private writeTerms(ns: string, entities: ReadonlyMap<string, Props>): void {
+    this.dropTerms(ns, [...entities.keys()]);
+    const rows = [...entities].flatMap(([id, props]) => {
+      const names = [props.name, ...((props.aliases as unknown[] | undefined) ?? [])];
+      return [...answerKeys(names.filter((n) => typeof n === "string"))].map((key) => [ns, key, id]);
+    });
+    this.insert("entity_terms_v5(ns, key, id)", rows.sort(byKey));
   }
 
   /**
@@ -700,9 +742,9 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
             }
             if (typeof props !== "object" || props === null) throw storedDataError({ id, ns });
           }
-          if (this.keyed) this.writeKeys(ns, id, props);
+          if (this.keyed) this.writeKeys(ns, new Map([[id, props]]));
           if (row.doc == null) this.dropTerms(ns, [id]);
-          else this.writeTerms(ns, id, props);
+          else this.writeTerms(ns, new Map([[id, props]]));
         }
       });
     } catch (exc) {
@@ -801,7 +843,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       for (let i = 0; i < count; i++) {
         await super.transaction(async () => {
           await this.atomic(() => {
-            this.rows("PRAGMA wal_autocheckpoint = 16000");
+            this.checkpointEvery(64);
             const rows = this.rows(sql, [R_HAS_CHUNK, ns, BATCH, L_CHUNK]);
             this.dropWords(
               ns,
@@ -812,7 +854,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
               rows.filter((r) => r.doc != null),
             );
           });
-          this.rows("PRAGMA wal_autocheckpoint = 1000");
+          this.checkpointEvery(32);
           await new Promise((resolve) => setImmediate(resolve));
         });
       }
@@ -827,7 +869,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (exc instanceof TransientError || (exc instanceof StoreError && exc.code === "read_only_store")) return null;
       throw exc;
     } finally {
-      if (!this.closed) this.rows("PRAGMA wal_autocheckpoint = 1000");
+      if (!this.closed) this.checkpointEvery(32);
     }
   }
 
@@ -1083,6 +1125,18 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     await this.upsertNodes(ns, label, [[id, props]], options);
   }
 
+  /**
+   * Merge the nodes of several types in one call, since the node table has no second label to group them by.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): node label.
+   * @param byType (ReadonlyMap<string, readonly NodeRow[]>): [node id, properties] pairs by type.
+   */
+  async upsertTypedNodes(ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>): Promise<void> {
+    for (const type of byType.keys()) quoteLabel(type);
+    await this.upsertNodes(ns, label, [...byType.values()].flat());
+  }
+
   override async upsertNodes(
     ns: string,
     label: string,
@@ -1092,14 +1146,13 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     if (options.extra_label != null) quoteLabel(options.extra_label);
     for (const [, props] of rows) requireKeys(props);
     await this.atomic(() => {
-      for (const [id, props] of rows) {
-        this.write(
-          "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) " +
-            "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
-          [ns, id, label, jv(props)],
+      for (const batch of batches(rows, ROWS)) {
+        this.insert(
+          "nodes(ns, id, label, doc)",
+          batch.map(([id, props]) => [ns, id, label, jv(props)]),
+          " ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
         );
-        if (this.keyed && label === L_ENTITY) this.writeKeys(ns, id, props);
-        if (label === L_ENTITY && this.termed) this.writeTerms(ns, id, props);
+        if (label === L_ENTITY) this.indexEntities(ns, new Map(batch));
       }
     });
   }

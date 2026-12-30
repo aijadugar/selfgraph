@@ -549,6 +549,7 @@ const jv = (value: unknown): string => pyJsonDumps(value, { ensureAscii: false, 
 
 const BY_SID = "MATCH (a:N {pk:$src})-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid";
 const MERGE_EDGE_KEY = " WITH a, row, row.k AS k MERGE (e:E {pk: k}) SET e.src = a.pk";
+const STORED_EDGE_KEYS = "UNWIND $pks AS seek MATCH (e:E {pk:seek}) RETURN e.pk AS pk";
 const UPSERT_NODES =
   "UNWIND $rows AS row WITH row, row.pk AS k MERGE (n:N {pk: k}) " +
   "SET n.id = row.id, n.ns = $ns, n.label = $label, n.doc = row.doc";
@@ -1333,7 +1334,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     const found = new Set<string>();
     for (const batch of batches([...new Set(ids)], SEEK_BATCH)) {
       const res = await this._run(
-        this.on(label, "MATCH (n:N) WHERE n.pk IN $pks AND n.label = $label RETURN n.pk AS pk"),
+        this.on(label, "UNWIND $pks AS seek MATCH (n:N {pk:seek}) WHERE n.label = $label RETURN n.pk AS pk"),
         {
           pks: batch.map((id) => pk(ns, id)),
           label,
@@ -1441,6 +1442,20 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     }
   }
 
+  /**
+   * Find which edge keys are stored.
+   *
+   * @param keys (readonly string[]): the edge keys.
+   * @return (Promise<Set<string>>): the stored ones.
+   */
+  private async storedEdgeKeys(keys: readonly string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    for (const batch of batches(keys, SEEK_BATCH)) {
+      for (const row of (await this._run(STORED_EDGE_KEYS, { pks: batch })).rows) found.add(row.pk as string);
+    }
+    return found;
+  }
+
   async removeNodeLabel(): Promise<void> {}
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
@@ -1448,18 +1463,20 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     if (skip > MAX_SKIP) return [];
     const where = ["n.ns = $ns", "n.label = $label"];
     const params: Props = { ns, label };
-    whereDocEquals("n", equals, where, params);
-    whereDocAnyOf(ns, any_of, where, params);
-    whereAfter("n.id", id_gt, where, params);
+    const { id: ids, ...others } = any_of ?? {};
     let match = "MATCH (n:N)";
-    const ids = any_of?.id;
+    let filters: Record<string, readonly unknown[]> | null | undefined = any_of;
     if (typeof equals?.id === "string") {
       params.seek = pk(ns, equals.id);
       match = "MATCH (n:N {pk:$seek})";
-    } else if (ids?.length && new Set(ids).size === 1) {
-      params.seek = pk(ns, ids[0] as string);
-      match = "MATCH (n:N {pk:$seek})";
+    } else if (ids?.length) {
+      params.seek = [...new Set(ids)].map((id) => pk(ns, id as string));
+      match = "UNWIND $seek AS seek MATCH (n:N {pk:seek})";
+      filters = others;
     }
+    whereDocEquals("n", equals, where, params);
+    whereDocAnyOf(ns, filters, where, params);
+    whereAfter("n.id", id_gt, where, params);
     const res = await this._run(
       this.on(
         label,
@@ -1710,9 +1727,14 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     ids: readonly string[],
   ): Promise<EdgeRow[] | null> {
     if (ids.length > 256) return null;
-    if (!ids.length) return [];
+    let stored = ids;
+    if (this.edgeKeys && ids.length) {
+      const keys = new Map(ids.map((id) => [pk(ns, id), id]));
+      stored = [...(await this.storedEdgeKeys([...keys.keys()]))].map((key) => keys.get(key)!);
+    }
+    if (!stored.length) return [];
     const where = ["r.ns = $ns", "r.sid IN $ids"];
-    const params: Props = { ns, ids };
+    const params: Props = { ns, ids: stored };
     for (const [alias, label] of [
       ["a", fromLabel],
       ["b", toLabel],

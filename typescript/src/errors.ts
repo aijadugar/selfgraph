@@ -318,12 +318,12 @@ export class SelfGraphError extends Error {
   }
 
   /**
-   * How to repair this error's code, as its docs section says.
+   * How to repair this error's code, as its docs section says, naming the command that runs this CLI.
    *
    * @return (string): the repair.
    */
   get hint(): string {
-    return HINTS[this.code];
+    return HINTS[this.code].replaceAll("`selfgraph ", `\`${selfgraphCommand()} `);
   }
 
   /**
