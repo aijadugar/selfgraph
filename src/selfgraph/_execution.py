@@ -6,13 +6,17 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from .models import InsertWarning
 
 _WRITE_WARNINGS: ContextVar[list[InsertWarning] | None] = ContextVar("selfgraph_write_warnings", default=None)
 
 _ACTIVE: ContextVar[dict[int, list[bool]] | None] = ContextVar("selfgraph_execution", default=None)
 
-_WRITING: ContextVar[frozenset[int]] = ContextVar("selfgraph_writing", default=frozenset())
+_WRITING: ContextVar[dict[int, Future[None]] | None] = ContextVar("selfgraph_writing", default=None)
+
+_CLOSING: ContextVar[frozenset[Future[None]]] = ContextVar("selfgraph_closing", default=frozenset())
 
 
 _Method = TypeVar("_Method", bound=Callable[..., Awaitable[Any]])
