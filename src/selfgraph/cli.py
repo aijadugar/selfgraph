@@ -3286,7 +3286,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("id", help="the source id")
     sr.add_argument("--at", type=_time("at"), help=f"when the source stopped stating its facts (default now; {_ISO})")
     sr.set_defaults(func=lambda g, a: g.sources.retire(a.id, at=a.at))
-    se = src.add_parser("erase", help="erase a source, its passages, and the facts no other source backs, for good")
+    se = src.add_parser("erase", help="erase a source, its passages, and the facts only it wrote, for good")
     se.add_argument("id", help="the source id")
     se.add_argument("--yes", action="store_true", help="confirm the erase, which cannot be undone")
     se.add_argument("--dry-run", action="store_true", help="list what the erase would delete and write nothing")

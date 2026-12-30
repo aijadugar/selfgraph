@@ -1,7 +1,12 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import type { z } from "zod";
 import { StoreError } from "./errors.js";
-import type { GraphStore, MatchEdgesOptions, Props } from "./protocols.js";
+import { isPlainObject } from "./internal/py.js";
+import { toJsonable } from "./output.js";
+import type { GraphStore, LLMClient, MatchEdgesOptions, Props } from "./protocols.js";
+
+export { resetClock } from "./internal/time.js";
 
 export type StoreFactory = () => GraphStore | Promise<GraphStore>;
 
@@ -242,4 +247,65 @@ async function runCase(factory: StoreFactory, check: ContractCase): Promise<void
  */
 export function storeContract(factory: StoreFactory): Record<string, () => Promise<void>> {
   return Object.fromEntries(Object.entries(CASES).map(([name, check]) => [name, () => runCase(factory, check)]));
+}
+
+export const WALL_CLOCK_FIELDS: ReadonlySet<string> = new Set([
+  "at",
+  "certified_at",
+  "created_at",
+  "deleted_at",
+  "exported_at",
+  "invalidated_at",
+  "invalidated_known_at",
+  "now",
+  "relevance_at",
+  "retired_at",
+  "reverted_at",
+  "until",
+  "updated_at",
+]);
+const USER_FIELDS: ReadonlySet<string> = new Set(["properties", "metadata", "external_ids"]);
+
+/**
+ * An LLMClient for tests that returns prepared replies instead of calling a model. Each output schema SelfGraph asks for has one field, such as `entities` for the entities pass or `same` for entity resolution; the reply fills that field from `replies`, or with an empty array when it has none.
+ */
+export class FakeLLM implements LLMClient {
+  readonly calls: { system: string; user: string }[] = [];
+
+  /**
+   * @param replies (Record<string, unknown>): the value of each output field, such as { entities: [{ type: "Person", name: "Ann" }] }.
+   */
+  constructor(readonly replies: Record<string, unknown> = {}) {}
+
+  /**
+   * Record the prompt and return the prepared reply for the output's fields.
+   *
+   * @param args ({ system: string; user: string; output: z.ZodType<T> }): the prompts and the schema the reply must parse with.
+   * @return (Promise<T>): the reply.
+   */
+  async generate<T>({ system, user, output }: { system: string; user: string; output: z.ZodType<T> }): Promise<T> {
+    this.calls.push({ system, user });
+    const fields = Object.keys((output as unknown as { shape?: object }).shape ?? {});
+    return output.parse(
+      Object.fromEntries(fields.map((k) => [k, Object.hasOwn(this.replies, k) ? this.replies[k] : []])),
+    );
+  }
+}
+
+/**
+ * Turn a result into JSON with every wall-clock field that has a value replaced by "<time>", for snapshot tests.
+ *
+ * @param value (unknown): a result, or arrays and objects of them.
+ * @return (unknown): the JSON form of the value, with each key in WALL_CLOCK_FIELDS that is not null set to "<time>"; what you stored in properties, metadata, and external_ids stays as it is.
+ */
+export function scrubTimes(value: unknown): unknown {
+  const json = toJsonable(value);
+  if (Array.isArray(json)) return json.map(scrubTimes);
+  if (!isPlainObject(json)) return json;
+  return Object.fromEntries(
+    Object.entries(json).map(([k, v]) => {
+      if (WALL_CLOCK_FIELDS.has(k) && v !== null) return [k, "<time>"];
+      return [k, USER_FIELDS.has(k) ? v : scrubTimes(v)];
+    }),
+  );
 }

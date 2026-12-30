@@ -27,6 +27,8 @@ both SDKs. See [TypeScript](../typescript.md) for differences in names and setup
 | [Agent guide](../agents.md) | Set up, recall, and save, written for the agent. |
 | [MCP](../mcp.md) | The Model Context Protocol server. |
 | [Studio](../studio.md) | The local web app to browse a graph and its code, and repair it. |
+| [Integrations](../integrations.md) | Agent frameworks, web services, and notebooks. |
+| [Testing](../testing.md) | In-memory stores, a fake LLM, and times in snapshots. |
 | [Errors](../errors.md) | Exceptions, messages, and logging. |
 | [TypeScript](../typescript.md) | The npm package and how it differs from Python. |
 | [Exported names](exports.md) | Each exported type and helper that other pages only use, and where it is explained. |

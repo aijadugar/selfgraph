@@ -148,16 +148,23 @@ print(result.source_diff)  # kept, added, and retired relation ids
 - A relation with evidence from the new version, or from another source whose
   version was not itself replaced, stays current. Evidence added by hand always
   counts. So a fact two sources stated is retired once both are replaced without
-  it. A [certified](trust.md#certification) relation stays current too, with a
+  it. A relation also written without a source (by `relations.create`, or an
+  insert with no `source_id`) is never retired this way, whichever of the two
+  came first. The graph keeps a record of the hand write next to the source's
+  evidence; it is not listed as evidence and does not count in `source_count`.
+  A relation that `relations.end` ended, and that a source then stated again, is
+  retired with that source, but a hand write with an end still ahead holds until
+  then. A [certified](trust.md#certification) relation stays current too, with a
   `certified_kept` warning.
 - A property value only the older versions stated stops being current on an
   entity, and on a relation that stays current. It goes back to the newest value
-  a current source or a hand write gives, or is dropped when there is none. The
-  entity keeps the old value in its history and the relation gets a new revision
-  that starts at the new version's effective time, so `as_of` before the change
-  still reads it. A certified relation keeps its values, with a `certified_kept`
-  warning. A value written by hand that the source already stated goes with the
-  source.
+  a current source or a hand write gives, whichever of them came first, or is
+  dropped when there is none. The entity keeps the old value in its history and
+  the relation gets a new revision that starts at the new version's effective
+  time, so `as_of` before the change still reads it. A certified relation keeps
+  its values, with a `certified_kept` warning. A value set by `entities.update`
+  or `relations.update` on a fact only sources wrote is not recorded as a hand
+  write, so it goes with a source that already stated the same value.
 - An entity loses an alias a version of the source added once no current source
   states it, so a later fact about that name no longer lands on it. An alias the
   entity had before, one written by hand, and the name and aliases of an entity
@@ -204,8 +211,8 @@ print(result.source_diff)  # kept, added, and retired relation ids
   a `fact_retired_by_source` warning. A preference stops being current, and a decision is
   marked `reversed`.
   - One backed by another current source stays.
-  - One written without a source is never touched, even after a source states it too. Such
-    a decision also keeps its values when a source states others
+  - One also written without a source is never touched, whichever of the two came first. A
+    decision written without a source also keeps its values when a source states others
     ([decisions](resources.md#decisions)).
   - A hand edit, such as `preferences.update`, records no evidence, so it does not keep one
     a source stated.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ class Index:
     documents: list[Document] = field(default_factory=list)
     root: str = ""
     path: str = ""
+    digest: str = ""
 
 
 @dataclass
@@ -246,6 +248,7 @@ def _decode(buf: bytes, counts: _Counts) -> Index:
     @return (Index): the index; raises _Damaged for bytes that are not one.
     """
     index = Index()
+    index.digest = hashlib.sha256(buf).hexdigest()
     known = False
     for number, wire, a, b in _fields(buf, 0, len(buf)):
         if wire != 2 or number not in (1, 2):

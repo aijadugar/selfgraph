@@ -911,6 +911,7 @@ export class SelfGraph {
     return this.graph.read(async (store, ns) => {
       const evidence = new Map<string, Evidence[]>();
       for (const row of await ops.scan(ops.nodeListing(store, ns, L_EVIDENCE, {}))) {
+        if (ops.isHand(row)) continue;
         const records = evidence.get(row.target_id as string) ?? [];
         records.push(decodeEvidence(row));
         evidence.set(row.target_id as string, records);

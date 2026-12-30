@@ -13,7 +13,7 @@ from .._telemetry import counted
 from .._unicode import lower
 from ..errors import ValidationError
 from ..ids import _has_control, type_name
-from ..models import InsertWarning, Page, SchemaViolation
+from ..models import InsertWarning, Page, SchemaViolation, tool_signatures
 from ..schema import unknown_type_hint
 
 if TYPE_CHECKING:
@@ -177,6 +177,7 @@ class Resource:
         for name, fn in list(vars(cls).items()):
             if not name.startswith("_") and inspect.iscoroutinefunction(fn):
                 setattr(cls, name, counted(f"{cls.__name__.lower()}.{name}")(fn))
+        tool_signatures(cls)
 
     async def _catalog(self) -> tuple[dict[str, int], dict[str, int]] | None:
         """Read the store's count of each entity type and current relation type, when the store has a catalog read.

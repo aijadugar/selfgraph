@@ -69,6 +69,7 @@ class Walk:
     files: list[SourceFile] = field(default_factory=list)
     skipped: list[CodeSkip] = field(default_factory=list)
     notices: list[CodeNotice] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)
     ignored: int = 0
     entries: int = 0
     bytes: int = 0
@@ -551,6 +552,7 @@ def walk(
             )
             return
         found, failed = ignore_rules(directory, (at + rel).rstrip("/"), names)
+        out.rules.extend(found)
         local = [*rules[: len(rules) - len(extra)], *found, *extra]
         for name in failed:
             out.notices.append(
@@ -637,6 +639,7 @@ def walk(
         plain: set[str] = set()
         out.configs.append({})
         lead, outer, excluded, unread, _depends = outer_rules(root)
+        out.rules.extend(outer)
         prefix = prefixes[index]
         for name in unread:
             out.notices.append(

@@ -33,6 +33,10 @@ export const IRREGULAR = new Map([
   ["indice", "index"],
   ["matrice", "matrix"],
 ]);
+const PLURALS = new Map<string, string[]>();
+for (const [plural, single] of [...SINGULARS, ...IRREGULAR]) {
+  PLURALS.set(single, [...(PLURALS.get(single) ?? []), plural]);
+}
 const KEEP_S = new Set(["alias", "atlas", "bias", "canvas", "gas", "iris"]);
 const NOT_US_ENDINGS = ["menus", "fuses"];
 const NOT_US = new Set([
@@ -132,6 +136,18 @@ function stripPlural(token: string): string {
 export function stem(token: string): string {
   const base = stripPlural(token);
   return IRREGULAR.get(base) ?? base;
+}
+
+/**
+ * List pieces of which every token with a stem holds one, to rule out a text without splitting it into words.
+ *
+ * @param stemmed (string): what stem returns for the tokens.
+ * @return (string[]): the irregular plurals of the stem, and the part of each that no plural ending changes.
+ */
+export function stemParts(stemmed: string): string[] {
+  const irregular = PLURALS.get(stemmed) ?? [];
+  const bases = [stemmed, ...irregular, ...irregular.flatMap((plural) => PLURALS.get(plural) ?? [])];
+  return bases.map((base) => base.slice(0, base.length - (base.endsWith("is") ? 2 : base.endsWith("y") ? 1 : 0)));
 }
 
 /**

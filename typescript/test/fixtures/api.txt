@@ -1,0 +1,234 @@
+src/index.ts CODE_LIMITS: Readonly<CodeLimits>
+type src/index.ts CertificationInput = { readonly by: string; readonly at?: string | Date | null | undefined; readonly until?: string | Date | null | undefined; readonly note?: string | null | undefined; }
+type src/index.ts Chunking = "tokens" | "markdown"
+type src/index.ts CitationEvidence = RetrievalResult | { readonly evidence?: readonly CitationRecord[] | null | undefined; } | readonly CitationRecord[] | null
+type src/index.ts ContextFormat = "markdown" | "prompt" | "compact" | "json"
+type src/index.ts ContextLabel = "certified" | "conflict" | "unsourced" | "via_hub" | "reversed" | "superseded"
+type src/index.ts ContextRenderer = (data: ContextData) => string
+type src/index.ts ContradictionMode = "llm" | "off" | "warn" | "supersede"
+type src/index.ts CypherRow = { [x: string]: bigint | JsonValue; }
+src/index.ts DEFAULT_PROMPTS: Readonly<Record<ObjectType, PromptTemplate>>
+src/index.ts DEFAULT_SETTINGS: Readonly<GraphSettings>
+type src/index.ts DateTimeInput = string | Date
+type src/index.ts DecisionOut = { title: string; actor_entity: string | null; summary: string | null; rationale: string | null; outcome_entity: string | null; alternative_entities: string[]; status: "reversed" | "active" | "completed" | null; steps: StepOut[]; }
+type src/index.ts DecisionTraceInput = { readonly title: string; readonly id?: string | null | undefined; readonly steps?: readonly string[] | undefined; readonly actor_entity?: string | { readonly type: string; readonly name: string; } | null | undefined; readonly summary?: string | null | undefined; readonly rationale?: string | null | undefined; readonly outcome_entity?: string | { readonly type: string; readonly name: string; } | null | undefined; readonly alternative_entities?: readonly (string | { readonly type: string; readonly name: string; })[] | undefined; readonly status?: "reversed" | "active" | "completed" | null | undefined; readonly event_time?: string | Date | null | undefined; }
+type src/index.ts DecisionsOut = { decisions: DecisionOut[]; }
+src/index.ts Definition: ZodObject<{ name: ZodString; expression: ZodString; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; synonyms: ZodDefault<ZodArray<ZodString>>; certified: ZodDefault<ZodBoolean>; }, $strict>
+type src/index.ts Direction = "out" | "in" | "both"
+type src/index.ts EdgeWrite = readonly [type: string, fromId: string, toId: string, props: Props]
+type src/index.ts EmbedderArg = string | Embedder | LLMConfig
+type src/index.ts EmbeddingTask = { model?: EmbedderArg | undefined; enabled?: boolean | undefined; }
+type src/index.ts EmbeddingVectors = number[][]
+type src/index.ts EndReason = "superseded" | "ended" | "judge" | "source"
+type src/index.ts EntitiesOut = { entities: EntityOut[]; }
+type src/index.ts EntityInput = { readonly type: string; readonly name: string; readonly id?: string | null | undefined; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; } | { readonly name: string; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; readonly id: string; readonly type?: string | undefined; }
+type src/index.ts EntityOut = { type: string; name: string; aliases: string[] | null; }
+src/index.ts EntityType: ZodObject<{ name: ZodPipe<ZodString, ZodTransform<string, string>>; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; aliases: ZodDefault<ZodArray<ZodString>>; synonyms: ZodDefault<ZodArray<ZodString>>; properties: ZodDefault<ZodArray<ZodObject<{ name: ZodPipe<ZodString, ZodTransform<string, string>>; type: ZodDefault<ZodEnum<{ string: "string"; boolean: "boolean"; json: "json"; integer: "integer"; float: "float"; datetime: "datetime"; }>>; required: ZodDefault<ZodBoolean>; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; enum: ZodPipe<ZodOptional<ZodNullable<ZodReadonly<ZodArray<ZodString>>>>, ZodTransform<readonly string[] | undefined, readonly string[] | null | undefined>>; minimum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; maximum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; pattern: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | undefined, string | null | undefined>>; }, $strict>>>; parent: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; mappings: ZodDefault<ZodArray<ZodObject<{ source: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; table: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; column: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; }, $strict>>>; definitions: ZodDefault<ZodArray<ZodObject<{ name: ZodString; expression: ZodString; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; synonyms: ZodDefault<ZodArray<ZodString>>; certified: ZodDefault<ZodBoolean>; }, $strict>>>; certified: ZodDefault<ZodBoolean>; closed: ZodPipe<ZodOptional<ZodBoolean>, ZodTransform<true | undefined, boolean | undefined>>; }, $strict>
+type src/index.ts EntityUpdateFields = UpdateEntityFields
+type src/index.ts ErrorCode = "invalid_argument" | "unknown_key" | "credential_in_project" | "invalid_setting" | "llm_required" | "embedder_required" | "schema_required" | "schema_violation" | "schema_outdated" | "immutable_identity" | "external_id_conflict" | "unknown_reference" | "relation_certified" | "relation_invalidated" | "preference_invalidated" | "merge_reverted" | "merge_order" | "unfinished_move" | "invalid_cursor" | "invalid_resolver_decision" | "unbound_variable" | "unsupported_plan" | "read_only_query" | "remote_code_disabled" | "profile_required" | "tool_not_served" | "cypher_query_limit" | "cypher_run_limit" | "scan_too_large" | "delete_limit" | "missing_package" | "outdated_package" | "not_found" | "already_exists" | "extraction_failed" | "llm_rate_limited" | "llm_auth_failed" | "llm_model_not_found" | "invalid_llm_output" | "invalid_prompt_template" | "query_failed" | "inexact_value" | "invalid_stored_data" | "graph_closed" | "store_closed" | "store_unreachable" | "store_locked" | "store_migration_required" | "store_not_started" | "store_auth_failed" | "plan_limit" | "unsupported_store_version" | "database_not_found" | "wrong_engine" | "read_only_store" | "unsupported_read" | "graph_unavailable" | "write_too_large" | "write_conflict" | "store_busy" | "connection_lost" | "internal_error"
+type src/index.ts EvidenceInput = { readonly source_id: string; readonly chunk_id?: string | null | undefined; readonly quote?: string | null | undefined; readonly start_offset?: number | null | undefined; readonly end_offset?: number | null | undefined; readonly confidence?: number | null | undefined; readonly alignment?: "exact" | "normalized" | null | undefined; }
+type src/index.ts ExportFacts = { readonly decisions?: readonly DecisionTraceInput[] | undefined; readonly entities?: readonly ({ readonly type: string; readonly name: string; readonly id?: string | null | undefined; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; } | { readonly name: string; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; readonly id: string; readonly type?: string | undefined; })[] | undefined; readonly relations?: readonly RelationInput[] | undefined; readonly preferences?: readonly PreferenceInput[] | undefined; readonly exported_at?: string | Date | null | undefined; }
+type src/index.ts Extraction = { readonly entities?: readonly ({ readonly type: string; readonly name: string; readonly id?: string | null | undefined; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; } | { readonly name: string; readonly aliases?: readonly string[] | undefined; readonly external_ids?: { readonly [x: string]: string; } | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; readonly id: string; readonly type?: string | undefined; })[] | undefined; readonly relations?: readonly RelationInput[] | undefined; readonly preferences?: readonly PreferenceInput[] | undefined; readonly decisions?: readonly DecisionTraceInput[] | undefined; readonly extraction_fingerprint?: string | null | undefined; readonly exported_at?: string | Date | null | undefined; }
+type src/index.ts ExtractionInstructions = { entities?: string | null | undefined; relations?: string | null | undefined; preferences?: string | null | undefined; decisions?: string | null | undefined; }
+type src/index.ts ExtractionPrompts = { entities?: { system: string; user: string; version: string; } | null | undefined; relations?: { system: string; user: string; version: string; } | null | undefined; preferences?: { system: string; user: string; version: string; } | null | undefined; decisions?: { system: string; user: string; version: string; } | null | undefined; }
+type src/index.ts ExtractionTier = "llm" | "off" | "regex" | "spacy"
+type src/index.ts FactsInput = Omit<Extraction, "relations"> & { readonly relations?: readonly (Omit<RelationInput, "evidence"> & { readonly evidence?: readonly (Omit<EvidenceInput, "source_id"> & { readonly source_id?: string | undefined; })[] | undefined; })[] | undefined; }
+type src/index.ts HydraDBStoreOptions = BoltStoreOptions & { tenant?: string | null | undefined; sub_tenant?: string | null | undefined; read_timeout?: number | null | undefined; }
+type src/index.ts JsonValue = string | number | boolean | JsonValue[] | readonly JsonValue[] | { [key: string]: JsonValue; } | null
+type src/index.ts LLMArg = string | LLMConfig | LLMClient | { doGenerate(...args: never[]): unknown; } | null | undefined
+type src/index.ts LLMConfig = { provider: string; model: string; api_key?: string | SecretStr | null | undefined; base_url?: string | null | undefined; temperature?: number | undefined; max_retries?: number | undefined; timeout?: number | null | undefined; concurrency?: number | undefined; max_tokens?: number | null | undefined; requests_per_minute?: number | null | undefined; extra_headers?: Record<string, string | SecretStr> | null | undefined; extra_body?: Record<string, unknown> | null | undefined; }
+type src/index.ts LLMTasks = { decisions?: LLMTask<LLMArg> | undefined; entities?: LLMTask<LLMArg> | undefined; relations?: LLMTask<LLMArg> | undefined; preferences?: LLMTask<LLMArg> | undefined; resolution?: LLMTask<LLMArg> | undefined; contradiction?: LLMTask<LLMArg> | undefined; seeds?: EmbeddingTask | undefined; rerank?: EmbeddingTask | undefined; }
+type src/index.ts Level = "light" | "balanced" | "max"
+type src/index.ts LogLevel = "debug" | "info" | "warning"
+type src/index.ts Logger = (message: string, level: LogLevel, fields: LogFields) => void
+type src/index.ts NodeRow = readonly [id: string, props: Props]
+type src/index.ts Outcome = "created" | "updated" | "unchanged"
+type src/index.ts ParsedDecisionTraceInput = { id: string | null; title: string; steps: string[]; actor_entity: string | null; summary: string | null; rationale: string | null; outcome_entity: string | null; alternative_entities: string[]; status: NonNullable<Status> | null; event_time: Date | null; }
+type src/index.ts ParsedEntityInput = { id: string | null; type: string; name: string; aliases: string[]; external_ids: Record<string, string>; properties: Record<string, JsonValue>; }
+type src/index.ts ParsedEvidenceInput = { source_id: string; chunk_id: string | null; quote: string | null; start_offset: number | null; end_offset: number | null; confidence: number | null; alignment: NonNullable<QuoteAlignment> | null; }
+type src/index.ts ParsedExtraction = { entities: ParsedEntityInput[]; relations: ParsedRelationInput[]; preferences: ParsedPreferenceInput[]; decisions: ParsedDecisionTraceInput[]; extraction_fingerprint: string | null; exported_at: Date | null; }
+type src/index.ts ParsedLLMConfig = { provider: string; model: string; api_key: SecretStr | null; base_url: string | null; temperature: number; max_retries: number; timeout: number | null; concurrency: number; max_tokens: number | null; requests_per_minute: number | null; extra_headers: { [k: string]: SecretStr; } | null; extra_body: Record<string, unknown> | null; }
+type src/index.ts ParsedPreferenceInput = { id: string | null; subject_entity: string; stance: Stance; key: string; value_entity: string; about_entity: string | null; strength: number | null; properties: Record<string, JsonValue>; event_time: Date | null; }
+type src/index.ts ParsedRelationInput = { id: string | null; from_entity: string; type: string; to_entity: string; properties: Record<string, JsonValue>; event_time: Date | null; evidence: ParsedEvidenceInput[]; certifications: ParsedCertificationInput[] | undefined; }
+type src/index.ts ParsedSchema = { name: string | null; version: string | null; entities: ParsedEntityType[]; relations: { from: ParsedEndpoint; to: ParsedEndpoint; properties: ParsedPropertySpec[]; type: string; description: string | null; aliases: string[]; synonyms: string[]; certified: boolean; closed: true | undefined; }[]; }
+type src/index.ts PlanFilter = { field: string; value: string | string[]; op?: "in" | "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "starts_with" | undefined; }
+type src/index.ts PlanNode = { var: string; type?: string | null | undefined; }
+type src/index.ts PlanOrder = { field: string; descending?: boolean | undefined; }
+type src/index.ts PlanRelation = { var: string; from_node: string; to_node: string; type?: string | null | undefined; }
+type src/index.ts PreferenceInput = { readonly subject_entity: string | { readonly type: string; readonly name: string; }; readonly key: string; readonly value_entity: string | { readonly type: string; readonly name: string; }; readonly id?: string | null | undefined; readonly stance?: "preference" | "disinterest" | undefined; readonly about_entity?: string | { readonly type: string; readonly name: string; } | null | undefined; readonly strength?: number | null | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; readonly event_time?: string | Date | null | undefined; }
+type src/index.ts PreferenceOut = { subject_entity: string; stance: Stance; key: string; value_entity: string; about_entity: string | null; strength: string | number | boolean | null; }
+type src/index.ts PreferencesOut = { preferences: PreferenceOut[]; }
+type src/index.ts PromptTemplate = { system: string; user: string; version: string; }
+src/index.ts PropertySpec: ZodObject<{ name: ZodPipe<ZodString, ZodTransform<string, string>>; type: ZodDefault<ZodEnum<{ string: "string"; boolean: "boolean"; json: "json"; integer: "integer"; float: "float"; datetime: "datetime"; }>>; required: ZodDefault<ZodBoolean>; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; enum: ZodPipe<ZodOptional<ZodNullable<ZodReadonly<ZodArray<ZodString>>>>, ZodTransform<readonly string[] | undefined, readonly string[] | null | undefined>>; minimum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; maximum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; pattern: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | undefined, string | null | undefined>>; }, $strict>
+type src/index.ts PropertyType = "string" | "boolean" | "json" | "integer" | "float" | "datetime"
+type src/index.ts Props = { [x: string]: unknown; }
+type src/index.ts PruneCriterion = "min_relevance" | "older_than" | "orphaned" | "retired_before" | "endpoint"
+type src/index.ts QueryPlan = { readonly nodes: readonly { readonly var: string; readonly type?: string | null | undefined; }[]; readonly select: readonly string[]; readonly relations?: readonly { readonly var: string; readonly from_node: string; readonly to_node: string; readonly type?: string | null | undefined; }[] | undefined; readonly where?: readonly { readonly field: string; readonly value: string | readonly string[]; readonly op?: "in" | "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "starts_with" | undefined; }[] | undefined; readonly order_by?: readonly { readonly field: string; readonly descending?: boolean | undefined; }[] | undefined; readonly limit?: number | undefined; }
+src/index.ts QuotedDecisionsOut: ZodObject<{ decisions: ZodArray<ZodPreprocess<ZodObject<{ title: ZodString; actor_entity: ZodDefault<ZodNullable<ZodString>>; summary: ZodDefault<ZodNullable<ZodString>>; rationale: ZodDefault<ZodNullable<ZodString>>; outcome_entity: ZodDefault<ZodNullable<ZodString>>; alternative_entities: ZodDefault<ZodArray<ZodString>>; status: ZodDefault<ZodNullable<ZodEnum<{ reversed: "reversed"; active: "active"; completed: "completed"; }>>>; steps: ZodDefault<ZodArray<ZodPreprocess<ZodObject<{ from_entity: ZodString; type: ZodString; to_entity: ZodString; }, $strip>, unknown>>>; quote: ZodDefault<ZodNullable<ZodString>>; }, $strip>, unknown>>; }, $strip>
+src/index.ts QuotedPreferencesOut: ZodObject<{ preferences: ZodArray<ZodPreprocess<ZodObject<{ subject_entity: ZodString; stance: ZodDefault<ZodEnum<{ preference: "preference"; disinterest: "disinterest"; }>>; key: ZodString; value_entity: ZodString; about_entity: ZodDefault<ZodNullable<ZodString>>; strength: ZodDefault<ZodNullable<ZodUnion<readonly [ZodNumber, ZodBoolean, ZodString]>>>; quote: ZodDefault<ZodNullable<ZodString>>; }, $strip>, unknown>>; }, $strip>
+src/index.ts QuotedRelationsOut: ZodObject<{ relations: ZodArray<ZodPreprocess<ZodObject<{ from_entity: ZodString; type: ZodString; to_entity: ZodString; event_time: ZodDefault<ZodNullable<ZodString>>; properties: ZodOptional<ZodRecord<ZodString, ZodUnknown>>; quote: ZodDefault<ZodNullable<ZodString>>; }, $strip>, unknown>>; }, $strip>
+src/index.ts RelationEndpoint: ZodObject<{ types: ZodDefault<ZodArray<ZodString>>; min_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; max_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; }, $strict>
+type src/index.ts RelationInput = { readonly from_entity: string | { readonly type: string; readonly name: string; }; readonly type: string; readonly to_entity: string | { readonly type: string; readonly name: string; }; readonly id?: string | null | undefined; readonly properties?: { readonly [x: string]: DeepReadonly<JsonValue>; } | undefined; readonly event_time?: string | Date | null | undefined; readonly evidence?: readonly EvidenceInput[] | undefined; readonly certifications?: readonly CertificationInput[] | undefined; }
+type src/index.ts RelationOut = { from_entity: string; type: string; to_entity: string; event_time: string | null; properties?: Record<string, unknown> | undefined; }
+src/index.ts RelationType: ZodObject<{ type: ZodPipe<ZodString, ZodTransform<string, string>>; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; aliases: ZodDefault<ZodArray<ZodString>>; synonyms: ZodDefault<ZodArray<ZodString>>; certified: ZodDefault<ZodBoolean>; from: ZodDefault<ZodObject<{ types: ZodDefault<ZodArray<ZodString>>; min_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; max_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; }, $strict>>; to: ZodDefault<ZodObject<{ types: ZodDefault<ZodArray<ZodString>>; min_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; max_count: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | null, number | null | undefined>>; }, $strict>>; properties: ZodDefault<ZodArray<ZodObject<{ name: ZodPipe<ZodString, ZodTransform<string, string>>; type: ZodDefault<ZodEnum<{ string: "string"; boolean: "boolean"; json: "json"; integer: "integer"; float: "float"; datetime: "datetime"; }>>; required: ZodDefault<ZodBoolean>; description: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; enum: ZodPipe<ZodOptional<ZodNullable<ZodReadonly<ZodArray<ZodString>>>>, ZodTransform<readonly string[] | undefined, readonly string[] | null | undefined>>; minimum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; maximum: ZodPipe<ZodOptional<ZodNullable<ZodNumber>>, ZodTransform<number | undefined, number | null | undefined>>; pattern: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | undefined, string | null | undefined>>; }, $strict>>>; closed: ZodPipe<ZodOptional<ZodBoolean>, ZodTransform<true | undefined, boolean | undefined>>; }, $strict>
+type src/index.ts RelationsOut = { relations: RelationOut[]; }
+type src/index.ts RerankScores = number[]
+type src/index.ts RerankTier = "off" | "lexical" | "embeddings"
+type src/index.ts ResolverMode = "llm" | "default" | "exact" | "fuzzy"
+type src/index.ts RetrievalReason = "empty_graph" | "no_terms" | "stored_later" | "no_seeds_matched" | "no_visible_context"
+src/index.ts STORES: readonly string[]
+type src/index.ts SameEntity = { same: boolean; }
+type src/index.ts Schema = { readonly name?: string | null | undefined; readonly version?: string | null | undefined; readonly entities?: readonly { readonly name: string; readonly description?: string | null | undefined; readonly aliases?: readonly string[] | undefined; readonly synonyms?: readonly string[] | undefined; readonly properties?: readonly { readonly name: string; readonly type?: "string" | "boolean" | "json" | "integer" | "float" | "datetime" | undefined; readonly required?: boolean | undefined; readonly description?: string | null | undefined; readonly enum?: readonly string[] | null | undefined; readonly minimum?: number | null | undefined; readonly maximum?: number | null | undefined; readonly pattern?: string | null | undefined; }[] | undefined; readonly parent?: string | null | undefined; readonly mappings?: readonly { readonly source?: string | null | undefined; readonly table?: string | null | undefined; readonly column?: string | null | undefined; }[] | undefined; readonly definitions?: readonly { readonly name: string; readonly expression: string; readonly description?: string | null | undefined; readonly synonyms?: readonly string[] | undefined; readonly certified?: boolean | undefined; }[] | undefined; readonly certified?: boolean | undefined; readonly closed?: boolean | undefined; }[] | undefined; readonly relations?: readonly { readonly type: string; readonly description?: string | null | undefined; readonly aliases?: readonly string[] | undefined; readonly synonyms?: readonly string[] | undefined; readonly certified?: boolean | undefined; readonly to?: { readonly types?: readonly string[] | undefined; readonly min_count?: number | null | undefined; readonly max_count?: number | null | undefined; } | undefined; readonly properties?: readonly { readonly name: string; readonly type?: "string" | "boolean" | "json" | "integer" | "float" | "datetime" | undefined; readonly required?: boolean | undefined; readonly description?: string | null | undefined; readonly enum?: readonly string[] | null | undefined; readonly minimum?: number | null | undefined; readonly maximum?: number | null | undefined; readonly pattern?: string | null | undefined; }[] | undefined; readonly closed?: boolean | undefined; readonly from?: { readonly types?: readonly string[] | undefined; readonly min_count?: number | null | undefined; readonly max_count?: number | null | undefined; } | undefined; readonly from_?: { readonly types?: readonly string[] | undefined; readonly min_count?: number | null | undefined; readonly max_count?: number | null | undefined; } | undefined; }[] | undefined; }
+type src/index.ts SchemaMode = "off" | "warn" | "strict"
+type src/index.ts SearchKind = "entity" | "passage"
+type src/index.ts SearchReason = "empty_graph" | "no_terms" | "no_matches"
+type src/index.ts SeedTier = "synonyms" | "embeddings" | "bm25"
+type src/index.ts SnapshotRow = SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd
+type src/index.ts Stance = "preference" | "disinterest"
+type src/index.ts Status = "reversed" | "active" | "completed"
+type src/index.ts StepOut = { from_entity: string; type: string; to_entity: string; }
+type src/index.ts Strategy = "bfs" | "dfs" | "ppr"
+type src/index.ts SuggestSchemaCountsOptions = Omit<SuggestSchemaOptions, "counts"> & { counts: true; }
+type src/index.ts SyncStatus = "updated" | "unchanged" | "added" | "moved" | "removed" | "failed"
+src/index.ts TIMELINE_CHANGES: readonly ["entity_created", "entity_updated", "relation_added", "relation_revised", "relation_retired", "relation_certified", "relation_uncertified", "preference_added", "preference_revised", "preference_retired", "decision_created", "decision_updated", "entity_merged", "entity_unmerged", "source_version_added", "entity_deleted", "relation_deleted"]
+src/index.ts TermMapping: ZodObject<{ source: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; table: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; column: ZodPipe<ZodOptional<ZodNullable<ZodString>>, ZodTransform<string | null, string | null | undefined>>; }, $strict>
+type src/index.ts TimelineChange = "relation_certified" | "entity_created" | "entity_updated" | "relation_added" | "relation_revised" | "relation_retired" | "relation_uncertified" | "preference_added" | "preference_revised" | "preference_retired" | "decision_created" | "decision_updated" | "entity_merged" | "entity_unmerged" | "source_version_added" | "entity_deleted" | "relation_deleted"
+type src/index.ts Verdict = { retired: number[]; }
+src/index.ts buildEmbedder(model: EmbedderArg): Embedder
+src/index.ts buildGraph(value: GraphSettings, reuse?: GraphStore | null): SelfGraph
+src/index.ts buildLlmClient(config: string | LLMConfig): LLMClient
+src/index.ts buildProvider(llm: LLMConfig | LLMClient, embedder: Embedder, reranker: Reranker): Provider
+src/index.ts checkCitations(answer: string, evidence: unknown): CitationReport
+src/index.ts checkGeneratedProperties(kind: Kind, ref: string, properties: JsonObject, specs: readonly GeneratedPropertySpec[], closed?: boolean): JsonObject
+src/index.ts chunkMarkdown(text: string, options?: ChunkSizes): Chunk[]
+src/index.ts chunkText(text: string, options?: ChunkSizes): Chunk[]
+src/index.ts countTokens(text: string): number
+src/index.ts decisionId(actorEntity: string | null | undefined, title: string): string
+src/index.ts diffTimeline(diff: GraphDiff): TimelineEvent[]
+src/index.ts dumps(obj: unknown): string
+src/index.ts entityId(type: string, name: string): string
+src/index.ts fromNeo4jOntology(data: unknown): ParsedSchema
+src/index.ts fromOssie(document: unknown): SchemaImport
+src/index.ts fromTables(tables: readonly object[], options?: FromTablesOptions): ParsedSchema
+src/index.ts generateSchemaTypes(schema: Schema): string
+src/index.ts ids: namespace
+  .DOT_WORD
+  .ENTITY_SUFFIXES
+  .FORMAT
+  .RESERVED_ID_PREFIXES
+  .SIGN_WORD
+  .SYMBOL_WORDS
+  .TRADE_MARKS
+  .canonicalEntityId
+  .canonicalId
+  .canonicalName
+  .chunkId
+  .cleanName
+  .contentHash
+  .decisionId
+  .embeddingId
+  .embeddingKey
+  .entityId
+  .entityMergeId
+  .evidenceId
+  .foldName
+  .isMark
+  .isOrgType
+  .mergeEntryId
+  .namespaceProblem
+  .normalizeRelType
+  .normalizeSourceText
+  .normalizeText
+  .preferenceId
+  .preferenceKey
+  .profileId
+  .rejectTypeColon
+  .relationId
+  .requireEntityShape
+  .requireIdSize
+  .slug
+  .sourceNodeId
+  .sourceVersionId
+  .spellSymbols
+  .stepId
+  .textDigest
+  .textVersionId
+  .tombstoneId
+  .traceOfStep
+  .wordRuns
+src/index.ts loadTokenizer(): Promise<Tokenizer>
+src/index.ts markPartial(): void
+src/index.ts migrate(source: GraphStore, target: GraphStore): Promise<Record<string, unknown>[]>
+src/index.ts neighborsDot(result: NeighborsResult | PathResult): string
+src/index.ts neighborsMermaid(result: NeighborsResult | PathResult): string
+src/index.ts normalizeRelType(type: string): string
+src/index.ts obsidianVault(entities: Entity[], relations: Relation[], preferences: Preference[], decisions: DecisionTrace[]): Record<string, string>
+src/index.ts preferenceId(subjectEntity: string, stance: string, key: string, valueEntity: string): string
+src/index.ts profileId(subjectEntity: string): string
+src/index.ts relationId(fromEntity: string, type: string, toEntity: string): string
+src/index.ts setLogger(fn: Logger | null | undefined): Logger | null
+src/index.ts setTokenizer(custom: Encoder | null): void
+src/index.ts settingsFromEnv(overrides?: Given<GraphSettings>, env?: Record<string, string | undefined>): GraphSettings
+src/index.ts toJsonable(obj: unknown): unknown
+src/index.ts toNeo4jOntology(raw: ParsedSchema | Schema): Obj
+src/index.ts toOssie(raw: ParsedSchema | Schema): Obj
+src/index.ts version: string
+src/mcp.ts DUPLICATE_SCAN_PAIRS: 1000000
+src/mcp.ts FACTS_SCHEMA: JsonSchema
+src/mcp.ts INSTRUCTIONS: string
+src/mcp.ts READ_ONLY_INSTRUCTIONS: string
+src/mcp.ts TOOLS: Tool[]
+src/mcp.ts allowedHosts(given?: string[] | null | undefined): Set<string>
+src/mcp.ts boundedCodeIndex(data: Record<string, unknown>, fullResult?: boolean): Record<string, unknown>
+src/mcp.ts boundedImpact(data: Record<string, unknown>, fullResult?: boolean): Record<string, unknown>
+src/mcp.ts boundedInsert(data: Record<string, unknown>, fullResult?: boolean): Record<string, unknown>
+src/mcp.ts boundedSync(data: Record<string, unknown>, fullResult?: boolean): Record<string, unknown>
+src/mcp.ts buildServer(name?: string): Promise<McpServerLike>
+src/mcp.ts callTool(target: string | Tool, args?: Record<string, unknown>, hinted?: Set<string>, tools?: readonly Tool[], signal?: AbortSignal | undefined, refuse?: (name: string) => ValidationError, profile?: string): Promise<{ result: unknown; isError: boolean; }>
+src/mcp.ts close(): Promise<void>
+src/mcp.ts compact(value: unknown, keep?: readonly string[]): unknown
+src/mcp.ts configure(value?: GraphSettings | null): Promise<void>
+src/mcp.ts httpOptions(options: HttpOptions): { host: string; port: number; token: string | null; }
+src/mcp.ts httpRefusal(headers: IncomingHttpHeaders, loopback: boolean, token: string | null, allowed?: ReadonlySet<string>): [number, string] | null
+src/mcp.ts maintenanceSchedule(checked: GraphSettings, options: MaintenanceOptions): Schedule | null
+src/mcp.ts outputSchema(tool: string): Record<string, unknown>
+src/mcp.ts queryRefusal(query: string, surface?: Surface): string | null
+src/mcp.ts requireRead(query: string, surface: Surface): void
+src/mcp.ts runHttp(value?: GraphSettings | null, options?: HttpOptions, limits?: SessionLimits): Promise<{ url: string; close(): Promise<void>; }>
+src/mcp.ts runStdio(value?: GraphSettings | null, options?: MaintenanceOptions): Promise<void>
+src/mcp.ts servedTools(readOnly: boolean, tools?: string, pinned?: boolean): Tool[]
+src/mcp.ts startMaintenance(plan: Schedule | null): () => Promise<void>
+src/mcp.ts unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError
+type src/testing.ts StoreFactory = () => GraphStore | Promise<GraphStore>
+src/testing.ts WALL_CLOCK_FIELDS: ReadonlySet<string>
+src/testing.ts resetClock(): void
+src/testing.ts scrubTimes(value: unknown): unknown
+src/testing.ts storeContract(factory: StoreFactory): Record<string, () => Promise<void>>
+type unexported AnswerIndex = [owners: Map<string, Map<string, Entity>>, vocabulary: AnswerVocabulary]
+type unexported BoltAuth = string | readonly [string, string] | AuthToken | null | undefined
+type unexported CitationRecord = Pick<ContextEvidence, "n" | "text"> & Partial<Pick<ContextEvidence, "id" | "kind">>
+type unexported DeepReadonly<T> = T extends Date ? T : T extends readonly (infer U)[] ? readonly DeepReadonly<U>[] : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]>; } : T
+type unexported Given<T> = { [K in keyof T]?: T[K] | undefined; }
+type unexported GraphOp<T> = (store: GraphPrimitives, ns: string) => Promise<T>
+type unexported JsonSchema = { [x: string]: unknown; }
+type unexported Kind = "relation" | "entity"
+type unexported Obj = { [x: string]: unknown; }
+type unexported Obj = { [x: string]: unknown; }
+type unexported ObjectType = "decisions" | "entities" | "relations" | "preferences"
+type unexported ParsedCertificationInput = { by: string; at: Date | null; until: Date | null; note: string | null; } & { at: Date; }
+type unexported ParsedEndpoint = { types: string[]; min_count: number | null; max_count: number | null; }
+type unexported ParsedEntityType = { name: string; description: string | null; aliases: string[]; synonyms: string[]; properties: ParsedPropertySpec[]; parent: string | null; mappings: { source: string | null; table: string | null; column: string | null; }[]; definitions: { name: string; expression: string; description: string | null; synonyms: string[]; certified: boolean; }[]; certified: boolean; closed: true | undefined; }
+type unexported ParsedPropertySpec = { name: string; type: PropertyType; required: boolean; description: string | null; enum: readonly string[] | undefined; minimum: number | undefined; maximum: number | undefined; pattern: string | undefined; }
+type unexported Pass = "decisions" | "entities" | "relations" | "preferences"
+type unexported PassageIndex = [rows: PassageRows, held: PassageStems]
+type unexported PassageStems = Map<string, Map<number, [first: number, count: number]>>
+type unexported QuoteAlignment = "exact" | "normalized"
+type unexported Redact = boolean | readonly string[]
+type unexported RequestHandler = (request: CallToolRequest, extra: { signal: AbortSignal; }) => unknown
+type unexported ScheduleHeld = Map<string, readonly [string, Map<string, (Relation | Preference)[]> | null]>
+type unexported SchemaCheck = (runner: GraphPrimitives, subject: SchemaSubject, before?: SchemaSubject | undefined) => Promise<void>
+type unexported SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string, history: PropertyVersion[] | null]
+type unexported Shape = { [x: string]: ZodType<unknown, unknown, $ZodTypeInternals<unknown, unknown>>; }
+type unexported Surface = "run_cypher" | "query"
+type unexported ToolAnnotations = { readOnlyHint: true; openWorldHint: false; } | { destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean; }
+type unexported ValidMode = "overlaps" | "starts"

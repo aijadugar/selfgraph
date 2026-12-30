@@ -46,7 +46,7 @@ EM_DASH = "\u2014"
 BOM = "\ufeff"
 
 MAX_LINES = 1000
-LOCKFILE = re.compile(r"(package-lock\.json|\.lock)$")
+UNCOUNTED = re.compile(r"(package-lock\.json|\.lock|fixtures/api(_python|_classes|_types)?\.txt)$")
 CONFORMANCE_SIGNALS = re.compile(
     r"\b(raise|throw|ValidationError|SelfGraphError|sorted|localeCompare|ORDER BY|order by"
     r"|min_count|max_count|json_iso|jsonIso|to_jsonable|toJsonable|parse_time|parseTime"
@@ -481,7 +481,7 @@ def check_conformance(files, merge_base):
 
 
 def check_size(merge_base):
-    """Hold back a pull request from outside the org that changes more than MAX_LINES lines (lockfiles excluded).
+    """Hold back an outside pull request that changes over MAX_LINES lines, not counting lockfiles and API records.
 
     @param merge_base (str): the merge base commit.
     @return (tuple[str, list[str]]): the status and detail lines.
@@ -493,7 +493,7 @@ def check_size(merge_base):
     ]
     for line in numstat:
         added, removed, path = line.split("\t", 2)
-        if not LOCKFILE.search(path) and added != "-":
+        if not UNCOUNTED.search(path) and added != "-":
             total += int(added) + int(removed)
     if total <= MAX_LINES:
         return "pass", [f"{total} changed lines"]

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import { checkCitations, SelfGraph, ValidationError } from "../src/index.js";
+import { SessionEvidence } from "../src/internal/sessionEvidence.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
@@ -268,6 +269,62 @@ it("keeps no evidence from MCP retrieves overtaken by a namespace switch", async
   expect(await callTool("check_citations", { answer: `Ann is CEO of Acme [${cited}].` })).toMatchObject({
     result: { ok: true },
   });
+});
+
+it("keeps one copy of a repeated MCP evidence record under every number", async () => {
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-cite-kept-"), namespace: uniqueNs("cite") });
+  type Evidence = { evidence: Array<{ n: number; kind: string; id: string; text: string }> };
+  const call = async (tool: string, args: Record<string, unknown>) => {
+    const { result, isError } = await callTool(tool, args);
+    expect(isError, JSON.stringify(result)).toBe(false);
+    return result;
+  };
+  const note = "Acme hired 40 engineers.";
+  await call("insert_facts", { facts: FACTS });
+  await call("insert_text", { text: note, source_id: "note", metadata: { desk: "news" } });
+  const issued: Evidence["evidence"] = [];
+  const ask = async () => {
+    const queries = ["Ann Acme", "Acme", "Ann"];
+    const results = await Promise.all(queries.map((query) => call("retrieve", { query, numbered: true })));
+    for (const result of results) issued.push(...(result as Evidence).evidence);
+  };
+  const hold = vi.spyOn(SessionEvidence.prototype, "hold");
+  try {
+    await ask();
+    await ask();
+    await call("update_entity", { id: "person:ann", properties: { role: "director" } });
+    await call("forget_source", { source_id: "note", mode: "erase" });
+    await call("insert_text", { text: note, source_id: "memo" });
+    await ask();
+
+    issued.sort((a, b) => a.n - b.n);
+    expect(issued.map((r) => r.n)).toEqual(issued.map((_, i) => i + 1));
+    const keys = issued.map(({ kind, id, text }) => ({ kind, id, text }));
+    const distinct = new Set(keys.map((key) => JSON.stringify(key))).size;
+    const [held, ...others] = new Set(hold.mock.contexts as SessionEvidence[]);
+    expect(others).toEqual([]);
+    expect(new Set(held!.records).size).toBe(distinct);
+    expect(distinct).toBeLessThan(keys.length);
+    expect(held!.records).toEqual(keys);
+    expect(new Set(keys.filter((r) => r.kind === "passage" && r.text === note).map((r) => r.id)).size).toBe(2);
+
+    const leads = issued.filter((r) => r.text.includes("CEO_OF")).map((r) => r.n);
+    expect(leads.length).toBeGreaterThan(3);
+    const answer = leads.map((n) => `Ann is CEO of Acme [${n}].`).join(" ");
+    expect(await call("check_citations", { answer })).toMatchObject({ ok: true });
+    const ann = issued.filter((r) => r.id === "person:ann").map((r) => r.n);
+    const [old, now] = [ann[0]!, ann.at(-1)!];
+    expect(
+      await call("check_citations", { answer: `Ann is director [${old}]. Ann is director [${now}].` }),
+    ).toMatchObject({ unsupported: [{ cited: [old], missing: ["director"] }] });
+    const next = issued.length + 1;
+    expect(await call("check_citations", { answer: `Ann [${next}].` })).toMatchObject({ unknown: [next] });
+
+    await call("use_namespace", { namespace: uniqueNs("cite-other") });
+    expect(held).toEqual(new SessionEvidence());
+  } finally {
+    hold.mockRestore();
+  }
 });
 
 it("checks lowercase words, and one entity record per claim", () => {

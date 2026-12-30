@@ -24,6 +24,8 @@ exported name appears on no page, or when a mark here is wrong.
 | Name | What it is |
 |------|------------|
 | `CypherStoreOptions`, `FalkorDBStoreOptions`, `FalkorDBSocketOptions`, `HydraDBStoreOptions`, `HydraDBCloudStoreOptions`, `KuzuStoreOptions`, `PgHydraDBStoreOptions`, `SQLiteStoreOptions` (TypeScript) | The options of each store constructor ([store options](../backends.md#store-options)). |
+| `GraphSettings` | The settings `SelfGraph.connect` and `SelfGraph.from_env` (`fromEnv`) build a graph from ([from settings](../backends.md#from-settings)). |
+| `PgHydraDBStore` | The read-only store over Postgres tables that a pg_hydradb graph registers ([Postgres tables](../backends.md#postgres-tables-read-only)). |
 | `NodeRow`, `EdgeRow`, `EdgeWrite`, `Props`, `UpsertNodeOptions`, `MatchNodesOptions`, `MatchEdgesOptions`, `CountEdgesOptions` (TypeScript) | The rows and arguments of the store primitives ([a custom backend](../backends.md#a-custom-backend)). |
 | `CypherResult` | The result of `graph.run_cypher` ([raw Cypher](../retrieval.md#raw-cypher)). |
 | `CypherRow` (TypeScript) | One row of a `CypherResult`. |

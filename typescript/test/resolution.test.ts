@@ -1463,7 +1463,7 @@ function suite(spec: StoreSpec) {
       "note:initech note: hand:initech merge": ["initech"],
       "note:globex note: hand:globex other:initech merge": ["globex", "initech"],
       "note:partner note: hand:partner merge": ["partner"],
-      "note:initech merge note: hand:globex": ["initech"],
+      "note:initech merge note: hand:globex": ["globex"],
       "note:initech merge note:": [],
       "other:globex note:initech merge note:": ["globex"],
       "note:globex note: other:initech merge": ["initech"],

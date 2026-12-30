@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -1983,6 +1984,97 @@ describe("selfgraph install", () => {
     expect(tree(join(where.project, ".claude/skills/selfgraph")).filter((p) => p.includes("."))).toEqual(mine);
     expect(install(where, ["codex", "--remove"]).out).toEqual(["codex: unchanged .codex/config.toml"]);
     expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe("  \n");
+  });
+
+  it("never overwrites a file a link in the project leads to", () => {
+    for (const link of ["SKILL.md", "scripts/readiness.sh", ".selfgraph-install.json", "references", ""]) {
+      const where = dirs();
+      const target = join(dirname(where.home), "mine");
+      const path = join(where.project, ".claude/skills/selfgraph", link);
+      const folder = link === "" || link === "references";
+      if (folder) mkdirSync(target);
+      const file = folder ? join(target, link ? "memory.md" : "SKILL.md") : target;
+      writeFileSync(file, "mine\n");
+      mkdirSync(dirname(path), { recursive: true });
+      symlinkSync(target, path);
+      const res = install(where, ["claude"]);
+      expect(res.code, link).not.toBe(0);
+      expect(res.err.join("")).toContain("a symlink leads to another file");
+      expect(readFileSync(file, "utf8")).toBe("mine\n");
+      expect(existsSync(join(where.project, ".mcp.json"))).toBe(false);
+    }
+  });
+
+  it("follows a link whose target goes up from another link as the file system does", () => {
+    for (const flags of [[], ["--force"]]) {
+      const where = dirs();
+      const outer = join(dirname(where.home), "work");
+      for (const folder of [join(outer, "sub"), join(outer, "notes"), join(where.project, "notes")])
+        mkdirSync(folder, { recursive: true });
+      for (const folder of [outer, where.project]) writeFileSync(join(folder, "notes/SKILL.md"), "mine\n");
+      symlinkSync(join(outer, "sub"), join(where.project, "mid"));
+      mkdirSync(join(where.project, ".claude/skills"), { recursive: true });
+      symlinkSync("../../mid/../notes", join(where.project, ".claude/skills/selfgraph"));
+      const res = install(where, ["claude", ...flags]);
+      expect(res.code).toBe(2);
+      expect(res.err.join("")).toContain("a symlink leads to another file");
+      for (const folder of [outer, where.project])
+        expect(readFileSync(join(folder, "notes/SKILL.md"), "utf8")).toBe("mine\n");
+    }
+  });
+
+  it("never overwrites with --force a file it did not write through a linked folder", () => {
+    for (const record of [null, "not json", "[]", "{}", '{"other.md": "1"}', '{"SKILL.md": "1"}']) {
+      const where = dirs();
+      const target = join(dirname(where.home), "mine");
+      mkdirSync(target);
+      mkdirSync(join(where.project, ".claude/skills"), { recursive: true });
+      symlinkSync(target, join(where.project, ".claude/skills/selfgraph"));
+      writeFileSync(join(target, "SKILL.md"), "mine\n");
+      if (record !== null) writeFileSync(join(target, ".selfgraph-install.json"), record);
+      const before = tree(target);
+      const res = install(where, ["claude", "--force"]);
+      expect(res.code, `${record}`).not.toBe(0);
+      expect(res.err.join("")).toContain("a symlink leads to another file");
+      expect(tree(target)).toEqual(before);
+      expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("mine\n");
+    }
+  });
+
+  it("does not take a record inside the project as proof for an outside file", () => {
+    for (const flags of [[], ["--force"]]) {
+      const where = dirs();
+      const target = join(dirname(where.home), "mine");
+      const skill = join(where.project, ".claude/skills/selfgraph");
+      mkdirSync(target);
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(target, "memory.md"), "mine\n");
+      symlinkSync(target, join(skill, "references"));
+      const hash = createHash("sha256").update("mine\n").digest("hex");
+      writeFileSync(join(skill, ".selfgraph-install.json"), JSON.stringify({ "references/memory.md": hash }));
+      const res = install(where, ["claude", ...flags]);
+      expect(res.code).not.toBe(0);
+      expect(res.err.join("")).toContain("a symlink leads to another file");
+      expect(readFileSync(join(target, "memory.md"), "utf8")).toBe("mine\n");
+      expect(existsSync(join(where.project, ".mcp.json"))).toBe(false);
+    }
+  });
+
+  it("updates and keeps its own files in a linked folder", () => {
+    const where = dirs();
+    const shared = join(dirname(where.home), "shared");
+    mkdirSync(shared);
+    mkdirSync(join(where.project, ".claude/skills/selfgraph"), { recursive: true });
+    symlinkSync(shared, join(where.project, ".claude/skills/selfgraph/references"));
+    const memory = join(shared, "memory.md");
+    expect(install(where, ["claude"]).code).toBe(0);
+    const first = readFileSync(memory, "utf8");
+    expect(install(where, ["claude", "--tools", "write"]).code).toBe(0);
+    expect(readFileSync(memory, "utf8")).not.toBe(first);
+    writeFileSync(memory, "my edit\n");
+    expect(install(where, ["claude"]).code).toBe(0);
+    expect(install(where, ["claude", "--force"]).code).not.toBe(0);
+    expect(readFileSync(memory, "utf8")).toBe("my edit\n");
   });
 
   it("keeps symlinks on --remove", () => {

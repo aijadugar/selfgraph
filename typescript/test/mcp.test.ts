@@ -23,7 +23,7 @@ import {
   compact,
   configure as configureServer,
   INSTRUCTIONS,
-  isBlockedQuery,
+  queryRefusal,
   READ_ONLY_INSTRUCTIONS,
   runStdio,
   TOOLS,
@@ -392,10 +392,11 @@ it("insert tools send ids and counts unless full_result", async () => {
 
 it("insert_text cuts the source diff and counts it", async () => {
   await configure({ namespace: uniqueNs("mcp_insert_diff") });
-  const facts = peopleAtMissingCompanies(DEFAULT_PAGE_LIMIT + 5);
-  await mcpOk("insert_facts", { facts, placeholders: true });
+  const facts = peopleAtMissingCompanies(DEFAULT_PAGE_LIMIT + 6);
+  await mcpOk("insert_facts", { facts, placeholders: true, source_id: "staff" });
+  await mcpOk("insert_facts", { facts: { relations: facts.relations.slice(0, 1) } });
   const added = await mcpOk<InsertReply>("insert_text", { text: "staff list", source_id: "staff", facts });
-  expect(added.counts.relations).toBe(DEFAULT_PAGE_LIMIT + 5);
+  expect(added.counts.relations).toBe(DEFAULT_PAGE_LIMIT + 6);
   const args = { text: "nobody", source_id: "staff", replace_source: true, facts: { entities: [] } };
   const replaced = await mcpOk<InsertReply>("insert_text", args);
   expect(replaced.counts.source_diff).toEqual({ kept: 0, added: 0, retired: DEFAULT_PAGE_LIMIT + 5 });
@@ -449,10 +450,10 @@ it("insert reply keeps one warning of each code", () => {
 describe("MCP run_cypher guard", () => {
   it("recognizes adjacent keyword tokens", () => {
     for (const fragment of ["42SET", ".5SET", "1.SET", "1.5e+2SET", "'text'SET", "/* text */SET", "]SET"]) {
-      expect(isBlockedQuery(`RETURN ${fragment}`), fragment).toBe(true);
+      expect(queryRefusal(`RETURN ${fragment}`), fragment).not.toBeNull();
     }
     for (const fragment of ["offset42SET", "n.set", "{set: 42}", "'42SET'", ".5e+2"]) {
-      expect(isBlockedQuery(`RETURN ${fragment}`), fragment).toBe(false);
+      expect(queryRefusal(`RETURN ${fragment}`), fragment).toBeNull();
     }
   });
 
@@ -472,14 +473,14 @@ describe("MCP run_cypher guard", () => {
     ];
     await configure({ namespace: uniqueNs("cypher_guard_refuses") });
     for (const [query, fix] of cases) {
-      expect(isBlockedQuery(query), query).toBe(true);
+      expect(queryRefusal(query), query).not.toBeNull();
       expect(await mcpError("run_cypher", { query }), query).toMatchObject({
         code: "read_only_query",
         error: expect.stringContaining(fix),
       });
     }
     for (const query of ["MATCH ()-[r]->() WHERE r.x = $1DELETE r", "MATCH (n) WHERE n.x > 1_000. SET n.x = 1"]) {
-      expect(isBlockedQuery(query), query).toBe(true);
+      expect(queryRefusal(query), query).not.toBeNull();
     }
     for (const query of [
       "// DELETE it\nRETURN 1 AS x",
@@ -494,6 +495,46 @@ describe("MCP run_cypher guard", () => {
     }
   });
 
+  it("2019 names only what it refused", async () => {
+    const opening = "begin with MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN, EXPLAIN, or PROFILE.";
+    const refusals: [string, string][] = [
+      [
+        "MATCH (n) set n.x = 1",
+        "SET; use the typed tools or insert_facts for writes, and backtick-quote a name that is only an alias. " +
+          "https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md lists every blocked keyword.",
+      ],
+      ["RETURN '\\u0027' AS x", "a \\u escape; pass text that holds one as a parameter."],
+      ["RETURN \\x", "a backslash outside a string; remove it or backtick-quote the name that holds it."],
+      ["RETURN 1; VACUUM graph", `a statement that begins with VACUUM; ${opening}`],
+      ["(n) RETURN n", `a statement with no opening clause; ${opening}`],
+    ];
+    await configure({ namespace: uniqueNs("cypher_refusals") });
+    for (const [query, refused] of refusals) {
+      const error = `run_cypher is read-only and refused ${refused}`;
+      expect(await mcpError("run_cypher", { query })).toMatchObject({ error, code: "read_only_query" });
+    }
+    const { error } = await mcpError("run_cypher", { query: "RETURN 'open" });
+    expect(error).toMatch(/^run_cypher is read-only and refuses .*: close the string/);
+  });
+
+  it("2019 returns 50 rows unless limit asks for more", async () => {
+    await configure({ namespace: uniqueNs("cypher_limit") });
+    const query = "UNWIND range(1, 60) AS x RETURN x";
+    for (const [args, count] of [
+      [{}, 50],
+      [{ limit: 59 }, 59],
+      [{ limit: 60 }, 60],
+      [{ limit: 10_000 }, 60],
+    ] as const) {
+      const result = await mcpOk<{ rows: { x: number }[]; truncated: boolean }>("run_cypher", { query, ...args });
+      expect(result.rows.map((row) => Number(row.x))).toEqual(Array.from({ length: count }, (_, i) => i + 1));
+      expect(result.truncated).toBe(count < 60);
+    }
+    for (const limit of [0, 10_001]) {
+      expect(await mcpError("run_cypher", { query, limit })).toMatchObject({ field: "limit" });
+    }
+  });
+
   it("rejects SHOW statements", async () => {
     for (const query of [
       "SHOW TRANSACTIONS",
@@ -504,17 +545,17 @@ describe("MCP run_cypher guard", () => {
       "EXPLAIN SHOW SETTINGS",
       "RETURN 1; SHOW CONFIG",
     ]) {
-      expect(isBlockedQuery(query), query).toBe(true);
+      expect(queryRefusal(query), query).not.toBeNull();
       expect(await mcpError("run_cypher", { query })).toMatchObject({ code: "read_only_query" });
     }
     for (const query of ["MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"]) {
-      expect(isBlockedQuery(query), query).toBe(false);
+      expect(queryRefusal(query), query).toBeNull();
     }
   });
 
   it("rejects INSERT, unicode escapes, bare keyword aliases, and chained admin statements", async () => {
-    for (const q of BYPASSES) expect(isBlockedQuery(q), q).toBe(true);
-    for (const q of READS) expect(isBlockedQuery(q), q).toBe(false);
+    for (const q of BYPASSES) expect(queryRefusal(q), q).not.toBeNull();
+    for (const q of READS) expect(queryRefusal(q), q).toBeNull();
     expect(await mcpError("run_cypher", { query: BYPASSES[1] })).toMatchObject({
       error_type: "ValidationError",
       code: "read_only_query",
@@ -538,6 +579,57 @@ describe("MCP run_cypher guard", () => {
       field: "query",
     });
   });
+});
+
+/**
+ * The tool definitions a profile lists, as sent.
+ *
+ * @param tools (string): the tool profile.
+ * @return (Promise<{ name: string; description?: string; outputSchema?: object }[]>): the definitions.
+ */
+async function listedTools(tools: string): Promise<{ name: string; description?: string; outputSchema?: object }[]> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  await configure({ namespace: "mcp_sizes", tools });
+  const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  const listed = (await client.listTools()).tools;
+  await client.close();
+  return listed;
+}
+
+it.each([
+  ["core", 59_600],
+  ["write", 165_500],
+  ["admin", 182_100],
+  ["all", 214_700],
+])("2019 keeps the tool definitions small: %s", async (profile, most) => {
+  const size = (await listedTools(profile)).reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
+  expect(size).toBeLessThanOrEqual(most);
+});
+
+it("2019 descriptions fit the profile and aliases are short", async () => {
+  const [core, tools] = [await listedTools("core"), await listedTools("all")].map((listed) =>
+    Object.fromEntries(listed.map((tool) => [tool.name, tool])),
+  );
+  expect(core!.insert_facts!.description).not.toContain("create_*");
+  expect(tools!.insert_facts!.description).toContain("create_*");
+  const retry = "retry a write that failed partway as it was, but correct a refused input (retryable: false) first.";
+  const limits =
+    "Below the admin profile, schema_mode cannot be looser than the server's, schema cannot replace the server's, " +
+    "and relations cannot list certifications; in core, contradiction also cannot be supersede or llm above the " +
+    "server's, nor schema set a max_count while the mode in effect retires relations.";
+  for (const name of ["text", "facts"]) {
+    const description = core![`insert_${name}`]!.description;
+    expect(description).toContain(retry);
+    expect(description).toContain(limits);
+    expect(description).not.toContain("docs/mcp.md");
+    const alias = `Alias of insert_${name}: the same upsert, arguments, and result.`;
+    expect(tools![`upsert_${name}`]!.description).toBe(alias);
+  }
+  expect(tools!.run_cypher!.outputSchema).toMatchObject({ properties: { truncated: { type: "boolean" } } });
 });
 
 it("enforces raw Cypher limits before store dispatch", async () => {
@@ -1308,6 +1400,9 @@ describe("MCP tools over Kuzu", () => {
         "maintenance_migrate_attributes",
       ]) {
         expect(hints[name]).toMatchObject({ destructiveHint: true, idempotentHint: true });
+      }
+      for (const name of ["merge_entities", "retype_entity"]) {
+        expect(hints[name]).toMatchObject({ destructiveHint: true, idempotentHint: false });
       }
       expect(hints.graph_diff).toMatchObject({ readOnlyHint: true });
       expect(hints.retrieve).toMatchObject({ readOnlyHint: true });

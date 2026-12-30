@@ -118,7 +118,8 @@ async def _records() -> dict[str, Any]:
     async def nodes(label: str) -> list[dict[str, Any]]:
         return [node async for page in _ops.scan_nodes(reader, ns, label) for node in page]
 
-    evidence = [n for n in await nodes(L_EVIDENCE) if not n["target_id"].startswith("callsite:")]
+    rows = [n for n in await nodes(L_EVIDENCE) if not _ops.is_hand(n)]
+    evidence = [n for n in rows if not n["target_id"].startswith("callsite:")]
     passages: dict[str, list[dict[str, Any]]] = {}
     for chunk in await nodes(L_CHUNK):
         passages.setdefault(chunk["id"].rpartition(":chunk:")[0], []).append(chunk)

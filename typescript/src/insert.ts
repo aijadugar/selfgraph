@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 
 import type { GraphAccess } from "./access.js";
 import { type Chunking, chunkSizes, requireChunking } from "./chunking.js";
-import { currentVersions, retiredNotes } from "./code/index.js";
+import { heldSources, retiredNotes } from "./code/index.js";
 import { judgeContradictions } from "./contradiction.js";
 import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "./errors.js";
 import { NERExtractor, NoExtractor } from "./extraction/basic.js";
@@ -897,28 +897,31 @@ export class Insert {
             ] as const,
         ),
       );
+      const stating = baseEvidence.length ? [...baseEvidence] : [ops.HAND];
       let entities = await ops.upsertEntities(
         tx,
         ns,
         resolved.entities,
-        [...baseEvidence],
+        stating,
         createdAt,
         new Set(activeSchema?.entities.map((t) => t.name) ?? []),
         resolution?.entity_via
-          ? new Map([...resolution.entity_via].map(([eid, s]) => [eid, baseEvidence.map(() => s)]))
+          ? new Map([...resolution.entity_via].map(([eid, s]) => [eid, stating.map(() => s)]))
           : null,
         null,
         false,
         await candidateMarks(tx, ns, source.source_id, resolution),
         source.source_id !== null,
+        facts.exported_at,
       );
       report(0);
       if (missing?.length) {
         found.push(...(await ops.upsertPlaceholders(tx, ns, missing, createdAt)).map(ops.placeholderWarning));
       }
-      const items = resolved.relations.map(
-        (rel) => [rel, ops.relationEvidence(rel.evidence, baseEvidence, source.source_id, sourceVersion)] as const,
-      );
+      const items = resolved.relations.map((rel) => {
+        const evidence = ops.relationEvidence(rel.evidence, baseEvidence, source.source_id, sourceVersion);
+        return [rel, evidence.length ? evidence : [ops.HAND]] as const;
+      });
       const via = resolution && items.map(([rel, ev]) => ev.map(() => statementsOf(resolution, rel)));
       let relations = await ops.upsertRelations(tx, ns, items, start, createdAt, {
         contradiction: conflicts,
@@ -983,7 +986,7 @@ export class Insert {
 
       report(3);
       const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
-      if (baseEvidence.length) await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt);
+      await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt);
 
       const merges =
         resolution === null
@@ -1507,7 +1510,7 @@ export class Insert {
         moved_from: from,
       });
     const blank = given.filter((sourceId) => !pyStrip(ids.normalizeSourceText(sources[sourceId]!)));
-    const held = blank.length ? await this.graph.read((store, ns) => currentVersions(store, ns, blank)) : new Map();
+    const held = blank.length ? await this.graph.read((store, ns) => heldSources(store, ns, blank)) : new Set();
     let digests = new Map<string, string>();
     let single = new Map<string, Props>();
     for (const [index, sourceId] of given.entries()) {
@@ -1618,8 +1621,7 @@ export class Insert {
         const message = `remove_missing retired nothing: folder ${pyRepr(key)} was synced from ${other}, which still exists, not from ${path}`;
         warnings.push(insertWarning("folder_conflict", message));
       }
-      const live =
-        other === null ? await this.graph.read((store, ns) => currentVersions(store, ns, missing)) : new Map();
+      const live = other === null ? await this.graph.read((store, ns) => heldSources(store, ns, missing)) : new Set();
       for (const sourceId of missing.filter((id) => live.has(id))) {
         await this.removeSynced(sourceId, synced, warnings, active, textOptions.contradiction, dryRun);
       }

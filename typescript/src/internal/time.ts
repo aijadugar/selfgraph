@@ -209,6 +209,13 @@ export function now(): Date {
 }
 
 /**
+ * Forget the last time now() took, so tests that freeze the clock get the same times whatever ran before.
+ */
+export function resetClock(): void {
+  lastNow = 0;
+}
+
+/**
  * The earliest time the next now() can return, without moving the clock, so a write can mark its start.
  *
  * @return (Date): the time, keeping its microseconds.

@@ -235,7 +235,9 @@ def test_a_different_move_waits_for_a_cut_off_one_which_an_insert_does_not_distu
         assert exc.value.code == "unfinished_move", name
         assert f"{WIDGETS!r} has an unfinished {op} into {target!r}; run that {op} again" in str(exc.value), name
     run(OPS[op](g))
-    assert _state(g) == want
+    *facts, evidence = _state(g)
+    assert [target_id for target_id, source_id, _ in evidence if not source_id] == [target]
+    assert (*facts, [row for row in evidence if row[1]]) == want
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")

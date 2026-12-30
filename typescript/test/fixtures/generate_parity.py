@@ -15,7 +15,7 @@ from selfgraph.errors import ValidationError
 from selfgraph.extraction import chunking
 from selfgraph.extraction.basic import _regex_extract
 from selfgraph.extraction.extractor import LLMExtractor, _is_noise_name, _RelOut
-from selfgraph.mcp.server import _is_blocked_query
+from selfgraph.mcp.server import _query_refusal
 from selfgraph.models import (
     Certification,
     DecisionStep,
@@ -388,7 +388,7 @@ def cypher_fuzz():
     out = {}
     while len(out) < 1000:
         q = "".join(rng.choice([" ", "", "  "]) + rng.choice(FUZZ_ATOMS) for _ in range(rng.randint(0, 9)))
-        out[q] = _is_blocked_query(q)
+        out[q] = _query_refusal(q) is not None
     return out
 
 
@@ -1360,7 +1360,7 @@ def main():
             i: encode_cursor(cursor_json(["caf\u00e9", None, i]))
             for i in ["person:ada", "company:caf\u00e9 \U0001f680", "relation:a>b?c~d", "x:??>>>"]
         },
-        "cypher_blocked": {q: _is_blocked_query(q) for q in CYPHER},
+        "cypher_blocked": {q: _query_refusal(q) is not None for q in CYPHER},
         "cypher_fuzz": cypher_fuzz(),
         "content_hash": {t: ids.content_hash(t.encode("utf-8")) for t in TEXTS},
         "quote_label": {label: ids.quote_label(label) for label in LABELS},

@@ -111,7 +111,7 @@ export class Sources extends Resource {
   }
 
   /**
-   * Erase a source for good: its versions, passages, and evidence, and the facts no other source backs.
+   * Erase a source for good: its versions, passages, and evidence, and the facts only it wrote.
    *
    * @param sourceId (string): the source id.
    * @param options (SourceEraseOptions): dry_run, to only count what would go and write nothing.

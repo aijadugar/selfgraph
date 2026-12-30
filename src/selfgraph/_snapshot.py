@@ -13,6 +13,7 @@ from . import _ops
 from ._serde import (
     EDGE_TYPES,
     L_CHUNK,
+    L_CODE_INDEX,
     L_EDGE_KEY,
     L_ENTITY,
     L_ENTITY_KEY,
@@ -43,7 +44,7 @@ from .protocols import GraphPrimitives
 from .schema import Schema, as_schema
 
 SNAPSHOT_VERSION = 1
-_DERIVED_LABELS = (L_WRITE_GENERATION, L_SOURCE_COUNT)
+_DERIVED_LABELS = (L_WRITE_GENERATION, L_SOURCE_COUNT, L_CODE_INDEX)
 _SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_ENTITY_KEY, *_DERIVED_LABELS))
 
 

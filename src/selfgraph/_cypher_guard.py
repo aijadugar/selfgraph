@@ -24,7 +24,7 @@ CYPHER_MAX_ROWS = 10_000
 
 _ODD_LINE_END = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRING_PREFIX = re.compile(r"(?:@|(?<![A-Za-z0-9_])[sS])\Z")
-_REFUSED = "run_cypher is read-only and refuses a query that engines can read in different ways: "
+_REFUSED = "refuses a query that engines can read in different ways: "
 _UNCLOSED = _REFUSED + "close the string, backtick name, or block comment that has no end"
 _STARRED = _REFUSED + "end the block comment with a single '*' before the '/', not with '**/'"
 _LINE_COMMENT = _REFUSED + "end the // comment with \\n or \\r\\n and take other line break characters out of it"
@@ -71,7 +71,7 @@ def lexical_problem(query: str) -> str | None:
     """Find a string, quoted identifier, or comment that the supported engines do not all end at the same place.
 
     @param query (str): the raw Cypher statement.
-    @return (str | None): the error message for the last one, or None when every engine reads the same tokens.
+    @return (str | None): why the last one is refused, or None when every engine reads the same tokens.
     """
     return _lex(query)[1]
 
@@ -80,7 +80,7 @@ def _lex(query: str) -> tuple[str, str | None]:
     """Blank the lexical tokens and note one that engines read differently.
 
     @param query (str): the raw Cypher statement.
-    @return (tuple[str, str | None]): the blanked query, and the error message for a token whose end is ambiguous.
+    @return (tuple[str, str | None]): the blanked query, and why a token whose end is ambiguous is refused.
     """
     out: list[str] = []
     problem: str | None = None

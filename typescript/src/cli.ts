@@ -2546,7 +2546,7 @@ function sourceCommands(program: Command<[], GlobalOptions>): void {
     .action((id, o, cmd) => emit(cmd, (g) => g.sources.retire(id, { at: o.at })));
   src
     .command("erase")
-    .description("erase a source, its passages, and the facts no other source backs, for good")
+    .description("erase a source, its passages, and the facts only it wrote, for good")
     .argument("<id>", "the source id")
     .option("--yes", "confirm the erase, which cannot be undone")
     .option("--dry-run", "list what the erase would delete and write nothing")

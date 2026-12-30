@@ -73,7 +73,9 @@ JSON, since times are `datetime` objects. In TypeScript it is an `ExportFacts` o
   to restore them. A decision step whose relation is retired is left out.
 
 Inserting an export into an empty namespace, with the same settings, and
-exporting again gives the same JSON but for `exported_at`.
+exporting again gives the same JSON but for `exported_at`. This includes
+explicit null values stored by an attribute migration. In an ordinary
+property update, a null still removes the key.
 
 ## Snapshot backup and restore
 

@@ -108,6 +108,7 @@ from .models import (
     _NoOptions,
     as_input,
     check_options,
+    tool_signatures,
 )
 from .protocols import STORE_METHODS, Extractor, GraphPrimitives, GraphStore, Provider, Reranker
 from .provenance import insert_version, link_version, record_source, version_fields
@@ -480,6 +481,7 @@ def _report(progress: Callable[[int, int], object] | None, kinds: tuple[Sequence
         progress(sum(map(len, kinds[: kind + 1])), sum(map(len, kinds)))
 
 
+@tool_signatures
 class SelfGraph:
     """Build and query a knowledge graph in one namespace.
 
@@ -1756,7 +1758,8 @@ class SelfGraph:
         ns = self.namespace
         evidence: dict[str, list] = {}
         for row in [r async for chunk in _ops.scan_nodes(reader, ns, L_EVIDENCE) for r in chunk]:
-            evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
+            if not _ops.is_hand(row):
+                evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
         return facts_document(
             await scan_entities(reader, ns),
             await scan_relations(reader, ns),
@@ -1892,6 +1895,8 @@ class SelfGraph:
         @return (_T): the write's result.
         """
         bump = bump and getattr(self.store, "seed_candidates", None) is None
+        held = _ops._GEN_TRACK.get() if bump else None
+        track = held if held is not None and held[3] is self else None
         attempt = 0
         while True:
             try:
@@ -1899,12 +1904,20 @@ class SelfGraph:
                     with span("selfgraph.write.lock"):
                         tx = await stack.enter_async_context(self.store.transaction())
                     await stack.enter_async_context(_ops.claim_scope())
+                    expected = track[0] if track else None
+                    ok = bool(track and track[1] and await _ops.write_generation(tx, self.namespace) == expected)
                     if bump and getattr(self.store, "lock_refreshes_reads", True) is False:
-                        await _ops.bump_write_generation(tx, self.namespace)
+                        slot, tok = await _ops.bump_write_generation(tx, self.namespace)
+                        expected = _ops._apply_gen(expected, slot, tok) if track else expected
                     await self._save_schema(tx)
                     result = await fn(tx)
                     if bump:
-                        await _ops.bump_write_generation(tx, self.namespace)
+                        if track and ok:
+                            ok = await _ops.write_generation(tx, self.namespace) == expected
+                        slot, tok = await _ops.bump_write_generation(tx, self.namespace)
+                        expected = _ops._apply_gen(expected, slot, tok) if track else expected
+                if track is not None:
+                    track[0], track[1], track[2] = expected, ok, True
                 self._schema_unsaved = False
                 return result
             except TransientError as exc:
@@ -2290,18 +2303,20 @@ class SelfGraph:
                     for ent in canonical.entities
                 ],
             )
+            stating = list(base_evidence) or [_ops.HAND]
             entities = await _ops.upsert_entities(
                 tx,
                 ns,
                 list(resolved.entities),
-                evidence=list(base_evidence),
+                evidence=stating,
                 created_at=created_at,
                 schema_types=frozenset(t.name for t in active_schema.entities) if active_schema is not None else (),
                 via=None
                 if resolution is None
-                else {eid: [list(s)] * len(base_evidence) for eid, s in resolution.entity_via.items()},
+                else {eid: [list(s)] * len(stating) for eid, s in resolution.entity_via.items()},
                 marks=await candidate_marks(tx, ns, resolution) if resolution and source_id is not None else None,
                 sourced=source_id is not None,
+                exported_at=facts.exported_at,
             )
             report(0)
             if missing:
@@ -2311,7 +2326,8 @@ class SelfGraph:
                     rel,
                     _ops.relation_evidence(
                         rel.evidence, base_evidence, source_id=source_id, source_version=source_version
-                    ),
+                    )
+                    or [_ops.HAND],
                 )
                 for rel in resolved.relations
             ]
@@ -2384,8 +2400,7 @@ class SelfGraph:
 
             report(3)
             stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
-            if base_evidence:
-                await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
+            await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
 
             merges = []
             if resolution is not None:

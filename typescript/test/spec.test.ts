@@ -90,7 +90,12 @@ it("describes every MCP tool option, and typed results match the output schema t
     expect(options.filter(([, prop]) => !(prop as { description?: string }).description).map(([id]) => id)).toEqual([]);
     const schemas = new Map(tools.map((t) => [t.name, t.outputSchema as Record<string, unknown>]));
     const typed = [...schemas].filter(([, schema]) => "anyOf" in schema).map(([name]) => name);
-    expect(typed.sort()).toEqual(Object.keys(TOOL_OUTPUTS).sort());
+    expect(typed.sort()).toEqual(
+      Object.keys(TOOL_OUTPUTS)
+        .filter((name) => TOOL_OUTPUTS[name]!.$defs)
+        .sort(),
+    );
+    expect(TOOL_OUTPUTS.run_cypher).toEqual({ type: "object", properties: { truncated: { type: "boolean" } } });
     const check = (name: string, value: unknown) =>
       new AjvJsonSchemaValidator().getValidator(schemas.get(name)!)(value).errorMessage;
     expect(check("get_entity", { result: { id: "person:ann" } })).toBeDefined();
