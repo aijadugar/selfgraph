@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from helpers import fresh_graph, mcp_session, run
+from helpers import KUZU, EmbeddedStore, fresh_graph, mcp_session, run
 
-from selfgraph import ValidationError
+from selfgraph import SelfGraph, ValidationError, _ops, client
 from selfgraph.cli import _code_watch, build_parser, dispatch
 from selfgraph.errors import install_command
 
@@ -36,6 +36,85 @@ def statuses(result) -> dict[str, str]:
     @return (dict[str, str]): each path that is not unchanged, with its status.
     """
     return {f.path: f.status for f in result.files if f.status != "unchanged"}
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+@pytest.mark.parametrize("point", ["record_source", "link_version"])
+def test_interrupted_code_index_retries_unlinked_version(tmp_path, monkeypatch, point):
+    root = tree(tmp_path / "app", {"a.py": "def twice(x):\n    return x * 2\n"})
+    path = str(tmp_path / "graph")
+    record = client.record_source
+
+    async def interrupt(*args, **kwargs):
+        if point == "record_source":
+            await record(*args, **kwargs)
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(client, point, interrupt)
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                with pytest.raises(RuntimeError, match="interrupted index"):
+                    await graph.code.index(root)
+
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            assert await _ops.current_versions(graph.store, graph.namespace, "a.py") == []
+            tree(root, {"b.py": "def other():\n    pass\n"})
+            retry = await graph.code.index(root)
+            assert statuses(retry) == {"a.py": "added", "b.py": "added"}
+            version = retry.files[0].source_version
+            assert await _ops.current_versions(graph.store, graph.namespace, "a.py") == [version]
+            source = await graph.sources.get("a.py")
+            assert source and (len(source.versions), source.entities, source.relations) == (1, 2, 1)
+            assert [f.status for f in (await graph.code.index(root)).files] == ["unchanged", "unchanged"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+def test_a_file_deleted_after_an_interrupted_index_is_retired(tmp_path, monkeypatch):
+    root = tree(tmp_path / "app", {"b.py": "def other():\n    pass\n"})
+    path = str(tmp_path / "graph")
+    record = client.record_source
+
+    async def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted index")
+
+    async def record_then_interrupt(*args, **kwargs):
+        await record(*args, **kwargs)
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await graph.code.index(root)
+
+        for name, point, stop in [
+            ("b.py", "record_source", record_then_interrupt),
+            ("a.py", "link_version", interrupt),
+        ]:
+            tree(root, {name: "def twice(x):\n    return x * 2\n"})
+            with monkeypatch.context() as patch:
+                patch.setattr(client, point, stop)
+                async with SelfGraph(EmbeddedStore(path)) as graph:
+                    with pytest.raises(RuntimeError, match="interrupted index"):
+                        await graph.code.index(root)
+
+            (Path(root) / name).unlink()
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                assert len((await graph.relations.list(from_entity=f"file:{name}")).items) == 1
+                assert statuses(await graph.code.index(root)) == {name: "removed"}
+                assert (await graph.relations.list(from_entity=f"file:{name}")).items == []
+                assert statuses(await graph.code.index(root)) == {}
+
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            with monkeypatch.context() as patch:
+                patch.setattr(client, "link_version", interrupt)
+                stopped = await graph.insert.sync({"note.md": "Ann works at Acme."})
+            assert [s.status for s in stopped.sources] == ["failed"]
+            emptied = await graph.insert.sync({"note.md": ""})
+            assert [(s.source_id, s.status) for s in emptied.sources] == [("note.md", "removed")]
+
+    asyncio.run(scenario())
 
 
 def test_a_second_run_over_unchanged_files_writes_nothing():

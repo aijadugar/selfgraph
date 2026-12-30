@@ -2195,6 +2195,25 @@ def _evidence_with_via(rw: MergeRewrite) -> list[tuple[Evidence, list[str]]]:
     return list(zip(rw.evidence, rw.evidence_via or [[_ops.DIRECT]] * len(rw.evidence), strict=True))
 
 
+def _without_hand(rec: MergeRecord) -> MergeRecord:
+    """A merge record as reads return it: without the hidden rows of a write that named no source (see _ops.is_hand),
+    which stay stored because unmerge restores them.
+
+    @param rec (MergeRecord): the stored record.
+    @return (MergeRecord): the record to return.
+    """
+    rewrites = []
+    for rw in rec.rewrites:
+        kept = [
+            (ev, via) for ev, via in _evidence_with_via(rw) if not _ops.is_hand({"source_version": ev.source_version})
+        ]
+        if len(kept) < len(rw.evidence):
+            vias = [via for _, via in kept] if any(via != [_ops.DIRECT] for _, via in kept) else []
+            rw = rw.model_copy(update={"evidence": [ev for ev, _ in kept], "evidence_via": vias})
+        rewrites.append(rw)
+    return rec.model_copy(update={"rewrites": rewrites})
+
+
 async def save_merges(
     runner: GraphPrimitives,
     ns: str,
@@ -2275,7 +2294,7 @@ async def save_merges(
         records.append(rec)
     moves = {mid: move_id or stored[mid].get("move_id") if mid in stored else move_id for mid, _ in keyed}
     await _write_merges(runner, ns, [*archived, *records], entries, moves)
-    return records
+    return [_without_hand(rec) for rec in records]
 
 
 def merge_warnings(records: list[MergeRecord]) -> list[InsertWarning]:
@@ -2420,9 +2439,14 @@ async def merge_entities(
             for d in traces
         ],
     )
-    raw = {r.id: await _evidence_rows(runner, ns, r.id) for r in current}
+    raw = {
+        r.id: await _evidence_rows(runner, ns, r.id) or ([] if r.source_count else [_ops.hand_row(r.properties)])
+        for r in current
+    }
     evidence = {rid: [decode_evidence(row) for row in rows] for rid, rows in raw.items()}
     own_rows = await _evidence_rows(runner, ns, absorbed_id)
+    if not own_rows and not absorbed.source_count and not absorbed.placeholder:
+        own_rows = [_ops.hand_row(absorbed.properties, [*absorbed.aliases, absorbed.name])]
     rids = _ops._dedup_list(e["props"]["id"] for e in edges)
 
     candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))
@@ -2450,7 +2474,8 @@ async def merge_entities(
     )
     for rw, _ in held:
         rid = _rid_of(RelationInput.model_validate(rw.original))
-        rw.evidence, vias = evidence.pop(rid), [_ops.evidence_via(row) for row in raw.pop(rid)]
+        rows = [row for row in raw.pop(rid) if "id" in row]
+        rw.evidence, vias = evidence.pop(rid)[: len(rows)], [_ops.evidence_via(row) for row in rows]
         rw.evidence_via = vias if any(v != [_ops.DIRECT] for v in vias) else []
     merge.rewrites.extend(rw for rw, _ in [*retired, *stances_retired])
     begun = _ops.begin_move(found[absorbed_id], "merge_to", survivor_id)
@@ -3090,7 +3115,8 @@ async def _part_retired(
     if not carried(last) and not props.get("invalidated_at"):
         props["is_current"] = True
     if "source_count" in props:
-        props["source_count"] = min(props["source_count"], len({row["source_id"] for row in out.carried}))
+        sources = {row["source_id"] for row in out.carried if not _ops.is_hand(row)}
+        props["source_count"] = min(props["source_count"], len(sources))
         live = await _ops._live_sources(runner, ns, out.stated)
         count = len(live.get(rw.id, ()))
         out.stay = [*out.stay[:-1], {**newest, "props": {**newest["props"], "source_count": count}}]
@@ -3353,7 +3379,7 @@ async def decode_merges(runner: GraphPrimitives, ns: str, rows: list[dict[str, A
     @return (list[MergeRecord]): the records.
     """
     entries = await _load_entries(runner, ns, rows)
-    return [_decode_merge(r, entries[r["id"]]) for r in rows]
+    return [_without_hand(_decode_merge(r, entries[r["id"]])) for r in rows]
 
 
 async def _evidence_rows(runner: GraphPrimitives, ns: str, relation_id: str) -> list[dict[str, Any]]:
@@ -3400,7 +3426,8 @@ def _split_evidence(rows: list[dict[str, Any]], statement: str, merge_id: str, e
     Each row lists the statements that wrote it (see _ops.evidence_via). The rewrite's statement moves with the
     merge, minus that merge's id, so a row another merge also carried keeps that merge on its new relation, and a row
     an earlier merge moved before this one keeps that merge. Every other statement, stated directly, by another
-    merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations.
+    merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations. The record of a
+    hand write moves with any statement this merge carried, since a retype since then changes the rewrite's statement.
 
     @param rows (list[dict[str, Any]]): the relation's stored evidence rows.
     @param statement (str): the rewrite's statement, from _statement_of.
@@ -3412,7 +3439,8 @@ def _split_evidence(rows: list[dict[str, Any]], statement: str, merge_id: str, e
     out = _Split()
     for row in rows:
         statements = _ops.evidence_via(row)
-        hit = [s for s in statements if _carries(s, statement, earlier)]
+        hand = _ops.is_hand(row)
+        hit = [s for s in statements if _carries(s, statement, earlier) or (hand and merge_id in s.split())]
         rest = [s for s in statements if s not in hit]
         if hit:
             back = _ops._dedup_list(_ops.via_of(m for m in s.split() if m != merge_id) for s in hit)
@@ -3440,8 +3468,9 @@ async def _leave_evidence(runner: GraphPrimitives, ns: str, relation_id: str, sp
     """
     await _ops._drop_witnesses(runner, ns, [relation_id])
     edge = await runner.get_current_edge(ns, relation_id)
-    if edge is not None and edge["props"].get("source_count") != len(split.sources):
-        await runner.update_current_edge(ns, relation_id, {"source_count": len(split.sources)})
+    count = len(split.sources - {_ops.HAND.source_id})
+    if edge is not None and edge["props"].get("source_count") != count:
+        await runner.update_current_edge(ns, relation_id, {"source_count": count})
     await _write_split(runner, ns, split)
 
 
@@ -3474,9 +3503,10 @@ async def _leave_entity_evidence(runner: GraphPrimitives, ns: str, entity_id: st
     """
     await _ops._drop_witnesses(runner, ns, [entity_id])
     props = await runner.get_node(ns, L_ENTITY, entity_id)
-    if props is not None and props.get("source_count") != len(split.sources):
+    count = len(split.sources - {_ops.HAND.source_id})
+    if props is not None and props.get("source_count") != count:
         await runner.upsert_nodes(
-            ns, L_ENTITY, [(entity_id, {**props, "source_count": len(split.sources)})], extra_label=props["type"]
+            ns, L_ENTITY, [(entity_id, {**props, "source_count": count})], extra_label=props["type"]
         )
     await _write_split(runner, ns, split)
 
@@ -3541,20 +3571,23 @@ def _explained(before: Relation, stated: list[RelationInput], newest: Relation) 
     return True
 
 
-async def _undo_revision(runner: GraphPrimitives, ns: str, rec: MergeRecord, rw: MergeRewrite) -> dict | None:
+async def _undo_revision(
+    runner: GraphPrimitives, ns: str, rec: MergeRecord, rw: MergeRewrite, evidence: list[dict[str, Any]]
+) -> dict | None:
     """Put a relation that existed before the merge back to the version it had, when only the merge wrote after it.
 
     The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the
     place of the newest one, current or retired as it was, with any certification it had, only when nothing wrote after
     them, nothing certified their newest version, and the newest one is what the rewrites of every merge of that insert,
     reverted ones included, would have made of the version before, in some order. A version before them that was
-    already retired stays retired as it was. Otherwise a direct statement or a later write shaped the relation, and it
-    stays as it is.
+    already retired stays retired as it was, unless someone wrote the relation by hand since. Otherwise a direct
+    statement or a later write shaped the relation, and it stays as it is.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param rec (MergeRecord): the merge being reverted.
     @param rw (MergeRewrite): one of its rewrites onto the existing relation.
+    @param evidence (list[dict[str, Any]]): the relation's stored evidence rows.
     @return (dict | None): the newest edge row the undo removed, or None when it left the relation as it is.
     """
     edges = sorted(await _ops._typed_edge_versions(runner, ns, rw.id, _ops._is_relation_type), key=_ops._revision)
@@ -3573,6 +3606,11 @@ async def _undo_revision(runner: GraphPrimitives, ns: str, rec: MergeRecord, rw:
     ]
     if newest.certifications or not _explained(before, stated, newest):
         return None
+    hand = [r for r in evidence if _ops.is_hand(r) and _ops.hand_stands(r) and _ops.DIRECT in _ops.evidence_via(r)]
+    if before.invalidated_at and any(
+        cast(datetime, from_iso(r.get("direct_at") or r["created_at"])) > rec.created_at for r in hand
+    ):
+        return None
     kept = [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in edges[: first - 1]]
     last, ended = edges[first - 1], edges[-1]["props"]
     ends = () if before.invalidated_at else ("is_current", "invalidated_at", "invalidated_by", "invalidated_known_at")
@@ -3583,8 +3621,8 @@ async def _undo_revision(runner: GraphPrimitives, ns: str, rec: MergeRecord, rw:
         history[-1]["until"] = None
         ending.update(certified_at=history[-1]["at"], certified_by=marks[-1].by, certifications_json=_dumps(history))
     kept.append((last["type"], last["from_id"], last["to_id"], {**last["props"], **ending}))
-    await runner.delete_edges(ns, rw.id)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, kept)
+    await runner.delete_edges(ns, rw.id, [_ops._revision(e) for e in edges[first:]])
     return edges[-1]
 
 
@@ -3704,10 +3742,10 @@ async def _undo_preference(runner: GraphPrimitives, ns: str, rec: MergeRecord, r
                 },
             }
             kept[-1] = last
-    await runner.delete_edges(ns, rw.id)
     await runner.create_edges(
         ns, L_PROFILE, L_ENTITY, [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in kept]
     )
+    await runner.delete_edges(ns, rw.id, [_ops._revision(e) for e in edges[len(kept) :]])
     return [] if last["props"].get("is_current") else edges[len(kept) :]
 
 
@@ -3724,6 +3762,7 @@ async def _withdrawal(
     @return (tuple[str, datetime, datetime] | None): the replacing version, when it replaced, and when the last
         replacement was stored, or None when any record stands.
     """
+    rows = [r for r in rows if r["source_version"] != _ops.ENDED.source_version or _ops.hand_stands(r)]
     stored = await _ops._nodes_by_id(runner, ns, L_SOURCE_VERSION, _ops._dedup_list(r["source_version"] for r in rows))
     marks = [stored.get(r["source_version"], {}) for r in rows]
     if not marks or not all(m.get("replaced_by") for m in marks):
@@ -4151,7 +4190,7 @@ async def unmerge(
                 rw.existed
                 and not split.sources.intersection(rec.source_ids)
                 and not _backed_elsewhere(rw, rec, siblings)
-                and (edge := await _undo_revision(runner, ns, rec, rw)) is not None
+                and (edge := await _undo_revision(runner, ns, rec, rw, rows)) is not None
             ):
                 undone.append(edge)
             await _leave_evidence(runner, ns, rw.id, split)
@@ -4160,8 +4199,8 @@ async def unmerge(
             touching = await _ops._traces_touching_relations(runner, ns, [rw.id])
             gone.append(await _ops._newest_edge(runner, ns, rw.id, _ops._is_relation_type))
             await _ops.clear_pending_tombstones(runner, ns, "relation", {rw.id: min(v.created_at for v in versions)})
-            await runner.delete_edges(ns, rw.id)
             await _ops._delete_evidence(runner, ns, rw.id)
+            await runner.delete_edges(ns, rw.id)
             deleted[rw.id] = rel.id
         withdrawn = versions and not versions[0].is_current and not existed
         if withdrawn and await _stays_retired(runner, ns, versions[0]):
@@ -4395,7 +4434,7 @@ async def unmerge(
         entity.outcome = "created"
     _ops.stamp_outcomes([entity, survivor, *relations, *preferences, *decisions], at)
     return UnmergeResult(
-        merge=reverted,
+        merge=_without_hand(reverted),
         entity=entity,
         survivor=survivor,
         relations=relations,

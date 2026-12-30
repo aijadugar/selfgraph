@@ -13,6 +13,7 @@ class Rule:
     pattern: Glob
     negate: bool
     dir_only: bool
+    raw: str = ""
 
 
 _CLASSES: dict[str, tuple[tuple[str, str], ...]] = {
@@ -137,6 +138,7 @@ def parse_rules(text: str, base: str) -> list[Rule]:
             line = line[:-1]
         if not line or line.startswith("#"):
             continue
+        source = line
         negate = line.startswith("!")
         if negate or line.startswith(("\\!", "\\#")):
             line = line[1:]
@@ -152,7 +154,7 @@ def parse_rules(text: str, base: str) -> list[Rule]:
             pattern = Glob([*(() if anchored else DIRS), *translate(line)])
         except ValueError:
             continue
-        rules.append(Rule(base=base, pattern=pattern, negate=negate, dir_only=dir_only))
+        rules.append(Rule(base=base, pattern=pattern, negate=negate, dir_only=dir_only, raw=source))
     return rules
 
 

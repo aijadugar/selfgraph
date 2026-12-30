@@ -2534,7 +2534,7 @@ function suite(spec: StoreSpec) {
       const reads = overlapReads(g.store, "matchNodes");
       const updated = await g.entities.update("company:acme", { aliases: ["Acme Widgets"], properties: { hq: "SF" } });
       expect(reads.peak).toBe(2);
-      expect(reads.calls.map(([, args]) => args[1])).toEqual(["Entity", L_MERGE]);
+      expect(reads.calls.map(([, args]) => args[1])).toEqual(["Entity", L_MERGE, "Evidence"]);
       expect([updated.aliases, updated.properties]).toEqual([["Acme Widgets"], { hq: "SF" }]);
       const [merge] = (await g.entities.merges("company:acme")).items;
       await g.entities.unmerge(merge!.id);

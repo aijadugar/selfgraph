@@ -126,8 +126,25 @@ export interface PassageRow {
   length: number;
 }
 
-/** The indexed chunks by number, and for each chunk holding a query stem the stem's first position, the stem, and its count. */
-export type PassageIndex = [rows: Map<number, PassageRow>, held: Map<number, Array<[number, string, number]>>];
+/** The indexed chunks by number, with the measures retrieval takes of them once for each read of the rows. */
+export class PassageRows extends Map<number, PassageRow> {
+  corpus?: PassageCorpus;
+  /** Whether most chunks the index held then are of other namespaces or replaced versions. */
+  others = false;
+}
+
+/** How many distinct passages there are and their total length, the chunks that repeat an earlier one, and for each chunk whose text another one has, all chunks with that text. */
+export interface PassageCorpus {
+  n: number;
+  total: number;
+  repeats: Set<number>;
+  twins: Map<number, number[]>;
+}
+
+/** Where each query stem stands: by stem, the chunks that hold it, with its first position and its count there. */
+export type PassageStems = Map<string, Map<number, [first: number, count: number]>>;
+
+export type PassageIndex = [rows: PassageRows, held: PassageStems];
 
 /** Where the words of a namespace's passages are read from: a store that keeps a word index, or a scan. */
 export interface PassageSource {

@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { devDependencies } from "../package.json";
@@ -786,6 +786,22 @@ function differs(path: string, text: string, shown: string): boolean {
 }
 
 /**
+ * Read the record of what install wrote into a skill folder.
+ *
+ * @param folder (string): the skill folder.
+ * @param shown (string): the skill as shown to the user.
+ * @return (Record<string, unknown> | null): each file's hash, or null when the record is missing or not a JSON object.
+ */
+function recordedSkill(folder: string, shown: string): Record<string, unknown> | null {
+  try {
+    const record: unknown = JSON.parse(read(join(folder, RECORD), shown) ?? "null");
+    return isPlainObject(record) ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * List the skill files changed since install last wrote them, which a rerun keeps unless forced.
  *
  * @param folder (string): the skill folder.
@@ -796,11 +812,7 @@ function differs(path: string, text: string, shown: string): boolean {
  */
 function editedSkill(folder: string, shown: string, files: Record<string, string>, force: boolean): string[] {
   if (force || !existsSync(join(folder, RECORD))) return [];
-  let record: unknown = {};
-  try {
-    record = JSON.parse(read(join(folder, RECORD), shown) ?? "{}");
-  } catch {}
-  const recorded = isPlainObject(record) ? record : {};
+  const recorded = recordedSkill(folder, shown) ?? {};
   return Object.entries(files)
     .filter(([rel, text]) => {
       const path = join(folder, rel);
@@ -1719,6 +1731,50 @@ function pickAgents(names: string[], user: boolean, roots: Record<Scope, string>
 }
 
 /**
+ * Refuse to replace a file a link in the project leads to, as a cloned repository can point one at any file. Through a linked folder, install replaces only its own files, with force too: one whose hash is in a record that is outside the project as well, as the repository can write any other record, or one with a text this release ships.
+ *
+ * @param project (boolean): false for a user install, which may write through links.
+ * @param root (string): the project folder.
+ * @param folder (string): the skill folder.
+ * @param shown (string): its SKILL.md as shown to the user.
+ * @param files (Record<string, string>): the skill files to write, with their text.
+ * @param force (boolean): whether edited files are overwritten rather than kept.
+ * @return (void): nothing.
+ */
+function refuseLinkedSkill(
+  project: boolean,
+  root: string,
+  folder: string,
+  shown: string,
+  files: Record<string, string>,
+  force: boolean,
+): void {
+  if (!project) return;
+  const outside = (path: string): boolean => {
+    if (!existsSync(path)) return false;
+    const way = relative(realpathSync.native(root), realpathSync.native(path));
+    return way === ".." || way.startsWith(`..${sep}`) || isAbsolute(way);
+  };
+  const record = recordedSkill(folder, shown) ?? {};
+  const proof = outside(join(folder, RECORD)) ? record : {};
+  const kept = editedSkill(folder, shown, files, force);
+  const shipped = [files, ...[MEMORY, READ_ONLY_MEMORY, WRITE_MEMORY].map((memory) => installedSkill(memory))];
+  const other = (rel: string, path: string): boolean => {
+    if (!outside(path) || kept.includes(rel)) return false;
+    if (rel === RECORD) return !Object.keys(record).some((known) => Object.hasOwn(files, known));
+    return proof[rel] !== digest(path) && shipped.every((texts) => differs(path, texts[rel]!, shown));
+  };
+  for (const rel of [...Object.keys(files), RECORD]) {
+    const path = join(folder, rel);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() || other(rel, path))
+      throw new ValidationError(
+        `cannot write ${pyRepr(shown.slice(0, -"SKILL.md".length) + rel)}: a symlink leads to another file, which ` +
+          "install would overwrite; delete the link and try again",
+      );
+  }
+}
+
+/**
  * Whether install would change a file, or any skill file it does not keep.
  *
  * @param c (Change): the change, whose changed is not worked out yet.
@@ -1874,6 +1930,7 @@ export function planInstall(
         files = {};
       } else {
         files = installedSkill(memory, started);
+        refuseLinkedSkill(project, options.cwd, dirname(path), shown, files, options.force === true);
         text = files["SKILL.md"]!;
         kept = editedSkill(dirname(path), shown, files, options.force === true);
       }

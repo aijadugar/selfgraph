@@ -288,11 +288,11 @@ READS = [
 
 def test_run_cypher_guard_rejects_bypasses():
     for query in BYPASSES:
-        assert srv._is_blocked_query(query), query
+        assert srv._query_refusal(query), query
         with pytest.raises(ValidationError, match="read-only"):
             run(srv.run_cypher(query))
     for query in READS:
-        assert not srv._is_blocked_query(query), query
+        assert srv._query_refusal(query) is None, query
 
 
 AMBIGUOUS = {
@@ -311,12 +311,12 @@ AMBIGUOUS = {
 
 def test_run_cypher_refuses_only_tokens_that_engines_end_at_different_places():
     for query, fix in AMBIGUOUS.items():
-        assert srv._is_blocked_query(query), query
+        assert srv._query_refusal(query), query
         with pytest.raises(ValidationError, match=fix) as exc:
             run(srv.run_cypher(query))
         assert exc.value.code == "read_only_query", query
     for query in ("MATCH ()-[r]->() WHERE r.x = $1DELETE r", "MATCH (n) WHERE n.x > 1_000. SET n.x = 1"):
-        assert srv._is_blocked_query(query), query
+        assert srv._query_refusal(query), query
     g = fresh_graph("cypher_guard_reads")
     original, srv._state.graph = srv._state.graph, g
     try:
@@ -329,11 +329,81 @@ def test_run_cypher_refuses_only_tokens_that_engines_end_at_different_places():
             "WITH \"it's\" AS s, 'a\\'b' AS t RETURN 1 AS x",
             "WITH 1 AS `DELETE /***/ '` RETURN 1 AS x",
         ):
-            assert not srv._is_blocked_query(query), query
+            assert srv._query_refusal(query) is None, query
             if KUZU:
                 assert run(srv.run_cypher(query))["rows"] == [{"x": 1}], query
     finally:
         srv._state.graph = original
+
+
+REFUSALS = {
+    "MATCH (n) set n.x = 1": "SET; use the typed tools or insert_facts for writes, and backtick-quote a name that is "
+    "only an alias. https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md lists every blocked keyword.",
+    "RETURN '\\u0027' AS x": "a \\u escape; pass text that holds one as a parameter.",
+    "RETURN \\x": "a backslash outside a string; remove it or backtick-quote the name that holds it.",
+    "RETURN 1; VACUUM graph": "a statement that begins with VACUUM; begin with MATCH, OPTIONAL MATCH, WITH, UNWIND, "
+    "RETURN, EXPLAIN, or PROFILE.",
+    "(n) RETURN n": "a statement with no opening clause; begin with MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN, "
+    "EXPLAIN, or PROFILE.",
+}
+
+
+def test_2019_run_cypher_names_only_what_it_refused():
+    for query, refused in REFUSALS.items():
+        with pytest.raises(ValidationError) as exc:
+            run(srv.run_cypher(query))
+        assert (str(exc.value), exc.value.code) == (f"run_cypher is read-only and refused {refused}", "read_only_query")
+    with pytest.raises(ValidationError, match="^run_cypher is read-only and refuses .*: close the string"):
+        run(srv.run_cypher("RETURN 'open"))
+
+
+@needs_mcp
+@pytest.mark.skipif(not KUZU, reason="the query is Kuzu's dialect")
+def test_2019_run_cypher_returns_50_rows_unless_limit_asks_for_more(server):
+    def call(**args):
+        return run(server.call_tool("run_cypher", {"query": "UNWIND range(1, 60) AS x RETURN x", **args}))
+
+    for args, count in (({}, 50), ({"limit": 59}, 59), ({"limit": 60}, 60), ({"limit": 10_000}, 60)):
+        result = call(**args).structured_content
+        assert [row["x"] for row in result["rows"]] == list(range(1, count + 1))
+        assert result["truncated"] is (count < 60)
+    for limit in (0, 10_001):
+        assert call(limit=limit).structured_content["field"] == "limit"
+
+
+def listed_tools(profile):
+    """The tool definitions a profile lists, as sent. @param profile (str): profile. @return (list[dict]): tools."""
+    with mcp_session(tools=profile):
+        listed = run(srv.build_server().list_tools())
+    return [t.model_dump(by_alias=True, exclude_none=True, mode="json") for t in listed]
+
+
+@needs_mcp
+@pytest.mark.parametrize(
+    ("profile", "most"), [("core", 62_100), ("write", 170_500), ("admin", 187_400), ("all", 220_500)]
+)
+def test_2019_tool_definitions_stay_small(profile, most):
+    assert sum(len(json.dumps(tool, separators=(",", ":"))) for tool in listed_tools(profile)) <= most
+
+
+@needs_mcp
+def test_2019_descriptions_fit_the_profile_and_aliases_are_short():
+    core, tools = ({t["name"]: t for t in listed_tools(profile)} for profile in ("core", "all"))
+    assert "create_*" not in core["insert_facts"]["description"]
+    assert "create_*" in tools["insert_facts"]["description"]
+    retry = "retry a write that failed partway as it was, but correct a refused input (retryable: false) first."
+    limits = (
+        "Below the admin profile, schema_mode cannot be looser than the server's, schema cannot replace the server's, "
+        "and relations cannot list certifications; in core, contradiction also cannot be supersede or llm above the "
+        "server's, nor schema set a max_count while the mode in effect retires relations."
+    )
+    for name in ("text", "facts"):
+        description = " ".join(core[f"insert_{name}"]["description"].split())
+        assert retry in description and limits in description
+        assert "docs/mcp.md" not in description
+        alias = f"Alias of insert_{name}: the same upsert, arguments, and result."
+        assert tools[f"upsert_{name}"]["description"] == alias
+    assert tools["run_cypher"]["outputSchema"]["properties"] == {"truncated": {"type": "boolean"}}
 
 
 def test_run_cypher_guard_rejects_show_statements():
@@ -346,19 +416,19 @@ def test_run_cypher_guard_rejects_show_statements():
         "EXPLAIN SHOW SETTINGS",
         "RETURN 1; SHOW CONFIG",
     ):
-        assert srv._is_blocked_query(query), query
+        assert srv._query_refusal(query), query
         with pytest.raises(ValidationError, match="read-only") as exc:
             run(srv.run_cypher(query))
         assert exc.value.code == "read_only_query"
     for query in ("MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"):
-        assert not srv._is_blocked_query(query), query
+        assert srv._query_refusal(query) is None, query
 
 
 def test_run_cypher_guard_recognizes_adjacent_keyword_tokens():
     for fragment in ("42SET", ".5SET", "1.SET", "1.5e+2SET", "'text'SET", "/* text */SET", "]SET"):
-        assert srv._is_blocked_query(f"RETURN {fragment}"), fragment
+        assert srv._query_refusal(f"RETURN {fragment}"), fragment
     for fragment in ("offset42SET", "n.set", "{set: 42}", "'42SET'", ".5e+2"):
-        assert not srv._is_blocked_query(f"RETURN {fragment}"), fragment
+        assert srv._query_refusal(f"RETURN {fragment}") is None, fragment
 
 
 def test_raw_cypher_limits_before_store_dispatch():
@@ -472,6 +542,8 @@ def test_server_metadata_tools_and_annotations(server):
         "maintenance_migrate_attributes",
     ):
         assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is True
+    for name in ("merge_entities", "retype_entity"):
+        assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is False
     assert tools["forget_source"]["destructiveHint"] is True and tools["forget_source"]["idempotentHint"] is False
     assert tools["get_source"]["readOnlyHint"] is True and tools["list_sources"]["readOnlyHint"] is True
     assert tools["create_entity"]["destructiveHint"] is False and tools["create_entity"]["idempotentHint"] is False
@@ -1206,10 +1278,11 @@ def test_insert_tools_send_ids_and_counts_unless_full_result(server):
 
 @needs_mcp
 def test_insert_text_cuts_the_source_diff_and_counts_it(server):
-    facts = _people_at_missing_companies(srv.DEFAULT_PAGE_LIMIT + 5)
-    run(server.call_tool("insert_facts", {"facts": facts, "placeholders": True}))
+    facts = _people_at_missing_companies(srv.DEFAULT_PAGE_LIMIT + 6)
+    run(server.call_tool("insert_facts", {"facts": facts, "placeholders": True, "source_id": "staff"}))
+    run(server.call_tool("insert_facts", {"facts": {"relations": facts["relations"][:1]}}))
     added = run(server.call_tool("insert_text", {"text": "staff list", "source_id": "staff", "facts": facts}))
-    assert added.structured_content["counts"]["relations"] == srv.DEFAULT_PAGE_LIMIT + 5
+    assert added.structured_content["counts"]["relations"] == srv.DEFAULT_PAGE_LIMIT + 6
     args = {"text": "nobody", "source_id": "staff", "replace_source": True, "facts": {"entities": []}}
     replaced = run(server.call_tool("insert_text", args)).structured_content
     assert replaced["counts"]["source_diff"] == {"kept": 0, "added": 0, "retired": srv.DEFAULT_PAGE_LIMIT + 5}

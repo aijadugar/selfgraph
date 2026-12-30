@@ -2,6 +2,8 @@ import asyncio
 import inspect
 import threading
 import time
+from collections.abc import AsyncIterator, Iterator
+from typing import get_args, get_origin
 
 import pytest
 from helpers import AB_FACTS, make_store, unique_ns
@@ -33,7 +35,9 @@ def blocking(sig, owner):
     ret = sig.return_annotation
     if ret == owner:
         ret = f"Sync{owner}"
-    elif ret.startswith("AsyncIterator["):
+    elif get_origin(ret) is AsyncIterator:
+        ret = Iterator[get_args(ret)[0]]
+    elif isinstance(ret, str) and ret.startswith("AsyncIterator["):
         ret = ret.removeprefix("Async")
     return sig.replace(return_annotation=ret)
 

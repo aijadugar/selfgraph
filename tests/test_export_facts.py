@@ -104,6 +104,42 @@ def test_export_lists_current_facts_by_id_and_inserts_back_to_the_same_json():
     assert dumps({**again, "exported_at": None}) == dumps({**out, "exported_at": None})
 
 
+def test_export_round_trip_preserves_null_attribute_defaults():
+    g = fresh_graph("export_null")
+    ann = run(g.entities.create("Ann", "Person", properties={"keep": False}))
+    run(g.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False))
+    facts = run(g.export_facts())
+    assert facts.entities[0].properties == {"keep": False, "nickname": None}
+    assert run(g.insert.facts(facts)).status == "unchanged"
+    for payload in (facts, json.loads(dumps(facts))):
+        back = fresh_graph("restore_null")
+        result = run(back.insert.facts(payload, placeholders=True))
+        assert result.entities[0].properties == facts.entities[0].properties
+        again = to_jsonable(run(back.export_facts()))
+        assert dumps({**again, "exported_at": None}) == dumps({**to_jsonable(facts), "exported_at": None})
+        assert run(back.maintenance.migrate_attributes("Person", "default", key="nickname")).entities == 0
+        replay = run(back.insert.facts(payload))
+        assert replay.status == "unchanged" and not replay.warnings
+        assert run(back.entities.update(ann.id, properties={"nickname": None})).properties == {"keep": False}
+        stale = run(back.insert.facts(payload))
+        assert [w.code for w in stale.warnings] == ["stored_kept"]
+        assert stale.entities[0].properties == {"keep": False}
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"nickname": None}}]}))
+    assert run(g.entities.get(ann.id)).properties == {"keep": False}
+
+
+def test_erasing_an_import_source_removes_its_null_default():
+    back = fresh_graph("restore_sourced_null")
+    ann = run(back.entities.create("Ann", "Person", properties={"keep": False}))
+    g = fresh_graph("export_sourced_null")
+    run(g.entities.create("Ann", "Person"))
+    run(g.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False))
+    run(back.insert.facts(run(g.export_facts()), source_id="import"))
+    assert run(back.entities.get(ann.id)).properties == {"keep": False, "nickname": None}
+    run(back.sources.erase("import"))
+    assert run(back.entities.get(ann.id)).properties == {"keep": False}
+
+
 def test_an_old_export_does_not_undo_what_was_written_since():
     g = fresh_graph("export_stale")
     pref = {"subject_entity": "person:ann", "key": "db", "value_entity": "tool:pg"}

@@ -51,7 +51,7 @@ export const HINTS = {
   unsupported_plan:
     "A query plan reads one node, or one relation between two different nodes, and only the fields the message lists. Reshape the plan, or use `neighbors`, `find_path`, or `retrieve` for a longer path.",
   read_only_query:
-    "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
+    "`run_cypher` and `query --read-only` run a single read. Write through the typed tools or commands instead. Do not reword the query to get a write past the guard.",
   remote_code_disabled:
     "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
   profile_required:

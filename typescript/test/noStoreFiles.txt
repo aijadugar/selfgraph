@@ -1,3 +1,4 @@
+test/apiSurface.test.ts
 test/boltMissing.test.ts
 test/buildGraph.test.ts
 test/bundlers.test.ts

@@ -46,7 +46,7 @@ to this repository.
 - Link an approved issue with `Closes #N`. You must be the issue author or an assignee. If not, a bot closes the PR. To be assigned, ask on the issue; a maintainer assigns it with `/assign @user` (up to 10 assigned issues per person).
 - Keep a maximum of 10 open PRs. If you open more, a bot closes your newest PR. Get an earlier PR merged or closed first. To ask, post in `#pr-discussion` on Discord.
 - Keep each PR small and change only what the issue asks for. If a PR is large or has unrelated changes, we ask you to split it.
-- A PR over 1,000 changed lines (additions plus deletions, lockfiles excluded) is not reviewed. Split it into stacked PRs: open the first against `main`, base each next one on the previous branch, and give the order in each description ("1/3", "2/3").
+- A PR over 1,000 changed lines (additions plus deletions, lockfiles and the recorded API excluded) is not reviewed. Split it into stacked PRs: open the first against `main`, base each next one on the previous branch, and give the order in each description ("1/3", "2/3").
 - If your PR has a breaking change, describe it in the PR.
 - Raise every new error with a code and a hint, the same on the API, CLI, and MCP in both SDKs, and never show a password or token in it. [`AGENTS.md`](AGENTS.md) has the details.
 - Write the description with the PR template: a Summary of two or three nonempty lines, at most 400 characters, then one collapsed "Implementation details" block with Decisions, Validation, Limits, Linked issue, AI Assistance, Checklist, and Breaking changes. Write `None.` where a section does not apply. The gate check fails an external contributor's PR that does not follow it. Maintainers are exempt.
@@ -148,6 +148,7 @@ Tests check the code blocks in `README.md`, `docs/`, and `skill/` (`make docs` r
 - Reuse existing helpers; grep for the literal, regex, or Cypher before you write a new function.
 - No dead, defensive, backward-compatibility, legacy-data, or migration code. The one exception is the old name of a renamed public name, kept as an alias and listed in [deprecated names](docs/upgrading.md#deprecated-names).
 - One-line doxygen docstrings only; give the TypeScript side the same `@return`; no narration comments, em dashes, or BOMs.
+- A change to an exported name or a public signature updates the recorded API: run `python scripts/api_surface.py`, and `UPDATE_API_RECORD=1 npx vitest run test/apiSurface.test.ts` in `typescript/`. CI fails when the record and the code differ.
 - A result field covered by `scripts/gen_spec.py` needs a `Field(description=...)` in Python; run `python scripts/gen_spec.py` to write the TypeScript JSDoc from it. A new MCP tool option needs a line in `src/selfgraph/mcp/spec.py`, which the same script copies to TypeScript.
 - Change Python and TypeScript together (results, ids, encoding, error text, warning codes, flags, MCP shapes); any change to parsing, validation, error text, or ordering needs a case in both `py_side.py` and `ts_side.ts`.
 - Fix every sibling path: node and edge, single and batch, every store, scalar and nested, explicit and generated ids, API and CLI and MCP.

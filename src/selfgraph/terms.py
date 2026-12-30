@@ -41,6 +41,9 @@ _SINGULARS = {
     "species": "species",
 }
 _IRREGULAR = {"people": "person", "children": "child", "indice": "index", "matrice": "matrix"}
+_PLURALS: dict[str, list[str]] = {}
+for _plural, _single in (*_SINGULARS.items(), *_IRREGULAR.items()):
+    _PLURALS.setdefault(_single, []).append(_plural)
 _KEEP_S = frozenset({"alias", "atlas", "bias", "canvas", "gas", "iris"})
 _NOT_US = frozenset(
     {
@@ -142,6 +145,17 @@ def stem(token: str) -> str:
     """
     base = _strip_plural(token)
     return _IRREGULAR.get(base, base)
+
+
+def stem_parts(stemmed: str) -> list[str]:
+    """List pieces of which every token with a stem holds one, to rule out a text without splitting it into words.
+
+    @param stemmed (str): what stem returns for the tokens.
+    @return (list[str]): the irregular plurals of the stem, and the part of each that no plural ending changes.
+    """
+    irregular = _PLURALS.get(stemmed, [])
+    bases = [stemmed, *irregular, *(again for plural in irregular for again in _PLURALS.get(plural, ()))]
+    return [base[:-2] if base.endswith("is") else base[:-1] if base.endswith("y") else base for base in bases]
 
 
 def _spaced(name: str) -> str:

@@ -55,6 +55,38 @@ def test_entity_ids_read_the_graph_as_of_a_time():
     assert "Globex" not in run(g.retrieve(entity_ids=["person:ann"], known_at=before)).context
 
 
+def test_entity_ids_skip_entities_stored_after_the_historical_cutoff():
+    g = fresh_graph("by-ids-visibility")
+    ann = run(g.entities.create("Ann", "Person"))
+    cutoff = instant()
+    bob = run(g.entities.create("Bob", "Person", properties={"city": "Delhi"}))
+    for when in ({"known_at": cutoff}, {"as_of": cutoff}):
+        result = run(g.retrieve(entity_ids=[bob.id], **when))
+        assert result.seeds == []
+        assert result.subgraph.entities == []
+        assert result.context_records == []
+        assert (result.context, result.reason) == ("", "stored_later")
+        mixed = run(g.retrieve(entity_ids=[bob.id, ann.id], **when))
+        assert [(s.id, s.score) for s in mixed.seeds] == [(ann.id, 1.0)]
+        assert [e.id for e in mixed.subgraph.entities] == [ann.id]
+        assert "Bob" not in mixed.context and "Delhi" not in mixed.context
+
+    run(g.relations.create(ann.id, "KNOWS", bob.id, event_time=cutoff))
+    assert [s.id for s in run(g.retrieve(entity_ids=[bob.id], as_of=cutoff)).seeds] == [bob.id]
+    assert run(g.retrieve(entity_ids=[bob.id], as_of=cutoff, known_at=cutoff)).seeds == []
+
+
+def test_entity_ids_still_seed_after_their_only_source_retires():
+    g = fresh_graph("by-ids-retired")
+    before = instant()
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}]}, source_id="note"))
+    run(g.sources.retire("note"))
+    assert run(g.retrieve(entity_ids=["person:ann"], known_at=before)).seeds == []
+    for cutoff in (None, instant()):
+        result = run(g.retrieve(entity_ids=["person:ann"], known_at=cutoff))
+        assert [(s.id, s.score) for s in result.seeds] == [("person:ann", 1.0)]
+
+
 def test_query_or_entity_ids_and_missing_ids():
     g = graph()
     for call, message in (

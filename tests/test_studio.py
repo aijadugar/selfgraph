@@ -124,6 +124,16 @@ def test_studio_records_rejoin_overlapping_passages_and_link_evidence(store):
     assert {e["source_version"] for e in records["evidence"]} == {version["id"]}
 
 
+def test_studio_records_leave_out_the_record_of_a_hand_write(store):
+    with SyncSelfGraph(store=SQLiteStore(store)) as graph:
+        relation = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+        graph.insert.facts({"relations": [relation]})
+        graph.sources.erase("intro")
+        assert len(graph.relations.list().items) == 1
+    with client(store) as http:
+        assert http.post("/api/records").json()["evidence"] == []
+
+
 def test_studio_read_only_refuses_writes(store):
     call = {"name": "delete_entity", "args": {"id": "person:ann"}}
     with client(store, read_only=True) as http:

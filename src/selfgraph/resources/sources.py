@@ -102,7 +102,7 @@ class Sources(Resource):
 
     @_running
     async def erase(self, source_id: str, *, dry_run: bool = False, **options: Unpack[_NoOptions]) -> SourceEraseResult:
-        """Erase a source for good: its versions, passages, and evidence, and the facts no other source backs.
+        """Erase a source for good: its versions, passages, and evidence, and the facts only it wrote.
 
         @param source_id (str): the source id.
         @param dry_run (bool): only count what would go and write nothing.

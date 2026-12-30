@@ -4,7 +4,7 @@ import { PY_WORD_CLASS, PY_WS_CLASS, pyFloatRepr, pyRepr } from "./py.js";
 // biome-ignore lint/suspicious/noControlCharactersInRegex: engines disagree on whether these end a line comment
 const ODD_LINE_END = /[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]/u;
 const STRING_PREFIX = /(?:@|(?<![A-Za-z0-9_])[sS])$/u;
-const REFUSED = "run_cypher is read-only and refuses a query that engines can read in different ways: ";
+const REFUSED = "refuses a query that engines can read in different ways: ";
 const UNCLOSED = `${REFUSED}close the string, backtick name, or block comment that has no end`;
 const STARRED = `${REFUSED}end the block comment with a single '*' before the '/', not with '**/'`;
 const LINE_COMMENT = `${REFUSED}end the // comment with \\n or \\r\\n and take other line break characters out of it`;
@@ -66,7 +66,7 @@ export function blankLexicalTokens(query: string): string {
  * Find a string, quoted identifier, or comment that the supported engines do not all end at the same place.
  *
  * @param query (string): the raw Cypher statement.
- * @return (string | null): the error message for the last one, or null when every engine reads the same tokens.
+ * @return (string | null): why the last one is refused, or null when every engine reads the same tokens.
  */
 export function lexicalProblem(query: string): string | null {
   return lex(query)[1];
@@ -76,7 +76,7 @@ export function lexicalProblem(query: string): string | null {
  * Blank the lexical tokens and note one that engines read differently.
  *
  * @param query (string): the raw Cypher statement.
- * @return ([string, string | null]): the blanked query, and the error message for a token whose end is ambiguous.
+ * @return ([string, string | null]): the blanked query, and why a token whose end is ambiguous is refused.
  */
 function lex(query: string): [string, string | null] {
   const out: string[] = [];

@@ -192,8 +192,11 @@ only the fields the message lists. Reshape the plan, or use `neighbors`,
 
 #### `read_only_query`
 
-`run_cypher` runs a single read. Write through the typed tools instead. Do not
-reword the query to get a write past the guard.
+`run_cypher` and `query --read-only` run a single read. Write through the typed
+tools or commands instead. Do not reword the query to get a write past the guard.
+
+The message names the keyword, escape, or opening word that was refused.
+[`run_cypher`](mcp.md#run_cypher) lists every blocked keyword.
 
 #### `remote_code_disabled`
 

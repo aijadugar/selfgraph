@@ -123,6 +123,45 @@ function suite(spec: StoreSpec) {
     expect(dumps({ ...again, exported_at: null })).toBe(dumps({ ...out, exported_at: null }));
   });
 
+  it("preserves null attribute defaults through a facts export round trip", async () => {
+    const g = open();
+    const ann = await g.entities.create("Ann", "Person", { properties: { keep: false } });
+    await g.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
+    const facts = await g.exportFacts();
+    expect(facts.entities![0]!.properties).toEqual({ keep: false, nickname: null });
+    expect((await g.insert.facts(facts)).status).toBe("unchanged");
+    for (const payload of [facts, JSON.parse(dumps(facts)) as Extraction]) {
+      const back = open();
+      const result = await back.insert.facts(payload, { placeholders: true });
+      expect(result.entities[0]!.properties).toEqual(facts.entities![0]!.properties);
+      const again = await back.exportFacts();
+      expect(dumps({ ...again, exported_at: null })).toBe(dumps({ ...facts, exported_at: null }));
+      expect((await back.maintenance.migrateAttributes("Person", "default", { key: "nickname" })).entities).toBe(0);
+      const replay = await back.insert.facts(payload);
+      expect([replay.status, replay.warnings]).toEqual(["unchanged", []]);
+      expect((await back.entities.update(ann.id, { properties: { nickname: null } })).properties).toEqual({
+        keep: false,
+      });
+      const stale = await back.insert.facts(payload);
+      expect(stale.warnings.map((w) => w.code)).toEqual(["stored_kept"]);
+      expect(stale.entities[0]!.properties).toEqual({ keep: false });
+    }
+    await g.insert.facts({ entities: [{ type: "Person", name: "Ann", properties: { nickname: null } }] });
+    expect((await g.entities.get(ann.id))!.properties).toEqual({ keep: false });
+  });
+
+  it("removes a null default when its import source is erased", async () => {
+    const back = open();
+    const ann = await back.entities.create("Ann", "Person", { properties: { keep: false } });
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
+    await back.insert.facts(await g.exportFacts(), { source_id: "import" });
+    expect((await back.entities.get(ann.id))!.properties).toEqual({ keep: false, nickname: null });
+    await back.sources.erase("import");
+    expect((await back.entities.get(ann.id))!.properties).toEqual({ keep: false });
+  });
+
   it("does not undo what was written since when an old export is inserted", async () => {
     const g = open();
     const pref = { subject_entity: "person:ann", key: "db", value_entity: "tool:pg" };

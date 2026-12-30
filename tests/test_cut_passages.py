@@ -1,4 +1,9 @@
+import random
+
+import pytest
 from helpers import fresh_graph, run
+
+from selfgraph import retrieval, terms
 
 ROOM = "The team met in the large room and wrote down the plans for the next quarter. "
 QUESTION = "how long does the billing service keep invoices"
@@ -122,3 +127,110 @@ def test_a_reranker_scores_whole_passages_and_up_to_forty_of_them():
     assert set(reranker.texts[0]) <= {text.strip() for text in docs.values()}
     assert len(found) > 20
     assert [r.score for r in found] == [-float(i) for i in range(len(found))]
+
+
+COUNT = retrieval.context_tokens
+PIECES = [
+    "invoice",
+    "Invoices",
+    "analyses",
+    "company",
+    "people",
+    "mice",
+    "Zürich",
+    "日本語",
+    "検索",
+    "\U0001f680",
+    "it's",
+]
+FILLER = ["the", "team", "met", "plans", "3.14", "| a |", "# x", "`code`"]
+ENDS = [
+    " ",
+    " ",
+    " ",
+    " ",
+    " ",
+    " ",
+    ". ",
+    ".\n",
+    "\n",
+    "? ",
+    "; ",
+    "。",
+    "\nand so on, over the soft end of the line ",
+]
+
+
+def plain_cut(chunk, weights):
+    body, spans, start = chunk["text"].strip(), [], 0
+    for end in [*(m.end() for m in retrieval._SENTENCE_BREAK.finditer(body)), len(body)]:
+        if body[start:end].strip():
+            stems = retrieval._stems(retrieval._tokens(retrieval._code_words(body[start:end])))
+            spans.append((start, end, COUNT(body[start:end]), stems & weights.keys()))
+        start = end
+    best, run = -1.0, ""
+    for i in range(len(spans)):
+        j, used, held = i, 0, set()
+        while j < len(spans) and (j == i or used + spans[j][2] <= retrieval._CUT_TOKENS):
+            used, held, j = used + spans[j][2], held | spans[j][3], j + 1
+        score = round(sum(weights[t] for t in sorted(held)), 9)
+        if score > best:
+            best, run = score, body[spans[i][0] : spans[j - 1][1]]
+    return run.strip()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_an_extract_is_the_one_a_look_at_every_sentence_finds(seed, monkeypatch):
+    counted = []
+
+    monkeypatch.setattr(retrieval, "context_tokens", lambda text: counted.append(text) or COUNT(text))
+    pick, cut, every = random.Random(seed), 0, 0
+    for _ in range(120):
+        words = [*pick.choices(PIECES, k=pick.randint(0, 3)), *FILLER]
+        text = "x" + "".join(pick.choice(words) + pick.choice(ENDS) for _ in range(pick.choice([60, 150, 400])))
+        asked = pick.sample(PIECES, 4)
+        weights = {
+            t: pick.choice([0.25, 1.0, 1.0, pick.random()])
+            for t in retrieval._stems(retrieval._tokens(" ".join(asked)))
+        }
+        found = retrieval._cut_passage({"text": text}, weights)
+        if found is not None:
+            cut += 1
+            every += len(retrieval._SENTENCE_BREAK.findall(text))
+            assert found[0] == plain_cut({"text": text}, weights)
+            assert text[found[1] : found[2]] == found[0]
+    assert cut > 60
+    assert len(counted) < every * 0.9
+
+
+def test_only_the_sentences_near_a_query_word_are_counted(monkeypatch):
+    counted = []
+
+    monkeypatch.setattr(retrieval, "context_tokens", lambda text: counted.append(text) or COUNT(text))
+    text = f"{ROOM * 40}The billing service keeps invoices. {ROOM * 40}"
+    quote, *_ = retrieval._cut_passage({"text": text}, {"invoice": 1.0})
+    assert "keeps invoices" in quote
+    assert len(counted) < 20
+
+
+def test_every_word_with_a_stem_holds_one_of_the_stem_parts():
+    words = {
+        *terms._SINGULARS,
+        *terms._IRREGULAR,
+        *terms._KEEP_S,
+        *terms._NOT_US,
+        "analyses",
+        "viruses",
+        "class",
+        "bus",
+        "is",
+        "y",
+        "s",
+    }
+    words |= {
+        w + end
+        for w in [*words, *terms._SINGULARS.values(), *terms._IRREGULAR.values(), "company", "box", "batch", "quiz"]
+        for end in ("s", "es")
+    }
+    words |= {w[:-1] + "ies" for w in words if w.endswith("y")} | {w[:-2] + "es" for w in words if w.endswith("is")}
+    assert not [w for w in words if not any(part in w for part in terms.stem_parts(terms.stem(w)))]

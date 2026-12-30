@@ -59,6 +59,7 @@ export interface Walk {
   files: SourceFile[];
   skipped: CodeSkip[];
   notices: CodeNotice[];
+  rules: Rule[];
   ignored: number;
   entries: number;
   bytes: number;
@@ -524,6 +525,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
     files: [],
     skipped: [],
     notices: [],
+    rules: [],
     ignored: 0,
     entries: 0,
     bytes: 0,
@@ -551,6 +553,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       return;
     }
     const [found, failed] = ignoreRules(directory, (at + rel).replace(/\/$/, ""), names);
+    out.rules.push(...found);
     const local = [...rules.slice(0, rules.length - extra.length), ...found, ...extra];
     for (const name of failed) {
       const path = prefix + (rel ? `${rel}/` : "") + name;
@@ -656,6 +659,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
     plain = new Set();
     out.configs.push({});
     const [lead, outer, excluded, unread] = outerRules(roots[index]!);
+    out.rules.push(...outer);
     const prefix = prefixes[index]!;
     for (const name of unread) {
       notice(

@@ -151,6 +151,44 @@ def test_mcp_retrieves_overtaken_by_a_namespace_switch_leave_no_evidence(monkeyp
         assert run(srv.check_citations(f"Ann is CEO of Acme [{cited}]."))["ok"] is True
 
 
+def test_mcp_keeps_one_copy_of_a_repeated_evidence_record_under_every_number():
+    with mcp_session(prefix="cite") as srv:
+        note = "Acme hired 40 engineers."
+        run(srv.insert_facts(FACTS))
+        run(srv.insert_text(note, source_id="note", metadata={"desk": "news"}))
+        issued = []
+
+        async def ask():
+            for result in await asyncio.gather(*(srv.retrieve(q, numbered=True) for q in ("Ann Acme", "Acme", "Ann"))):
+                issued.extend(result["evidence"])
+
+        run(ask())
+        run(ask())
+        run(srv.update_entity("person:ann", properties={"role": "director"}))
+        run(srv.forget_source("note", "erase"))
+        run(srv.insert_text(note, source_id="memo"))
+        run(ask())
+
+        issued.sort(key=lambda r: r["n"])
+        assert [r["n"] for r in issued] == list(range(1, len(issued) + 1))
+        keys = [(r["kind"], r["id"], r["text"]) for r in issued]
+        held = srv._state.evidence
+        assert len({id(record) for record in held}) == len(set(keys)) < len(keys)
+        assert list(held) == keys
+        assert len({key[1] for key in keys if key[0] == "passage" and key[2] == note}) == 2
+
+        leads = [r["n"] for r in issued if "CEO_OF" in r["text"]]
+        assert len(leads) > 3
+        assert run(srv.check_citations(" ".join(f"Ann is CEO of Acme [{n}]." for n in leads)))["ok"] is True
+        ann = [r["n"] for r in issued if r["id"] == "person:ann"]
+        report = run(srv.check_citations(f"Ann is director [{ann[0]}]. Ann is director [{ann[-1]}]."))
+        assert [(u["cited"], u["missing"]) for u in report["unsupported"]] == [([ann[0]], ["director"])]
+        assert run(srv.check_citations(f"Ann [{len(issued) + 1}]."))["unknown"] == [len(issued) + 1]
+
+        run(srv.use_namespace(unique_ns("cite-other")))
+        assert (list(held), held.kept) == ([], {})
+
+
 def test_check_citations_passes_a_refusal_and_reads_ranges_footnotes_and_lenticular_brackets():
     evidence = [
         {"n": 1, "kind": "relation", "id": "r1", "text": "Ann -[WORKS_AT]-> Acme"},

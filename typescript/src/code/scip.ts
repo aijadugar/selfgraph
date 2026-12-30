@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
@@ -38,6 +39,7 @@ export interface ScipIndex {
   path: string;
   root: string;
   documents: ScipDocument[];
+  digest: string;
 }
 
 export class ReadIndexes {
@@ -281,7 +283,7 @@ function metadata(buf: Uint8Array, start: number, end: number, index: ScipIndex)
  * @return (ScipIndex): the index; throws Damaged for bytes that are not one.
  */
 function decode(buf: Uint8Array, counts: Counts, path: string): ScipIndex {
-  const index: ScipIndex = { path, root: "", documents: [] };
+  const index: ScipIndex = { path, root: "", documents: [], digest: createHash("sha256").update(buf).digest("hex") };
   let known = false;
   for (const [number, wire, a, b] of fields(buf, 0, buf.length)) {
     if (wire !== 2 || (number !== 1 && number !== 2)) continue;

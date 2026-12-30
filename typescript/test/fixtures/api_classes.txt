@@ -1,0 +1,482 @@
+src/index.ts Code: class
+  new(graph: GraphAccess, insert: Insert, redact?: Redactor | null): Code
+  .impact: (entityId: string, options?: CodeImpactOptions) => Promise<ImpactResult>
+  .changeImpact: (changes: string | Readonly<Record<string, readonly (readonly number[])[]>>, options?: CodeImpactOptions) => Promise<ChangeImpactResult>
+  .unused: (options?: CodeUnusedOptions) => Promise<UnusedResult>
+  .endpoints: (entityId: string, options?: CodeEndpointsOptions) => Promise<EndpointsResult>
+  .commits: (roots?: string | readonly string[], options?: CodeCommitsOptions) => Promise<SyncResult>
+  .index: (roots: string | readonly string[], options?: CodeIndexOptions) => Promise<CodeIndexResult>
+src/index.ts ConflictError: class extends ObjectError
+  new(objectType: string, objectId: string, message?: string | undefined): ConflictError
+src/index.ts CypherPrimitives: class extends CypherRunner
+  new(): CypherPrimitives
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
+  .lockNode: (ns: string, label: string, id: string) => Promise<void>
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
+  .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
+  .countNodesInNs: (ns: string, label: string) => Promise<number>
+  .countEdgeVersionsInNs: (ns: string) => Promise<[string, string, boolean, number][]>
+  .catalog: (ns: string) => Promise<[Map<string, number>, Map<string, number>]>
+  .countNodesByNs: (label: string) => Promise<Map<string, number>>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, label: string, ids: readonly string[]) => Promise<void>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .edgeVersions: (ns: string, fromLabel: string | null, toLabel: string | null, ids: readonly string[]) => Promise<EdgeRow[] | null>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .countEdgesByNs: (fromLabel: string, toLabel: string, options?: CountEdgesOptions) => Promise<Map<string, number>>
+  .readPlan: (ns: string, plan: StorePlan) => Promise<[string, Props, CypherRow[]]>
+  .childNodes: (ns: string, parentLabel: string, parentId: string, edgeType: string, childLabel: string) => Promise<Props[]>
+  .deleteEdgesTouchingByType: (ns: string, label: string, id: string, type: string) => Promise<void>
+src/index.ts CypherStore: class extends CypherPrimitives
+  new(uri: string, options?: CypherStoreOptions): CypherStore
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits) => Promise<CypherResult>
+  .initialize: () => Promise<void>
+  .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .close: () => Promise<void>
+src/index.ts Decisions: class extends Resource
+  new(graph: GraphAccess): Decisions
+  .create: (title: string, options?: DecisionCreateOptions) => Promise<DecisionTrace>
+  .get: (id: string, options?: GetOptions) => Promise<DecisionTrace | null>
+  .list: (options?: DecisionListOptions) => Promise<Page<DecisionTrace>>
+  .iterate: (options?: Omit<DecisionListOptions, "cursor">) => AsyncGenerator<DecisionTrace, any, any>
+  .update: (id: string, fields: DecisionUpdateFields) => Promise<DecisionTrace>
+  .correct: (id: string, options: { event_time: DateTimeInput; }) => Promise<DecisionTrace>
+  .delete: (id: string) => Promise<DeleteResult>
+src/index.ts DefaultResolver: class
+  new(options?: DefaultResolverOptions): DefaultResolver
+  .fuzzy: boolean
+  .threshold: number
+  .within_batch: boolean
+  .resolve: (candidate: ParsedEntityInput, existing: readonly Entity[]) => Promise<ResolutionDecision>
+  .score: (candidate: ParsedEntityInput, ent: Entity) => [number, string] | null
+  .matches: (candidate: ParsedEntityInput, existing: readonly Entity[]) => [number, string, string][]
+  .decide: (candidate: ParsedEntityInput, existing: readonly Entity[]) => ResolutionDecision
+src/index.ts Entities: class extends Resource
+  new(graph: GraphAccess): Entities
+  .create: (name: string, type: string, options?: EntityCreateOptions) => Promise<Entity>
+  .get: (id: string, options?: GetOptions) => Promise<Entity | null>
+  .getMany: (ids: readonly string[]) => Promise<(Entity | null)[]>
+  .count: (options?: { type?: string | null | undefined; }) => Promise<number>
+  .list: (options?: EntityListOptions) => Promise<Page<Entity>>
+  .find: (name?: string | null, options?: EntityFindOptions) => Promise<EntityMatch[]>
+  .evidence: (id: string, options?: PageOptions) => Promise<Page<EvidenceRecord>>
+  .merges: (id: string, options?: PageOptions) => Promise<Page<MergeRecord>>
+  .merge: (survivorId: string, absorbedId: string, options?: ManualMerge) => Promise<InsertResult>
+  .unmerge: (mergeId: string) => Promise<UnmergeResult>
+  .retype: (id: string, type: string, options?: { dry_run?: boolean | undefined; }) => Promise<RetypeResult>
+  .iterate: (options?: Omit<EntityListOptions, "cursor">) => AsyncGenerator<Entity, any, any>
+  .update: (id: string, fields: UpdateEntityFields) => Promise<Entity>
+  .updateMany: (updates: readonly (UpdateEntityFields & { id: string; })[]) => Promise<Entity[]>
+  .delete: (id: string) => Promise<DeleteResult>
+  .deleteMany: (ids: readonly string[]) => Promise<DeleteResult>
+src/index.ts ExtractionError: class extends SelfGraphError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): ExtractionError
+src/index.ts FalkorDBStore: class extends CypherPrimitives & AutoCommit
+  new(host?: string, port?: number, options?: FalkorDBStoreOptions): FalkorDBStore
+  .isolatesProcesses: true
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits) => Promise<CypherResult>
+  .initialize: () => Promise<void>
+  .close: () => Promise<void>
+  .lockNode: ((ns: string, label: string, id: string) => Promise<void>) & ((ns: string, label: string, id: string) => Promise<void>)
+src/index.ts HydraDBCloudStore: class extends CypherPrimitives & AutoCommit
+  new(database: string, options: HydraDBCloudStoreOptions): HydraDBCloudStore
+  .isolatesProcesses: true
+  .parallelReads: 4
+  .uri: string
+  .initialize: () => Promise<void>
+  .close: () => Promise<void>
+  .lockNode: ((ns: string, label: string, id: string) => Promise<void>) & ((ns: string, label: string, id: string) => Promise<void>)
+src/index.ts HydraDBStore: class extends AutoCommitStore
+  new(uri: string, options?: HydraDBStoreOptions): HydraDBStore
+  .isolatesProcesses: true
+  .parallelReads: 4
+  .queryLabels: readonly string[]
+  .relationEdge: "RELATES"
+  .typeMatch: "match (n:Entity) and filter on n.type = '{}'"
+  .typeLabel: RegExp
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits) => Promise<CypherResult>
+  .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .initialize: () => Promise<void>
+  .close: () => Promise<void>
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
+  .checkNodeWrites: (ns: string, label: string, rows: readonly NodeRow[]) => void
+  .checkEdgeWrites: (ns: string, fromLabel: string, toLabel: string, rows: readonly EdgeWrite[]) => void
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .upsertNewNodes: (ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions) => Promise<void>
+  .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
+  .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
+  .countNodesByNs: (label: string) => Promise<Map<string, number>>
+  .countEdgesByNs: (fromLabel: string, toLabel: string, options?: CountEdgesOptions) => Promise<Map<string, number>>
+  .countNodesInNs: (ns: string, label: string) => Promise<number>
+  .countEdgeVersionsInNs: (ns: string) => Promise<[string, string, boolean, number][]>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, label: string, ids: readonly string[]) => Promise<void>
+  .deleteNamespaceNodes: (ns: string, labels: readonly string[]) => Promise<Map<string, number>>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .edgeVersions: (ns: string, fromLabel: string | null, toLabel: string | null, ids: readonly string[]) => Promise<EdgeRow[] | null>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .deleteEdgesFrom: (ns: string, ids: readonly string[], sources: readonly string[]) => Promise<number>
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .readPlan: (ns: string, plan: StorePlan) => Promise<[string, Props, CypherRow[]]>
+  .childNodes: (ns: string, parentLabel: string, parentId: string, edgeType: string, childLabel: string) => Promise<Props[]>
+  .childrenOf: (ns: string, parentLabel: string, parentIds: readonly string[], edgeType: string, childLabel: string) => Promise<Map<string, Props[]>>
+  .deleteEdgesTouchingByType: (ns: string, label: string, id: string, type: string) => Promise<void>
+src/index.ts Insert: class
+  new(graph: GraphAccess, setup: ExtractionSetup): Insert
+  .upsertText: (text: string, options?: InsertTextOptions) => Promise<InsertResult>
+  .upsertFacts: (facts: FactsInput, options?: InsertFactsOptions) => Promise<InsertResult>
+  .apply: (facts: ParsedExtraction, source: Provenance, schema: ParsedSchema | null, schemaMode: SchemaMode | null, resolver: ResolverMode | EntityResolver | null, contradiction: ContradictionMode | null, extracted?: boolean, extraction?: string | null, placeholders?: boolean, guard?: ((tx: GraphPrimitives) => Promise<void>) | undefined) => Promise<InsertResult>
+  .llmFacts: (text: string, sourceId: string) => Promise<[ParsedExtraction, InsertWarning[], HeldFact[]] | null>
+  .extract: (text: string, options?: InsertExtractOptions) => Promise<ParsedExtraction>
+  .text: (text: string, options?: InsertTextOptions) => Promise<InsertResult>
+  .sync: (sources: Record<string, string | null>, options?: SyncOptions) => Promise<SyncResult>
+  .facts: (facts: FactsInput, options?: InsertFactsOptions) => Promise<InsertResult>
+src/index.ts KuzuStore: class extends AutoCommitStore
+  new(path?: string, options?: KuzuStoreOptions): KuzuStore
+  static .closeDatabase: (path: string) => Promise<void>
+  .queryLabels: readonly string[]
+  .relationEdge: "R"
+  .typeMatch: "match (n:N) and filter on json_extract(n.doc, 'type') = '\"{}\"'"
+  .isolatesProcesses: true
+  .releaseRead: () => void
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits) => Promise<CypherResult>
+  .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .initialize: () => Promise<void>
+  .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
+  .close: () => Promise<void>
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .removeNodeLabel: () => Promise<void>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
+  .iterNodes: (ns: string, label: string, page?: number) => AsyncGenerator<Props[], any, any>
+  .iterEdges: (ns: string, options: Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">, page?: number) => AsyncGenerator<EdgeRow[], any, any>
+  .countNodesInNs: (ns: string, label: string) => Promise<number>
+  .countEdgeVersionsInNs: (ns: string) => Promise<[string, string, boolean, number][]>
+  .catalog: (ns: string) => Promise<[Map<string, number>, Map<string, number>]>
+  .countNodesByNs: (label: string) => Promise<Map<string, number>>
+  .countEdgesByNs: (fromLabel: string, toLabel: string, options?: CountEdgesOptions) => Promise<Map<string, number>>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, label: string, ids: readonly string[]) => Promise<void>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .edgeVersions: (ns: string, fromLabel: string | null, toLabel: string | null, ids: readonly string[]) => Promise<EdgeRow[] | null>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .readPlan: (ns: string, plan: StorePlan) => Promise<[string, Props, CypherRow[]]>
+  .childNodes: (ns: string, _parentLabel: string, parentId: string, edgeType: string, childLabel: string) => Promise<Props[]>
+  .deleteEdgesTouchingByType: (ns: string, _label: string, id: string, type: string) => Promise<void>
+src/index.ts LLMExtractor: class extends WarningSink
+  new(llm: string | LLMClient | null, options?: LLMExtractorOptions): LLMExtractor
+  .held: Set<string> | null
+  .heldTitles: Set<string>
+  .heldFacts: HeldFact[]
+  .settings: () => Record<string, unknown>
+  .extract: (document: ParsedDocument) => Promise<ParsedExtraction>
+src/index.ts LLMResolver: class
+  new(llm: LLMArg, options?: LLMResolverOptions): LLMResolver
+  .within_batch: true
+  .band: readonly [number, number]
+  .max_questions: number
+  .resolve: (candidate: ParsedEntityInput, existing: readonly Entity[]) => Promise<ResolutionDecision>
+src/index.ts LadybugStore: class extends KuzuStore
+  new(path?: string, options?: KuzuStoreOptions): LadybugStore
+src/index.ts Maintenance: class extends Resource
+  new(graph: GraphAccess): Maintenance
+  .decay: (options?: DecayOptions) => Promise<DecayResult>
+  .prune: (options?: PruneOptions) => Promise<PruneResult>
+  .dedupeRelations: (options?: DedupeRelationsOptions) => Promise<DedupeResult>
+  .duplicateEntities: (options?: DuplicateEntitiesOptions) => Promise<DuplicateEntityGroup[]>
+  .renameType: (old: string, type: string, options?: RenameTypeOptions) => Promise<RenameTypeResult>
+  .migrateAttributes: (type: string, action: "default" | "rename" | "drop", options?: MigrateAttributesOptions) => Promise<MigrateAttributesResult>
+src/index.ts NERExtractor: class extends WarningSink
+  new(logged?: Set<string>): NERExtractor
+  .tier: "regex"
+  .extract: (document: ParsedDocument) => Promise<ParsedExtraction>
+src/index.ts Neo4jStore: class extends CypherStore
+  new(uri: string, options?: CypherStoreOptions): Neo4jStore
+src/index.ts NotFoundError: class extends ObjectError
+  new(objectType: string, objectId: string, message?: string | undefined, options?: { namespace?: string | undefined; suggestion?: string | null | undefined; }): NotFoundError
+src/index.ts ObjectError: class extends SelfGraphError
+  new(object_type: string, object_id: string, state: string, message?: string | undefined): ObjectError
+  .object_type: string
+  .object_id: string
+src/index.ts PgHydraDBStore: class
+  new(uri: string, options: PgHydraDBStoreOptions): PgHydraDBStore
+  .initialize: () => Promise<void>
+  .draftSchema: () => Promise<ParsedSchema>
+  .close: () => Promise<void>
+  .error: (exc: unknown) => StoreError
+  .seedCandidates: (ns: string, terms: readonly string[]) => Promise<Props[]>
+  .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
+  .missingNameIndexes: () => Promise<string[]>
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .childNodes: () => Promise<Props[]>
+  .countNodesInNs: (_ns: string, _label: string) => Promise<number>
+  .countEdgeVersionsInNs: (_ns: string) => Promise<[string, string, boolean, number][]>
+  .countNodesByNs: () => Promise<Map<string, number>>
+  .countEdgesByNs: () => Promise<Map<string, number>>
+  .runCypher: () => Promise<CypherResult>
+  .transaction: <T>(_fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .lockNode: (ns: string, label: string, id: string) => Promise<void>
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions | undefined) => Promise<void>
+  .upsertNodes: (ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>
+  .createEdge: (ns: string, type: string, fromLabel: string, fromId: string, toLabel: string, toId: string, props: Props) => Promise<boolean>
+  .createEdges: (ns: string, fromLabel: string, toLabel: string, rows: readonly EdgeWrite[]) => Promise<void>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, label: string, ids: readonly string[]) => Promise<void>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .deleteEdgesTouchingByType: (ns: string, label: string, id: string, type: string) => Promise<void>
+src/index.ts Preferences: class extends Resource
+  new(graph: GraphAccess): Preferences
+  .create: (subjectEntity: string, key: string, valueEntity: string, options?: PreferenceCreateOptions) => Promise<Preference>
+  .get: (id: string, options?: GetOptions) => Promise<Preference | null>
+  .list: (subjectOrOptions?: string | PreferenceListOptions | null | undefined, options?: PreferenceListOptions | undefined) => Promise<Page<Preference>>
+  .iterate: (subjectOrOptions?: string | Omit<PreferenceListOptions, "cursor"> | null | undefined, options?: Omit<PreferenceListOptions, "cursor"> | undefined) => AsyncGenerator<Preference, any, any>
+  .versions: (id: string, options?: { newest_first?: boolean | undefined; }) => Promise<Preference[]>
+  .update: (id: string, options?: PreferenceUpdateOptions) => Promise<Preference>
+  .correct: (id: string, options: CorrectOptions) => Promise<CorrectedPreference>
+  .delete: (id: string) => Promise<DeleteResult>
+src/index.ts PromptTemplateError: class extends SelfGraphError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): PromptTemplateError
+src/index.ts Relations: class extends Resource
+  new(graph: GraphAccess, redact?: Redactor | null): Relations
+  .create: (fromEntity: string, type: string, toEntity: string, options?: RelationCreateOptions) => Promise<Relation>
+  .get: (id: string, options?: GetOptions) => Promise<Relation | null>
+  .list: (options?: RelationListOptions) => Promise<Page<Relation>>
+  .iterate: (options?: Omit<RelationListOptions, "cursor" | "valid_from" | "valid_to" | "valid_mode">) => AsyncGenerator<Relation, any, any>
+  .count: (options?: { type?: string | null | undefined; }) => Promise<number>
+  .update: (id: string, options?: RelationUpdateOptions) => Promise<Relation>
+  .correct: (id: string, options: CorrectOptions) => Promise<CorrectedRelation>
+  .updateMany: (updates: readonly (RelationUpdateOptions & { id: string; })[]) => Promise<Relation[]>
+  .evidence: (id: string, options?: PageOptions) => Promise<Page<EvidenceRecord>>
+  .versions: (id: string, options?: { newest_first?: boolean | undefined; }) => Promise<Relation[]>
+  .end: (id: string, options?: EndOptions) => Promise<Relation>
+  .certify: (id: string, options: CertifyOptions) => Promise<Relation>
+  .uncertify: (id: string) => Promise<Relation>
+  .delete: (id: string) => Promise<DeleteResult>
+  .deleteMany: (ids: readonly string[]) => Promise<DeleteResult>
+src/index.ts SQLiteStore: class extends AutoCommitStore
+  new(file?: string, options?: SQLiteStoreOptions): SQLiteStore
+  .queryLabels: readonly string[]
+  .isolatesProcesses: true
+  .waitsForWriters: true
+  .path: string
+  .busyTimeout: number
+  .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .initialize: () => Promise<void>
+  .passageIndex: (ns: string, words: readonly string[]) => Promise<PassageIndex | null>
+  .passageHolders: (ns: string, names: readonly string[][], most: number) => Promise<Set<number>[]>
+  .passageOrders: (chunks: readonly number[]) => Promise<Map<number, Uint32Array<ArrayBufferLike>>>
+  .close: () => Promise<void>
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .removeNodeLabel: () => Promise<void>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
+  .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
+  .answerCandidates: (ns: string, keys: string[], every: boolean) => Promise<Props[]>
+  .valueCandidates: (ns: string, spellings: string[][]) => Promise<Props[]>
+  .answerVocabulary: (ns: string) => Promise<AnswerVocabulary>
+  .countNodesInNs: (ns: string, label: string) => Promise<number>
+  .countEdgeVersionsInNs: (ns: string) => Promise<[string, string, boolean, number][]>
+  .catalog: (ns: string) => Promise<[Map<string, number>, Map<string, number>]>
+  .countNodesByNs: (label: string) => Promise<Map<string, number>>
+  .countEdgesByNs: (fromLabel: string, toLabel: string, options?: CountEdgesOptions) => Promise<Map<string, number>>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, _label: string, ids: readonly string[]) => Promise<void>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .edgeVersions: (ns: string, fromLabel: string | null, toLabel: string | null, ids: readonly string[]) => Promise<EdgeRow[] | null>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .readPlan: (ns: string, plan: StorePlan) => Promise<[string, Props, CypherRow[]]>
+  .childNodes: (ns: string, _parentLabel: string, parentId: string, edgeType: string, childLabel: string) => Promise<Props[]>
+  .deleteEdgesTouchingByType: (ns: string, _label: string, id: string, type: string) => Promise<void>
+src/index.ts SecretStr: class
+  new(value: string): SecretStr
+  .getSecretValue: () => string
+  .toString: () => string
+  .toJSON: () => string
+src/index.ts SelfGraph: class
+  new(store: GraphStore, options?: SelfGraphOptions): SelfGraph
+  static .fromEnv: (overrides?: Given<GraphSettings>) => SelfGraph
+  static .connect: (settings?: Given<GraphSettings>) => SelfGraph
+  .store: GraphStore
+  .namespace: string
+  .entities: Entities
+  .relations: Relations
+  .preferences: Preferences
+  .decisions: Decisions
+  .sources: Sources
+  .maintenance: Maintenance
+  .insert: Insert
+  .content: Insert
+  .code: Code
+  .schema: { name: string | null; version: string | null; entities: ParsedEntityType[]; relations: { from: ParsedEndpoint; to: ParsedEndpoint; properties: ParsedPropertySpec[]; type: string; description: string | null; aliases: string[]; synonyms: string[]; certified: boolean; closed: true | undefined; }[]; } | null
+  .tiers: Record<string, string>
+  .initialize: () => Promise<void>
+  .close: () => Promise<void>
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, options?: CypherLimits & Abortable) => Promise<CypherResult>
+  .query: (plan: QueryPlan) => Promise<QueryResult>
+  .diff: (since: DateTimeInput, until?: DateTimeInput | DiffOptions | null | undefined, options?: DiffOptions) => Promise<GraphDiff>
+  .retrieve: (query?: string | null, options?: RetrieveOptions & Abortable) => Promise<RetrievalResult>
+  .checkCitations: (answer: string, evidence: CitationEvidence) => Promise<CitationReport>
+  .checkAnswerable: (question: string, options?: CheckAnswerableOptions) => Promise<AnswerabilityReport>
+  .search: (query: string, options?: SearchOptions & Abortable) => Promise<SearchResult>
+  .neighbors: (entityId: string, options?: NeighborsOptions) => Promise<NeighborsResult>
+  .findPath: (fromId: string, toId: string, options?: FindPathOptions) => Promise<PathResult>
+  .readiness: () => Promise<Readiness>
+  .suggestSchema: { (options: SuggestSchemaCountsOptions): Promise<SchemaSuggestion>; (options?: SuggestSchemaOptions | undefined): Promise<ParsedSchema>; (options: SuggestSchemaOptions | SuggestSchemaCountsOptions): Promise<ParsedSchema | SchemaSuggestion>; }
+  .namespaces: () => Promise<NamespaceInfo[]>
+  .exportFacts: () => Promise<ExportFacts>
+  .exportSnapshot: () => Promise<SnapshotRow[]>
+  .importSnapshot: (rows: readonly (Record<string, unknown> | SnapshotRow)[], options?: ImportSnapshotOptions) => Promise<SnapshotImport>
+  .dropNamespace: (options?: DropNamespaceOptions) => Promise<DropNamespaceResult>
+  .exportObsidian: () => Promise<Record<string, string>>
+src/index.ts SelfGraphError: class extends Error
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): SelfGraphError
+  static .code: ErrorCode
+  .code: ErrorCode
+  .field?: string | undefined
+  .hint: string
+  .retryable: boolean
+  .docs: string
+  .agentGuide: string
+  .toJSON: () => ErrorFields
+  .name: string
+  .message: string
+  .stack?: string | undefined
+  .cause?: unknown
+src/index.ts SetupError: class extends SelfGraphError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): SetupError
+src/index.ts Sources: class extends Resource
+  new(graph: GraphAccess, redact: Redactor | null): Sources
+  .list: (options?: SourceListOptions) => Promise<Page<SourceInfo>>
+  .get: (sourceId: string) => Promise<SourceInfo | null>
+  .checkQuotes: (sourceId: string, text: string, options?: SourceCheckQuotesOptions) => Promise<QuoteCheck>
+  .retire: (sourceId: string, options?: SourceRetireOptions) => Promise<SourceRetireResult>
+  .erase: (sourceId: string, options?: SourceEraseOptions) => Promise<SourceEraseResult>
+src/index.ts StoreError: class extends SelfGraphError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): StoreError
+src/index.ts TransientError: class extends StoreError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; } | undefined): TransientError
+src/index.ts ValidationError: class extends SelfGraphError
+  new(message?: string | undefined, options?: { cause?: unknown; code?: ErrorCode | undefined; field?: string | undefined; violations?: SchemaViolation[] | undefined; } | undefined): ValidationError
+  .violations: SchemaViolation[]
+src/testing.ts FakeLLM: class
+  new(replies?: Record<string, unknown>): FakeLLM
+  .calls: { system: string; user: string; }[]
+  .replies: Record<string, unknown>
+  .generate: <T>({ system, user, output }: { system: string; user: string; output: ZodType<T, unknown, $ZodTypeInternals<T, unknown>>; }) => Promise<T>
+unexported AutoCommitStore: class extends CypherRunner & AutoCommit
+  new(): AutoCommitStore
+unexported CypherRunner: class
+  new(): CypherRunner
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, _limits?: CypherLimits) => Promise<CypherResult>
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions | undefined) => Promise<void>
+  .createEdge: (ns: string, type: string, fromLabel: string, fromId: string, toLabel: string, toId: string, props: Props) => Promise<boolean>
+  .upsertNodes: (ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions) => Promise<void>
+  .createEdges: (ns: string, fromLabel: string, toLabel: string, rows: readonly EdgeWrite[]) => Promise<void>
+unexported EmbeddingCache: class
+  new(maxBytes?: number): EmbeddingCache
+  .bytesUsed: number
+  .size: number
+  .get: (ns: string, id: string, fingerprint: string, width: number) => Float64Array<ArrayBufferLike> | undefined
+  .put: (ns: string, id: string, fingerprint: string, vector: ArrayLike<number>, evict: boolean) => void
+unexported GraphAccess: class
+  new(store: GraphStore, namespace: string, schema?: ParsedSchema | null, schemaMode?: SchemaMode, contradiction?: ContradictionMode, tiers?: TierSetup): GraphAccess
+  .schemaUnsaved: boolean
+  .seedIndex: Map<string, readonly [string | null, SeedDoc[] | null]>
+  .answerIndex: Map<string, readonly [string | null, AnswerIndex]>
+  .schedule: ScheduleHeld
+  .telemetry: UsageReporter | null
+  .adds_only: boolean
+  .store: GraphStore
+  .namespace: string
+  .schema: { name: string | null; version: string | null; entities: ParsedEntityType[]; relations: { from: ParsedEndpoint; to: ParsedEndpoint; properties: ParsedPropertySpec[]; type: string; description: string | null; aliases: string[]; synonyms: string[]; certified: boolean; closed: true | undefined; }[]; } | null
+  .schemaMode: SchemaMode
+  .contradiction: ContradictionMode
+  .tiers: TierSetup
+  .initialize: () => Promise<void>
+  .ensureReady: () => Promise<void>
+  .tracked: <T>(fn: () => Promise<T>, read?: boolean, checks?: boolean) => Promise<T>
+  .loadSchema: () => Promise<void>
+  .close: () => Promise<void>
+  .schemaCheck: SchemaCheck
+  .contradictionFor: (contradiction: ContradictionMode | null | undefined, schema: ParsedSchema | null) => { contradiction: ContradictionMode; caps: Map<string, RelationCap>; judged: boolean; }
+  .caps: () => Map<string, RelationCap>
+  .heldSchedule: () => ScheduleHeld | null
+  .read: <T>(op: GraphOp<T>) => Promise<T>
+  .schemaPending: (runner: GraphPrimitives) => Promise<boolean>
+  .write: <T>(op: GraphOp<T>, bump?: boolean) => Promise<T>
+  .restore: <T>(op: GraphOp<T>, incoming: unknown, replace?: boolean) => Promise<T>
+  .noted: <T>(runner: GraphPrimitives, op: GraphOp<T>, found?: InsertWarning[]) => Promise<T>
+unexported PassageRows: class extends Map<number, PassageRow>
+  new(entries?: readonly (readonly [number, PassageRow])[] | null | undefined): PassageRows
+  new(iterable?: Iterable<readonly [number, PassageRow]> | null | undefined): PassageRows
+  .corpus?: PassageCorpus | undefined
+  .others: boolean
+  .clear: () => void
+  .delete: (key: number) => boolean
+  .forEach: (callbackfn: (value: PassageRow, key: number, map: Map<number, PassageRow>) => void, thisArg?: any) => void
+  .get: (key: number) => PassageRow | undefined
+  .has: (key: number) => boolean
+  .set: (key: number, value: PassageRow) => PassageRows
+  .size: number
+  .entries: () => MapIterator<[number, PassageRow]>
+  .keys: () => MapIterator<number>
+  .values: () => MapIterator<PassageRow>
+unexported Redactor: class
+  new(extra?: readonly string[]): Redactor
+  .mask: (text: string) => [string, number, number]
+  .maskEvidence: <T extends { quote?: string | null; }>(evidence: readonly T[]) => [T[], number, number]
+  .maskQuotes: (facts: ParsedExtraction) => [ParsedExtraction, number, number]
+unexported Resource: class
+  new(graph: GraphAccess): Resource
+unexported UsageReporter: class
+  new(url: string): UsageReporter
+  .graph: MeasuredGraph | null
+  .operations: Record<string, number[]>
+  .results: Record<string, number[]>
+  .errors: Record<string, Record<string, number>>
+  .mcpTools: Record<string, number>
+  .llm: Record<string, number[]>
+  .namespaces: Set<string>
+  .measure: <T>(name: string, graph: MeasuredGraph, run: () => Promise<T>) => Promise<T>
+  .countTool: (name: string) => void
+  .countLlm: (task: string, failed: boolean) => void
+  .setup: () => Record<string, unknown>
+  .payload: (reason: string) => string | null
+  .close: () => Promise<void>
+unexported WarningSink: class
+  new(): WarningSink
+  .popWarnings: () => InsertWarning[]

@@ -42,6 +42,7 @@ def test_resolution_quality(case):
 @pytest.mark.skipif(not KUZU, reason="builds a KuzuStore")
 def test_noop_batches_versions_without_evidence_churn(tmp_path, monkeypatch):
     """Check no-op work. @param tmp_path (Path): scratch. @param monkeypatch (Any): patcher. @return (None): nothing."""
+    pytest.importorskip("tree_sitter_python")
     import asyncio
     import re
 
@@ -69,7 +70,7 @@ def test_noop_batches_versions_without_evidence_churn(tmp_path, monkeypatch):
             result = await graph.code.index(root)
             measured = list(statements)
             assert all(file.status == "unchanged" and file.source_diff is None for file in result.files)
-            assert len(measured) == 6
+            assert len(measured) == 2
             assert not any(re.search(r"\b(?:MERGE|CREATE|SET|DELETE)\b", query) for query in measured)
             assert await store.match_nodes("quality", "Evidence", limit=10000) == before
         finally:

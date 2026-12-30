@@ -60,7 +60,7 @@ it("batches current versions without writes or evidence churn", async () => {
     const statements = calls.mock.calls.map(([query]) => String(query));
     calls.mockRestore();
     expect(result.files.every((file) => file.status === "unchanged" && file.source_diff === null)).toBe(true);
-    expect(statements).toHaveLength(6);
+    expect(statements).toHaveLength(2);
     expect(statements.some((query) => /\b(?:MERGE|CREATE|SET|DELETE)\b/.test(query))).toBe(false);
     expect(await store.matchNodes("quality", "Evidence", { limit: 10000 })).toEqual(before);
   } finally {

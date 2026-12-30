@@ -1,0 +1,1650 @@
+selfgraph.AmbiguousEntity: class(BaseModel)
+  .id: str
+  .name: str
+  .type: str
+selfgraph.AnswerabilityReport: class(BaseModel)
+  .ambiguities: list[TermAmbiguity] = factory
+  .connected: bool
+  .hops: int | None = None
+  .hub_only: list[list[str]] = factory
+  .matched_values: list[MatchedValue] = factory
+  .missing: list[str] = factory
+  .missing_information: list[MissingInformation] = factory
+  .note: str | None = None
+  .question: str
+  .terms: list[TermCoverage] = factory
+  .truncated: bool = False
+  .verdict: Literal['answerable', 'partial', 'not_answerable', 'uncertain']
+selfgraph.Certification: class(BaseModel)
+  .at: datetime
+  .by: str
+  .note: str | None = None
+  .until: datetime | None = None
+selfgraph.CertificationInput: class(InputModel)
+  .at: datetime | None = None
+  .by: str
+  .note: str | None = None
+  .until: datetime | None = None
+selfgraph.ChangeImpactResult: class(BaseModel)
+  .changed: list[Entity] = factory
+  .deleted: list[str] = factory
+  .notices: list[CodeNotice] = factory
+  .reached: list[ImpactedEntity] = factory
+  .truncated: bool = False
+selfgraph.CitationReport: class(BaseModel)
+  .ok: bool
+  .uncited: list[str] = factory
+  .unknown: list[int] = factory
+  .unsupported: list[UnsupportedSentence] = factory
+selfgraph.CodeFile: class(BaseModel)
+  .entities: int = 0
+  .language: str | None = None
+  .path: str
+  .relations: int = 0
+  .source_diff: SourceDiff | None = None
+  .source_version: str | None = None
+  .status: Literal['unchanged', 'added', 'updated', 'moved', 'removed', 'failed']
+selfgraph.CodeIndexResult: class(BaseModel)
+  .files: list[CodeFile] = factory
+  .ignored: int = 0
+  .notices: list[CodeNotice] = factory
+  .roots: list[str] = factory
+  .skipped: list[CodeSkip] = factory
+  .totals: CodeTotals = factory
+  .warnings: list[InsertWarning] = factory
+selfgraph.CodeLimits: class(BaseModel)
+  .entities: int = 200000
+  .entries: int = 200000
+  .file_bytes: int = 1048576
+  .files: int = 5000
+  .relations: int = 500000
+  .total_bytes: int = 52428800
+selfgraph.CodeNotice: class(BaseModel)
+  .code: str
+  .line: int | None = None
+  .message: str
+  .path: str
+selfgraph.CodeSkip: class(BaseModel)
+  .message: str
+  .path: str
+  .reason: str
+selfgraph.CodeTotals: class(BaseModel)
+  .calls: dict[str, int] = factory
+  .entities: int = 0
+  .files: dict[str, int] = factory
+  .relations: int = 0
+  .retired: int = 0
+  .skipped: int = 0
+  .skipped_by_reason: dict[str, int] = factory
+selfgraph.ConflictError: class(SelfGraphError)
+  .__init__(self, object_type: str, object_id: str, message: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.ContextData: class(BaseModel)
+  .records: list[ContextRecord]
+  .subgraph: Subgraph
+selfgraph.ContextEvidence: class(BaseModel)
+  .end_offset: int | None = None
+  .id: str
+  .kind: Literal['passage', 'relation', 'preference', 'decision', 'entity']
+  .labels: list[Literal['certified', 'conflict', 'unsourced', 'via_hub', 'reversed', 'superseded']] = factory
+  .metadata: dict[str, JsonValue] | None = None
+  .n: int
+  .source_id: str | None = None
+  .source_ids: list[str] = factory
+  .source_version: str | None = None
+  .start_offset: int | None = None
+  .text: str
+selfgraph.ContextFormat = Literal['prompt', 'compact', 'markdown', 'json']
+selfgraph.ContextLabel = Literal['certified', 'conflict', 'unsourced', 'via_hub', 'reversed', 'superseded']
+selfgraph.ContextRecord: class(BaseModel)
+  .end_offset: int | None = None
+  .id: str
+  .kind: Literal['passage', 'relation', 'preference', 'decision', 'entity']
+  .labels: list[Literal['certified', 'conflict', 'unsourced', 'via_hub', 'reversed', 'superseded']] = factory
+  .metadata: dict[str, JsonValue] | None = None
+  .n: int | None = None
+  .score: float | None = None
+  .source_id: str | None = None
+  .source_ids: list[str] = factory
+  .source_version: str | None = None
+  .start_offset: int | None = None
+  .text: str
+selfgraph.ContextRenderer = Callable[[ContextData], str]
+selfgraph.CorrectedPreference: class(BaseModel)
+  .changed: list[str] = factory
+  .preference: Preference
+selfgraph.CorrectedRelation: class(BaseModel)
+  .changed: list[str] = factory
+  .relation: Relation
+selfgraph.Correction: class(BaseModel)
+  .at: datetime
+  .event_time: datetime | None = None
+selfgraph.CypherResult: class(BaseModel)
+  .columns: list[str] = factory
+  .counters: dict[str, int] = factory
+  .rows: list[dict[str, Any]] = factory
+  .warnings: list[str] = factory
+selfgraph.CypherStore: class(CypherPrimitives)
+  .__init__(self, uri: str, *, auth: str | tuple[str, str] | None = None, database: str | None = None, read_only: bool = False, read_timeout: float | None = 30.0, **driver_kwargs: object) -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.DEFAULT_PROMPTS: ExtractionPrompts
+selfgraph.DecayResult: class(BaseModel)
+  .dry_run: bool
+  .entities: dict[str, float] = factory
+  .entity_details: dict[str, EntityLabel] = factory
+  .half_life_days: float
+  .now: datetime
+  .relation_details: dict[str, RelationLabel] = factory
+  .relations: dict[str, float] = factory
+  .updated_entities: int = 0
+  .updated_relations: int = 0
+selfgraph.DecisionOut: class(BaseModel)
+  .actor_entity: str | None = None
+  .actor_name: property
+  .alternative_entities: list[str] = factory
+  .alternative_names: property
+  .model_post_init(self: BaseModel, /, context: Any, /) -> None
+  .outcome_entity: str | None = None
+  .outcome_name: property
+  .rationale: str | None = None
+  .status: Literal['active', 'completed', 'reversed'] | None = None
+  .steps: list[StepOut] = factory
+  .summary: str | None = None
+  .title: str
+selfgraph.DecisionStep: class(BaseModel)
+  .from_entity: str
+  .order: int
+  .relation_id: str
+  .to_entity: str
+selfgraph.DecisionTrace: class(_ShortRepr)
+  .actor_entity: str | None = None
+  .alternative_entities: list[str] = factory
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .id: str
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .outcome_entity: str | None = None
+  .rationale: str | None = None
+  .status: Literal['active', 'completed', 'reversed']
+  .status_history: list[StatusChange] = factory
+  .steps: list[DecisionStep] = factory
+  .summary: str | None = None
+  .title: str
+  .updated_at: datetime
+  .warnings: list[InsertWarning] = factory
+selfgraph.DecisionTraceInput: class(InputModel)
+  .actor_entity: str | None = None
+  .alternative_entities: list[str] = factory
+  .event_time: datetime | None = None
+  .id: str | None = None
+  .outcome_entity: str | None = None
+  .rationale: str | None = None
+  .status: Literal['active', 'completed', 'reversed'] | None = None
+  .steps: list[str] = factory
+  .summary: str | None = None
+  .title: str
+selfgraph.DecisionsOut: class(BaseModel)
+  .decisions: list[DecisionOut]
+selfgraph.DedupeGroup: class(BaseModel)
+  .conflicts: dict[str, list[str]] = factory
+  .duplicates: list[str] = factory
+  .from_entity: str
+  .survivor: str
+  .to_entity: str
+  .type: str
+  .versions_lost: dict[str, int] = factory
+selfgraph.DedupeResult: class(_PlanResult)
+  .certified: list[DedupeGroup] = factory
+  .deleted: DeleteResult | None = None
+  .dry_run: bool
+  .groups: list[DedupeGroup] = factory
+  .note: str | None = None
+selfgraph.DefaultResolver: class()
+  .__init__(self, *, fuzzy: bool = False, threshold: float = 0.92) -> None
+  .decide(self, candidate: EntityInput, existing: Sequence[Entity]) -> ResolutionDecision
+  .matches(self, candidate: EntityInput, existing: Sequence[Entity]) -> list[tuple[float, str, str]]
+  .resolve(self, candidate: EntityInput, existing: Sequence[Entity]) -> ResolutionDecision
+  .score(self, candidate: EntityInput, ent: Entity) -> tuple[float, str] | None
+  .within_batch: property
+selfgraph.Definition: class(InputModel)
+  .certified: bool = False
+  .description: str | None = None
+  .expression: str
+  .name: str
+  .synonyms: list[str] = factory
+selfgraph.DeleteResult: class(BaseModel)
+  .deleted_decisions: int = 0
+  .deleted_entities: int = 0
+  .deleted_preference_versions: int = 0
+  .deleted_relation_versions: int = 0
+  .restored_relations: int = 0
+  .warnings: list[InsertWarning] = factory
+selfgraph.DropNamespaceResult: class(BaseModel)
+  .decisions: int
+  .dry_run: bool
+  .entities: int
+  .has_schema: bool
+  .namespace: str
+  .nodes: int
+  .passages: int
+  .preference_history: int
+  .preferences: int
+  .relation_history: int
+  .relations: int
+  .source_versions: int
+  .sources: int
+  .tombstones: int
+selfgraph.DuplicateEntityGroup: class(BaseModel)
+  .confidence: float
+  .entities: list[str]
+  .reason: Literal['external_id', 'alias', 'similarity']
+selfgraph.Embedder: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .embed(self, texts: list[str]) -> list[list[float]]
+selfgraph.EmbeddingTask: class(dict)
+selfgraph.EmbeddingVectors = list[list[float]]
+selfgraph.EndpointsResult: class(BaseModel)
+  .endpoints: list[ReachedEndpoint] = factory
+  .start: Entity
+  .truncated: bool = False
+selfgraph.EntitiesOut: class(BaseModel)
+  .entities: list[EntityOut]
+selfgraph.Entity: class(_ShortRepr)
+  .aliases: list[str] = factory
+  .created_at: datetime
+  .external_ids: dict[str, str] = factory
+  .id: str
+  .name: str
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .placeholder: bool = False
+  .properties: dict[str, JsonValue] = factory
+  .relevance: float | None = None
+  .relevance_at: datetime | None = None
+  .source_count: int = 0
+  .type: str
+  .updated_at: datetime
+  .warnings: list[InsertWarning] = factory
+selfgraph.EntityInput: class(InputModel)
+  .aliases: list[str] = factory
+  .external_ids: dict[str, str] = factory
+  .id: str | None = None
+  .name: str
+  .properties: dict[str, JsonValue] = factory
+  .type: str
+selfgraph.EntityLabel: class(BaseModel)
+  .name: str
+  .type: str
+selfgraph.EntityMatch: class(BaseModel)
+  .entity: Entity
+  .matched: Literal['name', 'alias', 'similarity', 'external_id']
+  .score: float
+selfgraph.EntityOut: class(BaseModel)
+  .aliases: list[str] | None = None
+  .model_post_init(self: BaseModel, /, context: Any, /) -> None
+  .name: str
+  .type: str
+selfgraph.EntityResolver: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .resolve(self, candidate: EntityInput, existing: Sequence[Entity]) -> ResolutionDecision
+selfgraph.EntityType: class(InputModel)
+  .aliases: list[str] = factory
+  .certified: bool = False
+  .closed: bool = False
+  .definitions: list[Definition] = factory
+  .description: str | None = None
+  .mappings: list[TermMapping] = factory
+  .name: str
+  .parent: str | None = None
+  .properties: list[PropertySpec] = factory
+  .synonyms: list[str] = factory
+selfgraph.EntityTypeCount: class(BaseModel)
+  .count: int
+  .properties: dict[str, int]
+selfgraph.EntityUpdate: class(BaseModel)
+  .at: datetime
+  .changes: dict[str, PropertyChange]
+  .id: str
+  .name: str
+  .type: str
+selfgraph.ErrorCode = Literal['invalid_argument', 'unknown_key', 'credential_in_project', 'invalid_setting', 'llm_required', 'embedder_required', 'schema_required', 'schema_violation', 'schema_outdated', 'immutable_identity', 'external_id_conflict', 'unknown_reference', 'relation_certified', 'relation_invalidated', 'preference_invalidated', 'merge_reverted', 'merge_order', 'unfinished_move', 'invalid_cursor', 'invalid_resolver_decision', 'unbound_variable', 'unsupported_plan', 'read_only_query', 'remote_code_disabled', 'profile_required', 'tool_not_served', 'cypher_query_limit', 'cypher_run_limit', 'scan_too_large', 'delete_limit', 'missing_package', 'outdated_package', 'not_found', 'already_exists', 'extraction_failed', 'llm_rate_limited', 'llm_auth_failed', 'llm_model_not_found', 'invalid_llm_output', 'invalid_prompt_template', 'query_failed', 'inexact_value', 'invalid_stored_data', 'graph_closed', 'store_closed', 'store_unreachable', 'store_locked', 'store_migration_required', 'store_not_started', 'store_auth_failed', 'plan_limit', 'unsupported_store_version', 'database_not_found', 'wrong_engine', 'read_only_store', 'unsupported_read', 'graph_unavailable', 'write_too_large', 'write_conflict', 'store_busy', 'connection_lost', 'internal_error']
+selfgraph.Evidence: class(BaseModel)
+  .alignment: Literal['exact', 'normalized'] | None = None
+  .chunk_id: str | None = None
+  .confidence: float | None = None
+  .end_offset: int | None = None
+  .quote: str | None = None
+  .source_id: str
+  .source_version: str
+  .start_offset: int | None = None
+selfgraph.EvidenceInput: class(InputModel)
+  .alignment: Literal['exact', 'normalized'] | None = None
+  .chunk_id: str | None = None
+  .confidence: float | None = None
+  .end_offset: int | None = None
+  .quote: str | None = None
+  .source_id: str
+  .start_offset: int | None = None
+selfgraph.EvidenceRecord: class(Evidence)
+  .alignment: Literal['exact', 'normalized'] | None = None
+  .chunk_id: str | None = None
+  .confidence: float | None = None
+  .end_offset: int | None = None
+  .is_current: bool
+  .quote: str | None = None
+  .source_id: str
+  .source_version: str
+  .start_offset: int | None = None
+selfgraph.ExportFacts: class(Extraction)
+  .__init__(self, /, **data: object) -> None
+  .decisions: list[DecisionTraceInput] = factory
+  .entities: list[EntityInput] = factory
+  .exported_at: datetime | None = None
+  .extraction_fingerprint: str | None = None
+  .model_dump(self, **kwargs: object) -> dict[str, Any]
+  .model_dump_json(self, **kwargs: object) -> str
+  .preferences: list[PreferenceInput] = factory
+  .relations: list[RelationInput] = factory
+selfgraph.Extraction: class(TopInputModel)
+  .__init__(self, /, **data: object) -> None
+  .decisions: list[DecisionTraceInput] = factory
+  .entities: list[EntityInput] = factory
+  .exported_at: datetime | None = None
+  .extraction_fingerprint: str | None = None
+  .preferences: list[PreferenceInput] = factory
+  .relations: list[RelationInput] = factory
+selfgraph.ExtractionError: class(SelfGraphError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.ExtractionInstructions: class(InputModel)
+  .decisions: str | None = None
+  .entities: str | None = None
+  .preferences: str | None = None
+  .relations: str | None = None
+selfgraph.ExtractionPrompts: class(InputModel)
+  .decisions: PromptTemplate | None = None
+  .entities: PromptTemplate | None = None
+  .preferences: PromptTemplate | None = None
+  .relations: PromptTemplate | None = None
+selfgraph.Extractor: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .extract(self, document: ParsedDocument) -> Extraction
+selfgraph.FalkorDBStore: class(AutoCommitStore, CypherPrimitives)
+  .__init__(self, host: str = 'localhost', port: int = 6379, *, graph: str = 'selfgraph', read_only: bool = False, read_timeout: float | None = 30.0, **client_kwargs: object) -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.GraphDiff: class(BaseModel)
+  .decisions_created: list[DecisionTrace] = factory
+  .decisions_updated: list[DecisionTrace] = factory
+  .entities_created: list[Entity] = factory
+  .entities_deleted: list[Tombstone] = factory
+  .entities_merged: list[MergeRecord] = factory
+  .entities_unmerged: list[MergeRecord] = factory
+  .entities_updated: list[EntityUpdate] = factory
+  .limitation_codes: list[str] = factory
+  .limitations: list[str] = factory
+  .next_cursor: str | None = None
+  .preferences_added: list[Preference] = factory
+  .preferences_retired: list[Preference] = factory
+  .preferences_revised: list[RevisedPreference] = factory
+  .relations_added: list[Relation] = factory
+  .relations_certified: list[Relation] = factory
+  .relations_deleted: list[Tombstone] = factory
+  .relations_retired: list[Relation] = factory
+  .relations_revised: list[RevisedRelation] = factory
+  .relations_uncertified: list[Relation] = factory
+  .since: datetime
+  .source_versions_added: list[SourceVersion] = factory
+  .timeline(self) -> list[TimelineEvent]
+  .until: datetime
+selfgraph.GraphPrimitives: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .child_nodes(self, /, ns: str, /, parent_label: str, /, parent_id: str, /, edge_type: str, /, child_label: str, /) -> list[dict]
+  .count_edge_versions_in_ns(self, /, ns: str, /) -> dict[tuple[str, str, bool], int]
+  .count_edges_by_ns(self, /, from_label: str, /, to_label: str, /, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, /, label: str, /) -> dict[str, int]
+  .count_nodes_in_ns(self, /, ns: str, /, label: str, /) -> int
+  .create_edge(self, /, ns: str, /, type: str, /, from_label: str, /, from_id: str, /, to_label: str, /, to_id: str, /, props: dict, /) -> bool
+  .create_edges(self, /, ns: str, /, from_label: str, /, to_label: str, /, rows: list[tuple[str, str, str, dict]], /) -> None
+  .delete_edges(self, /, ns: str, /, id: str, /, revisions: list[int] | None = None, /) -> int
+  .delete_edges_touching_by_type(self, /, ns: str, /, label: str, /, id: str, /, type: str, /) -> None
+  .delete_node(self, /, ns: str, /, label: str, /, id: str, /) -> None
+  .delete_nodes(self, /, ns: str, /, label: str, /, ids: list[str], /) -> None
+  .delete_nodes_by(self, /, ns: str, /, label: str, /, *, equals: dict) -> int
+  .get_current_edge(self, /, ns: str, /, id: str, /) -> dict | None
+  .get_node(self, /, ns: str, /, label: str, /, id: str, /) -> dict | None
+  .list_edge_versions(self, /, ns: str, /, id: str, /) -> list[dict]
+  .lock_node(self, /, ns: str, /, label: str, /, id: str, /) -> None
+  .match_edges(self, /, ns: str, /, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, /, ns: str, /, label: str, /, *, equals: dict | None = None, any_of: dict | None = None, skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, /, ns: str, /, label: str, /, id: str, /) -> bool
+  .remove_node_label(self, /, ns: str, /, label: str, /, id: str, /, drop_label: str, /) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .update_current_edge(self, /, ns: str, /, id: str, /, props: dict, /) -> None
+  .upsert_node(self, /, ns: str, /, label: str, /, id: str, /, props: dict, /, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, /, ns: str, /, label: str, /, rows: list[tuple[str, dict]], /, *, extra_label: str | None = None) -> None
+selfgraph.GraphSettings: class()
+  .__init__(self, store: str | None = None, uri: str | None = None, auth: str | tuple[str, str] | None = None, auth_env: str | None = None, database: str | None = None, tenant: str | None = None, sub_tenant: str | None = None, namespace: str = 'default', namespace_from: str | None = None, llm_provider: str | None = None, llm_model: str | None = None, llm_tasks: LLMTasks | str | None = None, llm_api_key: str | None = None, llm_api_key_env: str | None = None, llm_base_url: str | None = None, llm_timeout: float | str | None = None, llm_concurrency: int | str | None = None, llm_max_tokens: int | str | None = None, llm_max_retries: int | str | None = None, llm_requests_per_minute: int | str | None = None, schema: str | Schema | Mapping[str, Any] | None = None, instructions: str | ExtractionInstructions | Mapping[str, Any] | None = None, prompts: str | ExtractionPrompts | Mapping[str, Any] | None = None, schema_mode: str | None = None, resolver: str | None = None, contradiction: str | None = None, extraction: str | None = None, level: str | None = None, max_tier: str | None = None, read_only: bool | str | None = None, pin_namespace: bool | str | None = None, allow_remote_code: bool | str | None = None, tools: str | None = None, start_local: bool | str | None = None, redact: bool | str | Sequence[str] | None = None, sqlite_busy_timeout: float | str | None = None, kuzu_busy_timeout: float | str | None = None, telemetry: bool | str | None = None, telemetry_url: str | None = None) -> None
+selfgraph.GraphStore: class(GraphPrimitives, Protocol)
+  .__init__(self, *args, **kwargs)
+  .child_nodes(self, /, ns: str, /, parent_label: str, /, parent_id: str, /, edge_type: str, /, child_label: str, /) -> list[dict]
+  .count_edge_versions_in_ns(self, /, ns: str, /) -> dict[tuple[str, str, bool], int]
+  .count_edges_by_ns(self, /, from_label: str, /, to_label: str, /, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, /, label: str, /) -> dict[str, int]
+  .count_nodes_in_ns(self, /, ns: str, /, label: str, /) -> int
+  .create_edge(self, /, ns: str, /, type: str, /, from_label: str, /, from_id: str, /, to_label: str, /, to_id: str, /, props: dict, /) -> bool
+  .create_edges(self, /, ns: str, /, from_label: str, /, to_label: str, /, rows: list[tuple[str, str, str, dict]], /) -> None
+  .delete_edges(self, /, ns: str, /, id: str, /, revisions: list[int] | None = None, /) -> int
+  .delete_edges_touching_by_type(self, /, ns: str, /, label: str, /, id: str, /, type: str, /) -> None
+  .delete_node(self, /, ns: str, /, label: str, /, id: str, /) -> None
+  .delete_nodes(self, /, ns: str, /, label: str, /, ids: list[str], /) -> None
+  .delete_nodes_by(self, /, ns: str, /, label: str, /, *, equals: dict) -> int
+  .get_current_edge(self, /, ns: str, /, id: str, /) -> dict | None
+  .get_node(self, /, ns: str, /, label: str, /, id: str, /) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, /, ns: str, /, id: str, /) -> list[dict]
+  .lock_node(self, /, ns: str, /, label: str, /, id: str, /) -> None
+  .match_edges(self, /, ns: str, /, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, /, ns: str, /, label: str, /, *, equals: dict | None = None, any_of: dict | None = None, skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, /, ns: str, /, label: str, /, id: str, /) -> bool
+  .remove_node_label(self, /, ns: str, /, label: str, /, id: str, /, drop_label: str, /) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self) -> AbstractAsyncContextManager[GraphPrimitives]
+  .update_current_edge(self, /, ns: str, /, id: str, /, props: dict, /) -> None
+  .upsert_node(self, /, ns: str, /, label: str, /, id: str, /, props: dict, /, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, /, ns: str, /, label: str, /, rows: list[tuple[str, dict]], /, *, extra_label: str | None = None) -> None
+selfgraph.HeldFact: class(BaseModel)
+  .chunk_id: str | None = None
+  .fact: dict[str, JsonValue]
+  .kind: Literal['relation', 'preference', 'decision']
+  .quote: str | None = None
+  .reason: Literal['quote_missing', 'quote_too_short', 'quote_not_found']
+  .source_id: str | None = None
+selfgraph.HydraDBCloudStore: class(AutoCommitStore, CypherPrimitives)
+  .__init__(self, database: str, *, api_key: str, collection: str = 'selfgraph', uri: str = 'https://api.hydradb.com') -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.HydraDBStore: class(AutoCommitStore)
+  .__init__(self, uri: str, *, auth: str | tuple[str, str] | None = None, database: str | None = None, tenant: str | None = None, sub_tenant: str | None = None, read_timeout: float | None = 30.0, **driver_kwargs: object) -> None
+  .check_edge_writes(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .check_node_writes(self, ns: str, label: str, rows: list[tuple[str, dict]]) -> None
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .children_of(self, ns: str, parent_label: str, parent_ids: list[str], edge_type: str, child_label: str) -> dict[str, list[dict]]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_from(self, ns: str, ids: list[str], sources: list[str]) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_namespace_nodes(self, ns: str, labels: tuple[str, ...]) -> dict[str, int]
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self) -> AsyncIterator[HydraDBStore]
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_new_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.ImpactResult: class(BaseModel)
+  .notices: list[CodeNotice] = factory
+  .reached: list[ImpactedEntity] = factory
+  .start: Entity
+  .truncated: bool = False
+selfgraph.ImpactedEntity: class(BaseModel)
+  .distance: int
+  .entity: Entity
+  .via: Relation
+selfgraph.InsertResult: class(_ShortRepr)
+  .created_at: datetime
+  .decisions: list[DecisionTrace] = factory
+  .entities: list[Entity] = factory
+  .held: list[HeldFact] = factory
+  .merges: list[MergeRecord] = factory
+  .outcomes: dict[str, dict[str, int]] = factory
+  .preferences: list[Preference] = factory
+  .relations: list[Relation] = factory
+  .source_diff: SourceDiff | None = None
+  .source_id: str | None = None
+  .source_version: str | None = None
+  .status: Literal['created', 'updated', 'unchanged'] = 'unchanged'
+  .tiers: dict[str, str] = factory
+  .usage: dict[str, int] | None = None
+  .warnings: list[InsertWarning] = factory
+selfgraph.InsertWarning: class(BaseModel)
+  .chunk_id: str | None = None
+  .code: Literal['unknown_entity_type', 'unknown_relation_type', 'endpoint_type_violation', 'missing_required_property', 'property_type_mismatch', 'property_rule_violation', 'undeclared_property', 'cardinality_violation', 'contradiction', 'contradiction_out_of_order', 'relation_superseded', 'relation_reasserted', 'preference_superseded', 'preference_value_changed', 'dropped_off_schema', 'entity_merged', 'merge_self_loop', 'certified_kept', 'certified_dropped', 'certified_deleted', 'fact_retired_by_source', 'placeholder_created', 'duplicate_name', 'rows_folded', 'extraction_partial_failure', 'dropped_reserved_relation', 'prompts_ignored', 'basic_extraction', 'ner_extraction', 'caseless_script', 'source_skipped', 'source_failed', 'folder_conflict', 'extraction_settings_changed', 'source_unchanged', 'grammar_missing', 'credential_file_readable', 'redacted', 'quote_not_in_source', 'outcome_in_alternatives', 'stored_kept', 'type_not_stored', 'code_root_changed']
+  .merge_id: str | None = None
+  .message: str
+  .source_id: str | None = None
+selfgraph.KuzuStore: class(AutoCommitStore)
+  .__init__(self, path: str = 'selfgraph_kuzu', *, busy_timeout: float = 0, **db_kwargs: object) -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .iter_edges(self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = 500) -> AsyncIterator[list[dict]]
+  .iter_nodes(self, ns: str, label: str, *, page: int = 500) -> AsyncIterator[list[dict]]
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.LLMClient: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .generate(self, *, system: str, user: str, output: type[T]) -> T
+selfgraph.LLMConfig: class(TopInputModel)
+  .__init__(self, /, **data: object) -> None
+  .api_key: SecretStr | None = None
+  .base_url: str | None = None
+  .concurrency: int = 4
+  .extra_body: dict[str, JsonValue] | None = None
+  .extra_headers: dict[str, SecretStr] | None = None
+  .max_retries: int = 3
+  .max_tokens: int | None = None
+  .model: str
+  .provider: str
+  .requests_per_minute: int | None = None
+  .temperature: float = 0.0
+  .timeout: float | None = 120.0
+selfgraph.LLMExtractor: class(_WarningSink)
+  .__init__(self, llm: LLMClient | str | None, *, prompts: ExtractionPrompts | None = None, instructions: ExtractionInstructions | None = None, call_prompts: ExtractionPrompts | None = None, call_instructions: ExtractionInstructions | None = None, schema: Schema | None = None, source_id: str | None = None, chunking: Chunking = 'tokens', llm_tasks: LLMTasks | None = None, sizes: tuple[int, int] | None = None, stored: Callable[[list[str]], Awaitable[list[str]]] | None = None) -> None
+  .extract(self, document: ParsedDocument) -> Extraction
+  .pop_warnings(self) -> list[InsertWarning]
+  .settings(self) -> dict[str, Any]
+selfgraph.LLMResolver: class()
+  .__init__(self, llm: LLMArg, *, band: tuple[float, float] = (0.8, 0.92), max_questions: int = 3) -> None
+  .resolve(self, candidate: EntityInput, existing: Sequence[Entity]) -> ResolutionDecision
+selfgraph.LLMTask: class(dict)
+selfgraph.LLMTasks: class(dict)
+selfgraph.LadybugStore: class(KuzuStore)
+  .__init__(self, path: str = 'selfgraph_ladybug', *, busy_timeout: float = 0, **db_kwargs: object) -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .iter_edges(self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = 500) -> AsyncIterator[list[dict]]
+  .iter_nodes(self, ns: str, label: str, *, page: int = 500) -> AsyncIterator[list[dict]]
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.Level = Literal['light', 'balanced', 'max']
+selfgraph.LintIssue: class(BaseModel)
+  .code: Literal['orphan_entity', 'unsupported_fact', 'stale_decision_step', 'type_off_schema', 'missing_required_property', 'property_type_mismatch', 'property_rule_violation', 'undeclared_property', 'endpoint_type_violation', 'cardinality_violation', 'unresolved_placeholder', 'missing_trgm_index', 'similar_namespace']
+  .count: int
+  .sample: list[str] = factory
+  .severity: Literal['error', 'warning', 'info']
+selfgraph.MatchedValue: class(BaseModel)
+  .entity_id: str
+  .property: str
+  .term: str
+  .value: str
+selfgraph.MergeRecord: class(BaseModel)
+  .absorbed: dict[str, JsonValue] = factory
+  .absorbed_id: str
+  .actor: str | None = None
+  .added_aliases: list[str] = factory
+  .added_external_ids: list[str] = factory
+  .added_properties: list[str] = factory
+  .confidence: float
+  .created_at: datetime
+  .id: str
+  .matched: list[str] = factory
+  .note: str | None = None
+  .reason: str
+  .replaced_aliases: list[str] = factory
+  .reverted_at: datetime | None = None
+  .rewrites: list[MergeRewrite] = factory
+  .source_id: str | None = None
+  .source_ids: list[str] = factory
+  .survivor_id: str
+selfgraph.MergeRewrite: class(BaseModel)
+  .carried: list[dict[str, JsonValue]] = factory
+  .dropped: bool = False
+  .evidence: list[Evidence] = factory
+  .evidence_via: list[list[str]] = factory
+  .existed: bool = False
+  .id: str
+  .kind: Literal['relation', 'preference', 'decision']
+  .original: dict[str, JsonValue] = factory
+  .retired: bool = False
+  .rewritten: dict[str, JsonValue] = factory
+selfgraph.MigrateAttributesResult: class(BaseModel)
+  .conflicts: list[str] = factory
+  .dry_run: bool
+  .entities: int = 0
+  .warnings: list[InsertWarning] = factory
+selfgraph.MissingInformation: class(BaseModel)
+  .reason: Literal['no_terms', 'not_stored', 'stored_later', 'schema_only', 'not_connected', 'hub_only', 'no_shared_passage', 'empty_graph']
+  .suggestion: str | None = None
+  .terms: list[str] = factory
+selfgraph.NERExtractor: class(_WarningSink)
+  .__init__(self, engine: str = 'spacy', logged: set[str] | None = None) -> None
+  .extract(self, document: ParsedDocument) -> Extraction
+  .pop_warnings(self) -> list[InsertWarning]
+selfgraph.NamespaceInfo: class(BaseModel)
+  .decisions: int
+  .entities: int
+  .namespace: str
+  .passages: int
+  .preference_history: int
+  .preferences: int
+  .relation_history: int
+  .relations: int
+  .sources: int
+selfgraph.Neighbor: class(BaseModel)
+  .distance: int
+  .entity: Entity
+selfgraph.NeighborsResult: class(BaseModel)
+  .neighbors: list[Neighbor] = factory
+  .relations: list[Relation] = factory
+  .start: Entity
+  .truncated: bool = False
+selfgraph.Neo4jStore: class(CypherStore)
+  .__init__(self, uri: str, *, auth: str | tuple[str, str] | None = None, database: str | None = None, read_only: bool = False, read_timeout: float | None = 30.0, **driver_kwargs: object) -> None
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges(self, ns: str, id: str) -> int
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+selfgraph.NotFoundError: class(SelfGraphError)
+  .__init__(self, object_type: str, object_id: str, message: str | None = None, *, namespace: str | None = None, suggestion: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.Page: class(BaseModel, Generic)
+  .items: list[T] = factory
+  .next_cursor: str | None = None
+selfgraph.ParsedDocument: class(BaseModel)
+  .media_type: str
+  .metadata: dict[str, JsonValue] = factory
+  .text: str
+selfgraph.PathResult: class(BaseModel)
+  .end: Entity
+  .found: bool
+  .start: Entity
+  .steps: list[PathStep] = factory
+  .truncated: bool = False
+selfgraph.PathStep: class(BaseModel)
+  .direction: Literal['out', 'in']
+  .entity: Entity
+  .relation: Relation
+selfgraph.PgHydraDBStore: class()
+  .__init__(self, uri: str, *, graph: str | None = None, names: Mapping[str, str] | None = None, statement_timeout: float = 10.0, seed_limit: int = 200, pool_size: int = 4, namespace: str = 'default', connect_timeout: float = 60.0) -> None
+  .child_nodes(self, ns: str, *args: object, **kwargs: object) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .create_edges(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .delete_edges(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .delete_edges_touching_by_type(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .delete_node(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .delete_nodes(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .delete_nodes_by(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .draft_schema(self) -> Schema
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .missing_name_indexes(self) -> list[str]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .remove_node_label(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .run_cypher(self, query: str, params: Mapping[str, Any] | None = None, **limits: object) -> NoReturn
+  .seed_candidates(self, ns: str, terms: Iterable[str]) -> list[dict]
+  .transaction(self)
+  .update_current_edge(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .upsert_node(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+  .upsert_nodes(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
+selfgraph.PlanFilter: class(InputModel)
+  .field: str
+  .op: Literal['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'in', 'starts_with'] = 'eq'
+  .value: str | list[str]
+selfgraph.PlanNode: class(InputModel)
+  .type: str | None = None
+  .var: str
+selfgraph.PlanOrder: class(InputModel)
+  .descending: bool = False
+  .field: str
+selfgraph.PlanRelation: class(InputModel)
+  .from_node: str
+  .to_node: str
+  .type: str | None = None
+  .var: str
+selfgraph.Preference: class(_ShortRepr)
+  .about_entity: str | None = None
+  .corrections: list[Correction] = factory
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .id: str
+  .invalidated_at: datetime | None = None
+  .invalidated_by: str | None = None
+  .invalidated_known_at: datetime | None = None
+  .invalidated_reason: Literal['ended', 'superseded', 'judge', 'source'] | None = None
+  .is_current: bool
+  .key: str
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .profile_id: str
+  .properties: dict[str, JsonValue] = factory
+  .revision: int
+  .stance: Literal['preference', 'disinterest']
+  .strength: float | None = None
+  .subject_entity: str
+  .value_entity: str
+  .warnings: list[InsertWarning] = factory
+selfgraph.PreferenceInput: class(InputModel)
+  .about_entity: str | None = None
+  .event_time: datetime | None = None
+  .id: str | None = None
+  .key: str
+  .properties: dict[str, JsonValue] = factory
+  .stance: Literal['preference', 'disinterest'] = 'preference'
+  .strength: float | None = None
+  .subject_entity: str
+  .value_entity: str
+selfgraph.PreferenceOut: class(BaseModel)
+  .about_entity: str | None = None
+  .about_name: property
+  .key: str
+  .model_post_init(self: BaseModel, /, context: Any, /) -> None
+  .stance: Literal['preference', 'disinterest'] = 'preference'
+  .strength: float | None = None
+  .subject_entity: str
+  .subject_name: property
+  .value_entity: str
+  .value_name: property
+selfgraph.PreferencesOut: class(BaseModel)
+  .preferences: list[PreferenceOut]
+selfgraph.PromptTemplate: class(InputModel)
+  .system: str
+  .user: str
+  .version: str
+selfgraph.PromptTemplateError: class(SelfGraphError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.PropertyChange: class(BaseModel)
+  .new: JsonValue = None
+  .old: JsonValue = None
+selfgraph.PropertySpec: class(InputModel)
+  .description: str | None = None
+  .enum: list[str] | None = None
+  .maximum: int | float | None = None
+  .minimum: int | float | None = None
+  .name: str
+  .pattern: str | None = None
+  .required: bool = False
+  .type: Literal['string', 'integer', 'float', 'boolean', 'datetime', 'json'] = 'string'
+selfgraph.Provider: class(LLMClient, Embedder, Protocol)
+  .__init__(self, *args, **kwargs)
+  .embed(self, texts: list[str]) -> list[list[float]]
+  .generate(self, *, system: str, user: str, output: type[T]) -> T
+  .rerank(self, query: str, texts: list[str]) -> list[float]
+selfgraph.PruneResult: class(_PlanResult)
+  .certified: list[str] = factory
+  .decision_steps: list[str] = factory
+  .deleted: DeleteResult | None = None
+  .dry_run: bool
+  .entity_details: dict[str, PrunedEntity] = factory
+  .entity_ids: list[str] = factory
+  .merge_ids: list[str] = factory
+  .note: str | None = None
+  .relation_details: dict[str, PrunedRelation] = factory
+  .relation_ids: list[str] = factory
+  .retired_versions: dict[str, int] = factory
+selfgraph.PrunedEntity: class(EntityLabel)
+  .matched: list[Literal['min_relevance', 'older_than', 'orphaned', 'retired_before', 'endpoint']]
+  .name: str
+  .type: str
+selfgraph.PrunedRelation: class(RelationLabel)
+  .from_entity: str
+  .matched: list[Literal['min_relevance', 'older_than', 'orphaned', 'retired_before', 'endpoint']]
+  .to_entity: str
+  .type: str
+selfgraph.QueryPlan: class(TopInputModel)
+  .__init__(self, /, **data: object) -> None
+  .limit: int = 50
+  .nodes: list[PlanNode]
+  .order_by: list[PlanOrder] = factory
+  .relations: list[PlanRelation] = factory
+  .select: list[str]
+  .where: list[PlanFilter] = factory
+selfgraph.QueryResult: class(BaseModel)
+  .columns: list[str]
+  .params: dict[str, Any]
+  .query: str
+  .rows: list[dict[str, Any]]
+selfgraph.QuoteCheck: class(BaseModel)
+  .drifted: list[QuoteDrift] = factory
+  .intact: int = 0
+  .source_id: str
+selfgraph.QuoteDrift: class(BaseModel)
+  .end_offset: int | None = None
+  .evidence: Evidence
+  .relation_id: str
+  .start_offset: int | None = None
+  .status: Literal['moved', 'ambiguous', 'changed', 'gone']
+selfgraph.QuotedDecisionsOut: class(BaseModel)
+  .decisions: list[QuotedDecisionOut]
+selfgraph.QuotedPreferencesOut: class(BaseModel)
+  .preferences: list[QuotedPreferenceOut]
+selfgraph.QuotedRelationsOut: class(BaseModel)
+  .relations: list[QuotedRelationOut]
+selfgraph.ReachedEndpoint: class(BaseModel)
+  .distance: int
+  .endpoint: Entity
+  .handler: Entity
+selfgraph.Readiness: class(BaseModel)
+  .counts: dict[str, int | dict[str, int]] | None = None
+  .error: str | None = None
+  .error_code: str | None = None
+  .has_schema: bool
+  .lint: list[LintIssue] = factory
+  .namespace: str
+  .reachable: bool
+  .ready: bool
+  .store: str
+  .tiers: dict[str, str]
+selfgraph.Relation: class(_ShortRepr)
+  .certifications: list[Certification] = factory
+  .certified_at: datetime | None = None
+  .certified_by: str | None = None
+  .corrections: list[Correction] = factory
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .from_entity: str
+  .id: str
+  .invalidated_at: datetime | None = None
+  .invalidated_by: str | None = None
+  .invalidated_known_at: datetime | None = None
+  .invalidated_reason: Literal['ended', 'superseded', 'judge', 'source'] | None = None
+  .is_current: bool
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .properties: dict[str, JsonValue] = factory
+  .relevance: float | None = None
+  .relevance_at: datetime | None = None
+  .revision: int
+  .source_count: int = 0
+  .to_entity: str
+  .type: str
+  .warnings: list[InsertWarning] = factory
+selfgraph.RelationConflict: class(BaseModel)
+  .endpoint: str
+  .relations: list[str]
+  .side: Literal['from', 'to']
+  .type: str
+selfgraph.RelationEndpoint: class(InputModel)
+  .max_count: int | None = None
+  .min_count: int | None = None
+  .types: list[str] = factory
+selfgraph.RelationInput: class(InputModel)
+  .certifications: list[CertificationInput] = factory
+  .event_time: datetime | None = None
+  .evidence: list[EvidenceInput] = factory
+  .from_entity: str
+  .id: str | None = None
+  .properties: dict[str, JsonValue] = factory
+  .to_entity: str
+  .type: str
+selfgraph.RelationLabel: class(BaseModel)
+  .from_entity: str
+  .to_entity: str
+  .type: str
+selfgraph.RelationOut: class(BaseModel)
+  .event_time: str | None = None
+  .from_entity: str
+  .from_name: property
+  .model_post_init(self: BaseModel, /, context: Any, /) -> None
+  .properties: dict[str, Any] = factory
+  .to_entity: str
+  .to_name: property
+  .type: str
+selfgraph.RelationType: class(InputModel)
+  .aliases: list[str] = factory
+  .certified: bool = False
+  .closed: bool = False
+  .description: str | None = None
+  .from_: RelationEndpoint = factory
+  .properties: list[PropertySpec] = factory
+  .synonyms: list[str] = factory
+  .to: RelationEndpoint = factory
+  .type: str
+selfgraph.RelationTypeCount: class(BaseModel)
+  .count: int
+  .from_types: dict[str, int]
+  .properties: dict[str, int]
+  .to_types: dict[str, int]
+selfgraph.RelationsOut: class(BaseModel)
+  .relations: list[RelationOut]
+selfgraph.RenameTypeResult: class(BaseModel)
+  .conflicts: list[str] = factory
+  .decisions: int = 0
+  .dry_run: bool
+  .entities: int = 0
+  .new: str
+  .old: str
+  .preferences: int = 0
+  .relations: int = 0
+  .warnings: list[InsertWarning] = factory
+selfgraph.RerankScores = list[float]
+selfgraph.Reranker: class(Protocol)
+  .__init__(self, *args, **kwargs)
+  .score(self, query: str, texts: list[str]) -> list[float]
+selfgraph.ResolutionDecision: class(BaseModel)
+  .confidence: float | None = None
+  .matched: list[str] = factory
+  .reason: str | None = None
+  .target_id: str | None = None
+selfgraph.ResolverMode = Literal['exact', 'default', 'fuzzy', 'llm']
+selfgraph.RetrievalResult: class(_ShortRepr)
+  .conflicts: list[RelationConflict] = factory
+  .context: str = ''
+  .context_records: list[ContextRecord] = factory
+  .context_tokens: int = 0
+  .evidence: list[ContextEvidence] | None = None
+  .hubs: list[str] = factory
+  .max_nodes_reached: bool = False
+  .omitted_records: int = 0
+  .query: str
+  .reason: str | None = None
+  .seeds: list[RetrievalSeed] = factory
+  .similar: list[str] = factory
+  .strategy: str
+  .subgraph: Subgraph = factory
+  .tiers: dict[str, str] = factory
+  .truncated: bool = False
+selfgraph.RetrievalSeed: class(BaseModel)
+  .entity: Entity | None = None
+  .id: str
+  .matched: list[str] = factory
+  .parts: ScoreParts | None = None
+  .score: float
+selfgraph.RetypeResult: class(BaseModel)
+  .decisions: int = 0
+  .entity: Entity
+  .new_ids: dict[str, str] = factory
+  .old_id: str
+  .old_type: str
+  .preferences: int = 0
+  .relations: int = 0
+  .warnings: list[InsertWarning] = factory
+selfgraph.RevisedPreference: class(Preference)
+  .about_entity: str | None = None
+  .changes: dict[str, PropertyChange] | None = None
+  .corrections: list[Correction] = factory
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .id: str
+  .invalidated_at: datetime | None = None
+  .invalidated_by: str | None = None
+  .invalidated_known_at: datetime | None = None
+  .invalidated_reason: Literal['ended', 'superseded', 'judge', 'source'] | None = None
+  .is_current: bool
+  .key: str
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .profile_id: str
+  .properties: dict[str, JsonValue] = factory
+  .revision: int
+  .stance: Literal['preference', 'disinterest']
+  .strength: float | None = None
+  .subject_entity: str
+  .value_entity: str
+  .warnings: list[InsertWarning] = factory
+selfgraph.RevisedRelation: class(Relation)
+  .certifications: list[Certification] = factory
+  .certified_at: datetime | None = None
+  .certified_by: str | None = None
+  .changes: dict[str, PropertyChange] | None = None
+  .corrections: list[Correction] = factory
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .from_entity: str
+  .id: str
+  .invalidated_at: datetime | None = None
+  .invalidated_by: str | None = None
+  .invalidated_known_at: datetime | None = None
+  .invalidated_reason: Literal['ended', 'superseded', 'judge', 'source'] | None = None
+  .is_current: bool
+  .outcome: Literal['created', 'updated', 'unchanged'] | None = None
+  .properties: dict[str, JsonValue] = factory
+  .relevance: float | None = None
+  .relevance_at: datetime | None = None
+  .revision: int
+  .source_count: int = 0
+  .to_entity: str
+  .type: str
+  .warnings: list[InsertWarning] = factory
+selfgraph.SQLiteStore: class(AutoCommitStore)
+  .__init__(self, path: str = 'selfgraph.sqlite', *, read_only: bool = False, busy_timeout: float = 5.0) -> None
+  .answer_candidates(self, ns: str, keys: list[str], every: bool) -> list[dict]
+  .answer_vocabulary(self, ns: str) -> dict[str, list]
+  .catalog(self, ns: str) -> tuple[dict[str, int], dict[str, int]]
+  .child_nodes(self, ns: str, parent_label: str, parent_id: str, edge_type: str, child_label: str, *, order_by: str | None = None) -> list[dict]
+  .close(self) -> None
+  .count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]
+  .count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]
+  .count_nodes_by_ns(self, label: str) -> dict[str, int]
+  .count_nodes_in_ns(self, ns: str, label: str) -> int
+  .create_edge(self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> bool
+  .create_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None
+  .delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int
+  .delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None
+  .delete_node(self, ns: str, label: str, id: str) -> None
+  .delete_nodes(self, ns: str, label: str, ids: list[str]) -> None
+  .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
+  .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
+  .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .get_current_edge(self, ns: str, id: str) -> dict | None
+  .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .initialize(self) -> None
+  .list_edge_versions(self, ns: str, id: str) -> list[dict]
+  .lock_node(self, ns: str, label: str, id: str) -> None
+  .match_edges(self, ns: str, *, from_label: str, to_label: str | None = None, type: str | None = None, from_id: str | None = None, to_id: str | None = None, from_in: list[str] | None = None, to_in: list[str] | None = None, current_only: bool = False, equals: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
+  .node_exists(self, ns: str, label: str, id: str) -> bool
+  .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
+  .passage_holders(self, ns: str, names: list[list[str]], most: int) -> list[set[int]]
+  .passage_index(self, ns: str, words: list[str]) -> PassageIndex | None
+  .passage_orders(self, chunks: list[int]) -> dict[int, bytes]
+  .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: object) -> CypherResult
+  .transaction(self)
+  .update_current_edge(self, ns: str, id: str, props: dict) -> None
+  .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
+  .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+  .value_candidates(self, ns: str, spellings: list[list[str]]) -> list[dict]
+selfgraph.SameEntity: class(BaseModel)
+  .same: bool
+selfgraph.Schema: class(TopInputModel)
+  .__init__(self, /, **data: object) -> None
+  .entities: list[EntityType] = factory
+  .from_neo4j_ontology(data: Mapping[str, Any]) -> Schema
+  .from_ossie(data: Mapping[str, Any]) -> SchemaImport
+  .from_tables(tables: Sequence[Mapping[str, Any]], *, name: str | None = None) -> Schema
+  .name: str | None = None
+  .relations: list[RelationType] = factory
+  .to_neo4j_ontology(self) -> dict[str, Any]
+  .to_ossie(self) -> dict[str, Any]
+  .version: str | None = None
+selfgraph.SchemaCounts: class(BaseModel)
+  .entities: dict[str, EntityTypeCount]
+  .relations: dict[str, RelationTypeCount]
+selfgraph.SchemaImport: class(tuple)
+selfgraph.SchemaSuggestion: class(BaseModel)
+  .counts: SchemaCounts
+  .draft: Schema
+selfgraph.SchemaViolation: class(BaseModel)
+  .code: Literal['unknown_entity_type', 'unknown_relation_type', 'endpoint_type_violation', 'missing_required_property', 'property_type_mismatch', 'property_rule_violation', 'undeclared_property', 'cardinality_violation', 'contradiction', 'contradiction_out_of_order', 'relation_superseded', 'relation_reasserted', 'preference_superseded', 'preference_value_changed', 'dropped_off_schema', 'entity_merged', 'merge_self_loop', 'certified_kept', 'certified_dropped', 'certified_deleted', 'fact_retired_by_source', 'placeholder_created', 'duplicate_name', 'rows_folded', 'extraction_partial_failure', 'dropped_reserved_relation', 'prompts_ignored', 'basic_extraction', 'ner_extraction', 'caseless_script', 'source_skipped', 'source_failed', 'folder_conflict', 'extraction_settings_changed', 'source_unchanged', 'grammar_missing', 'credential_file_readable', 'redacted', 'quote_not_in_source', 'outcome_in_alternatives', 'stored_kept', 'type_not_stored', 'code_root_changed']
+  .item: str
+  .message: str
+  .property: str | None = None
+  .value: JsonValue = None
+selfgraph.ScoreParts: class(BaseModel)
+  .embedding: float | None = None
+  .phrase: float | None = None
+  .rerank: float | None = None
+  .substring: float | None = None
+  .words: float | None = None
+selfgraph.SearchHit: class(BaseModel)
+  .entity: Entity | None = None
+  .id: str
+  .kind: Literal['entity', 'passage']
+  .matched: list[str] = factory
+  .parts: ScoreParts | None = None
+  .passage: SearchPassage | None = None
+  .score: float
+selfgraph.SearchPassage: class(BaseModel)
+  .section: str = ''
+  .source_id: str
+  .source_version: str
+  .text: str
+selfgraph.SearchResult: class(_ShortRepr)
+  .hits: list[SearchHit] = factory
+  .query: str
+  .reason: str | None = None
+  .tiers: dict[str, str] = factory
+selfgraph.SelfGraph: class()
+  .__init__(self, store: GraphStore | None = None, *, llm: LLMArg | None = None, llm_tasks: LLMTasks | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, extractor: Extractor | None = None, namespace: str = 'default', schema: Schema | Mapping[str, Any] | None = None, schema_mode: SchemaMode = 'warn', resolver: EntityResolver | ResolverMode | None = None, contradiction: ContradictionMode | None = None, level: tiers.Level = 'balanced', max_tier: tiers.Level = 'max', extraction: tiers.ExtractionTier | None = None, seeds: tiers.SeedTier | None = None, embedder: EmbedderArg | None = None, rerank: tiers.RerankTier | None = None, reranker: Reranker | None = None, provider: Provider | None = None, cypher_timeout: float = 30.0, cypher_max_rows: int = 10000, redact: Redact = True, telemetry: bool | None = None, telemetry_url: str | None = None, **options: Unpack[_NoOptions]) -> None
+  .check_answerable(self, question: str, *, terms: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None, depth: int = 3) -> AnswerabilityReport
+  .check_citations(self, answer: str, evidence: RetrievalResult | Mapping[str, object] | Sequence[ContextEvidence | _CitationRecord] | None) -> CitationReport
+  .close(self) -> None
+  .connect(**settings: Unpack[_ConnectionOptions]) -> SelfGraph
+  .diff(self, since: date | str, until: date | str | None = None, *, entity: str | None = None, cursor: str | None = None, limit: int | None = None) -> GraphDiff
+  .drop_namespace(self, *, dry_run: bool = False, confirm: str | None = None) -> DropNamespaceResult
+  .export_facts(self) -> ExportFacts
+  .export_obsidian(self) -> dict[str, str]
+  .export_snapshot(self) -> list[SnapshotRow]
+  .find_path(self, from_id: str, to_id: str, *, max_depth: int = 4, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None) -> PathResult
+  .from_env(**overrides: Unpack[_ConnectionOptions]) -> SelfGraph
+  .import_snapshot(self, rows: Sequence[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd | dict[str, Any]], *, replace: bool = False) -> SnapshotImport
+  .initialize(self) -> None
+  .namespace: property
+  .namespaces(self) -> list[NamespaceInfo]
+  .neighbors(self, entity_id: str, *, depth: int = 1, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, limit: int = 100, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', at_commit: str | None = None) -> NeighborsResult
+  .query(self, plan: QueryPlan | Mapping[str, Any]) -> QueryResult
+  .readiness(self) -> Readiness
+  .retrieve(self, query: str | None = None, *, entity_ids: list[str] | None = None, strategy: Literal['bfs', 'dfs', 'ppr'] | None = None, depth: int = 3, k: int = 20, max_nodes: int = 200, budget_tokens: int = 3000, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', at_commit: str | None = None, seeds: Literal['bm25', 'synonyms', 'embeddings'] | None = None, skip_hubs: bool = False, numbered: bool | int = False, number_passages_only: bool = False, rerank: Literal['off', 'lexical', 'embeddings'] | None = None, diversity: float = 0.0, context_format: Literal['prompt', 'compact', 'markdown', 'json'] | Callable[[ContextData], str] = 'prompt', explain: bool = False, max_passages: int = 40, types: list[str] | None = None, relation_types: list[str] | None = None, source_ids: list[str] | None = None) -> RetrievalResult
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .schema: property
+  .search(self, query: str, *, types: list[str] | None = None, kinds: list[Literal['entity', 'passage']] | None = None, k: int = 20, seeds: Literal['bm25', 'synonyms', 'embeddings'] | None = None, rerank: Literal['off', 'lexical', 'embeddings'] | None = None, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', explain: bool = False, source_ids: list[str] | None = None) -> SearchResult
+  .suggest_schema(self, *, extend: bool = False, min_count: int = 1, counts: bool = False) -> Schema | SchemaSuggestion
+  .tiers: property
+selfgraph.SelfGraphError: class(Exception)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.SetupError: class(SelfGraphError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.SnapshotEdge: class(BaseModel)
+  .from_id: str
+  .from_label: str
+  .kind: Literal['edge'] = 'edge'
+  .props: dict[str, Any]
+  .to_id: str
+  .to_label: str
+  .type: str
+selfgraph.SnapshotEnd: class(BaseModel)
+  .edges: int
+  .kind: Literal['end'] = 'end'
+  .nodes: int
+selfgraph.SnapshotHeader: class(BaseModel)
+  .kind: Literal['snapshot'] = 'snapshot'
+  .namespace: str
+  .version: int
+selfgraph.SnapshotImport: class(BaseModel)
+  .edges: int = 0
+  .nodes: int = 0
+selfgraph.SnapshotNode: class(BaseModel)
+  .kind: Literal['node'] = 'node'
+  .label: str
+  .props: dict[str, Any]
+selfgraph.SnapshotRow = SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd
+selfgraph.SourceDiff: class(BaseModel)
+  .added: list[str] = factory
+  .kept: list[str] = factory
+  .retired: list[str] = factory
+selfgraph.SourceEraseResult: class(DeleteResult)
+  .deleted_decisions: int = 0
+  .deleted_entities: int = 0
+  .deleted_preference_versions: int = 0
+  .deleted_relation_versions: int = 0
+  .dry_run: bool = False
+  .erased: list[str] = factory
+  .evidence: int = 0
+  .passages: int = 0
+  .restored_relations: int = 0
+  .source_id: str
+  .source_versions: int = 0
+  .warnings: list[InsertWarning] = factory
+selfgraph.SourceInfo: class(BaseModel)
+  .created_at: datetime | None = None
+  .decisions: int = 0
+  .entities: int = 0
+  .id: str
+  .preferences: int = 0
+  .relations: int = 0
+  .retired_at: datetime | None = None
+  .source_id: str
+  .source_version: str | None = None
+  .versions: list[SourceVersion] = factory
+selfgraph.SourceRetireResult: class(BaseModel)
+  .source_diff: SourceDiff = factory
+  .source_id: str
+  .warnings: list[InsertWarning] = factory
+selfgraph.SourceVersion: class(BaseModel)
+  .created_at: datetime
+  .event_time: datetime | None = None
+  .id: str
+  .media_type: str
+  .metadata: dict[str, JsonValue] = factory
+  .source_id: str
+selfgraph.StatusChange: class(BaseModel)
+  .at: datetime
+  .status: Literal['active', 'completed', 'reversed']
+selfgraph.StepOut: class(BaseModel)
+  .from_entity: str
+  .from_name: property
+  .to_entity: str
+  .to_name: property
+  .type: str
+selfgraph.StoreError: class(SelfGraphError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.StorePlan: class(tuple)
+selfgraph.Subgraph: class(BaseModel)
+  .decisions: list[DecisionTrace] = factory
+  .entities: list[Entity] = factory
+  .preferences: list[Preference] = factory
+  .relations: list[Relation] = factory
+selfgraph.SyncResult: class(BaseModel)
+  .sources: list[SyncedSource] = factory
+  .warnings: list[InsertWarning] = factory
+selfgraph.SyncSelfGraph: class()
+  .__init__(self, store: GraphStore | None = None, **kwargs: Unpack[_GraphOptions]) -> None
+  .check_answerable(self, question: str, *, terms: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None, depth: int = 3) -> AnswerabilityReport
+  .check_citations(self, answer: str, evidence: RetrievalResult | Mapping[str, object] | Sequence[ContextEvidence | _CitationRecord] | None) -> CitationReport
+  .close(self) -> None
+  .connect(**settings: Unpack[_ConnectionOptions]) -> SyncSelfGraph
+  .diff(self, since: date | str, until: date | str | None = None, *, entity: str | None = None, cursor: str | None = None, limit: int | None = None) -> GraphDiff
+  .drop_namespace(self, *, dry_run: bool = False, confirm: str | None = None) -> DropNamespaceResult
+  .export_facts(self) -> ExportFacts
+  .export_obsidian(self) -> dict[str, str]
+  .export_snapshot(self) -> list[SnapshotRow]
+  .find_path(self, from_id: str, to_id: str, *, max_depth: int = 4, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None) -> PathResult
+  .from_env(**overrides: Unpack[_ConnectionOptions]) -> SyncSelfGraph
+  .from_graph(graph: SelfGraph) -> SyncSelfGraph
+  .graph: property
+  .import_snapshot(self, rows: Sequence[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd | dict[str, Any]], *, replace: bool = False) -> SnapshotImport
+  .initialize(self) -> None
+  .namespace: property
+  .namespaces(self) -> list[NamespaceInfo]
+  .neighbors(self, entity_id: str, *, depth: int = 1, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, limit: int = 100, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', at_commit: str | None = None) -> NeighborsResult
+  .query(self, plan: QueryPlan | Mapping[str, Any]) -> QueryResult
+  .readiness(self) -> Readiness
+  .retrieve(self, query: str | None = None, *, entity_ids: list[str] | None = None, strategy: Literal['bfs', 'dfs', 'ppr'] | None = None, depth: int = 3, k: int = 20, max_nodes: int = 200, budget_tokens: int = 3000, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', at_commit: str | None = None, seeds: Literal['bm25', 'synonyms', 'embeddings'] | None = None, skip_hubs: bool = False, numbered: bool | int = False, number_passages_only: bool = False, rerank: Literal['off', 'lexical', 'embeddings'] | None = None, diversity: float = 0.0, context_format: Literal['prompt', 'compact', 'markdown', 'json'] | Callable[[ContextData], str] = 'prompt', explain: bool = False, max_passages: int = 40, types: list[str] | None = None, relation_types: list[str] | None = None, source_ids: list[str] | None = None) -> RetrievalResult
+  .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
+  .schema: property
+  .search(self, query: str, *, types: list[str] | None = None, kinds: list[Literal['entity', 'passage']] | None = None, k: int = 20, seeds: Literal['bm25', 'synonyms', 'embeddings'] | None = None, rerank: Literal['off', 'lexical', 'embeddings'] | None = None, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps', explain: bool = False, source_ids: list[str] | None = None) -> SearchResult
+  .suggest_schema(self, *, extend: bool = False, min_count: int = 1, counts: bool = False) -> Schema | SchemaSuggestion
+  .tiers: property
+selfgraph.SyncedSource: class(BaseModel)
+  .moved_from: str | None = None
+  .result: InsertResult | None = None
+  .source_diff: SourceDiff | None = None
+  .source_id: str
+  .source_version: str | None = None
+  .status: Literal['unchanged', 'added', 'updated', 'moved', 'removed', 'failed']
+selfgraph.TermAmbiguity: class(BaseModel)
+  .count: int
+  .entities: list[AmbiguousEntity] = factory
+  .term: str
+selfgraph.TermCoverage: class(BaseModel)
+  .certified: bool = False
+  .matched: Literal['name', 'alias'] | None = None
+  .matches: list[str] = factory
+  .status: Literal['entity', 'type', 'definition', 'relation', 'property', 'passage', 'value', 'schema_only', 'missing']
+  .term: str
+selfgraph.TermMapping: class(InputModel)
+  .column: str | None = None
+  .source: str | None = None
+  .table: str | None = None
+selfgraph.TimelineEvent: class(BaseModel)
+  .at: datetime
+  .change: Literal['entity_created', 'entity_updated', 'relation_added', 'relation_revised', 'relation_retired', 'relation_certified', 'relation_uncertified', 'preference_added', 'preference_revised', 'preference_retired', 'decision_created', 'decision_updated', 'entity_merged', 'entity_unmerged', 'source_version_added', 'entity_deleted', 'relation_deleted']
+  .record: Entity | EntityUpdate | RevisedRelation | Relation | RevisedPreference | Preference | DecisionTrace | MergeRecord | SourceVersion | Tombstone
+selfgraph.Tombstone: class(BaseModel)
+  .cause: Literal['delete', 'prune', 'dedupe']
+  .deleted_at: datetime
+  .from_entity: str | None = None
+  .id: str
+  .kind: Literal['entity', 'relation']
+  .to_entity: str | None = None
+  .type: str
+selfgraph.TransientError: class(StoreError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.UnmergeResult: class(BaseModel)
+  .decisions: list[DecisionTrace] = factory
+  .entity: Entity
+  .merge: MergeRecord
+  .preferences: list[Preference] = factory
+  .relations: list[Relation] = factory
+  .survivor: Entity | None = None
+selfgraph.UnsupportedSentence: class(BaseModel)
+  .cited: list[int]
+  .closest: int | None = None
+  .missing: list[str]
+  .sentence: str
+selfgraph.UnusedFunction: class(BaseModel)
+  .entity: Entity
+  .unresolved_calls: int = 0
+selfgraph.UnusedResult: class(BaseModel)
+  .truncated: bool = False
+  .unused: list[UnusedFunction] = factory
+selfgraph.ValidationError: class(SelfGraphError)
+  .__init__(self, message: str = '', *, code: ErrorCode | None = None, field: str | None = None, violations: list[SchemaViolation] | None = None) -> None
+  .agent_guide: property
+  .docs: property
+  .hint: property
+  .retryable: property
+  .to_dict(self) -> dict[str, Any]
+selfgraph.Verdict: class(BaseModel)
+  .retired: list[int] = factory
+selfgraph.__version__: str
+selfgraph.build_embedder(model: EmbedderArg) -> Embedder
+selfgraph.build_llm_client(config: LLMConfig | str) -> LLMClient
+selfgraph.build_provider(llm: LLMConfig | LLMClient, embedder: Embedder, reranker: Reranker) -> Provider
+selfgraph.check_citations(answer: str, evidence: CitationEvidence) -> CitationReport
+selfgraph.decision_id(actor_entity: str | None, title: str) -> str
+selfgraph.entity_id(type: str, name: str) -> str
+selfgraph.migrate(source: GraphStore, target: GraphStore) -> list[dict[str, Any]]
+selfgraph.neighbors_dot(result: NeighborsResult | PathResult) -> str
+selfgraph.neighbors_mermaid(result: NeighborsResult | PathResult) -> str
+selfgraph.normalize_rel_type(type: str) -> str
+selfgraph.preference_id(subject_entity: str, stance: str, key: str, value_entity: str) -> str
+selfgraph.profile_id(subject_entity: str) -> str
+selfgraph.relation_id(from_entity: str, type: str, to_entity: str) -> str
+selfgraph.code.Code: class()
+  .__init__(self, client: SelfGraph) -> None
+  .change_impact(self, changes: str | Mapping[str, Sequence[Sequence[int]]], *, direction: Literal['in', 'out'] = 'in', types: list[str] | None = None, max_depth: int | None = None, limit: int = 500, as_of: date | str | None = None, known_at: date | str | None = None, at_commit: str | None = None, tests: bool = False) -> ChangeImpactResult
+  .commits(self, roots: str | PathLike[str] | Sequence[str | PathLike[str]] = '.', *, revisions: str = 'HEAD', limit: int = 100, pull_request: Mapping[str, Any] | None = None) -> SyncResult
+  .endpoints(self, entity_id: str, *, limit: int = 500) -> EndpointsResult
+  .impact(self, entity_id: str, *, direction: Literal['in', 'out'] = 'in', types: list[str] | None = None, max_depth: int | None = None, limit: int = 500, as_of: date | str | None = None, known_at: date | str | None = None, at_commit: str | None = None, tests: bool = False) -> ImpactResult
+  .index(self, roots: str | PathLike[str] | Sequence[str | PathLike[str]], *, languages: Sequence[str] | None = None, ignore: Sequence[str] | None = None, limits: CodeLimits | Mapping[str, Any] | None = None, remove_missing: bool = True, ref: str | None = None, scip: Sequence[str | PathLike[str]] | None = None) -> CodeIndexResult
+  .unused(self, *, limit: int = 500, skip_handlers: bool = False, skip_tests: bool = False, skip_exported: bool = False) -> UnusedResult
+selfgraph.insert.Insert: class()
+  .__init__(self, client: SelfGraph) -> None
+  .extract(self, text: str, *, source_id: str | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, redact: bool | Sequence[str] | None = None) -> Extraction
+  .facts(self, facts: Extraction | Mapping[str, Any], *, source_id: str | None = None, event_time: date | str | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, placeholders: bool = False, redact: bool | Sequence[str] | None = None, replace_source: bool = False, progress: Callable[[int, int], object] | None = None) -> InsertResult
+  .sync(self, sources: Mapping[str, str | None], *, remove_missing: bool = False, folder: str | None = None, path: str | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, force: bool = False, redact: bool | Sequence[str] | None = None, dry_run: bool = False, event_time: Mapping[str, date | str] | None = None, metadata: Mapping[str, dict[str, JsonValue]] | None = None) -> SyncResult
+  .text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
+  .upsert_facts(self, facts: Extraction | Mapping[str, Any], *, source_id: str | None = None, event_time: date | str | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, placeholders: bool = False, redact: bool | Sequence[str] | None = None, replace_source: bool = False, progress: Callable[[int, int], object] | None = None) -> InsertResult
+  .upsert_text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
+selfgraph.mcp.server.TOOLS: list
+selfgraph.mcp.server.build_server(name: str = 'selfgraph')
+selfgraph.mcp.server.close() -> None
+selfgraph.mcp.server.configure(settings: GraphSettings | None = None) -> None
+selfgraph.mcp.server.run_http(settings: GraphSettings | None = None, *, host: str = '127.0.0.1', port: int | str = 8765, token: str | None = None, token_file: str | None = None, allowed_hosts: list[str] | None = None, access_log: bool = False, maintenance_every: str | None = None, maintenance_prune: str | None = None, level: str | None = None) -> None
+selfgraph.mcp.server.run_stdio(settings: GraphSettings | None = None, *, maintenance_every: str | None = None, maintenance_prune: str | None = None, level: str | None = None) -> None
+selfgraph.resources.Decisions: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .correct(self, id: str, *, event_time: date | str) -> DecisionTrace
+  .create(self, title: str, *, steps: Iterable[str] = (), id: str | None = None, actor_entity: str | None = None, summary: str | None = None, rationale: str | None = None, outcome_entity: str | None = None, alternative_entities: Iterable[str] = (), status: Literal['active', 'completed', 'reversed'] = 'completed', event_time: date | str | None = None) -> DecisionTrace
+  .delete(self, id: str) -> DeleteResult
+  .get(self, id: str, *, as_of: date | str | None = None, known_at: date | str | None = None) -> DecisionTrace | None
+  .iterate(self, *, actor_entity: str | None = None, status: Literal['active', 'completed', 'reversed'] | None = None, limit: int = 50) -> AsyncIterator[DecisionTrace]
+  .list(self, *, actor_entity: str | None = None, status: Literal['active', 'completed', 'reversed'] | None = None, cursor: str | None = None, limit: int = 50) -> Page[DecisionTrace]
+  .update(self, id: str, *, clear: Iterable[Literal['actor_entity', 'summary', 'rationale', 'outcome_entity', 'alternative_entities', 'steps', 'event_time']] = (), **fields: Unpack[_DecisionUpdate]) -> DecisionTrace
+selfgraph.resources.Entities: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .count(self, *, type: str | None = None) -> int
+  .create(self, name: str, type: str, *, id: str | None = None, aliases: list[str] | None = None, external_ids: dict[str, str] | None = None, properties: dict[str, JsonValue] | None = None) -> Entity
+  .delete(self, id: str) -> DeleteResult
+  .delete_many(self, ids: list[str]) -> DeleteResult
+  .evidence(self, id: str, *, cursor: str | None = None, limit: int = 50) -> Page[EvidenceRecord]
+  .find(self, name: str | None = None, *, external_id: dict[str, str] | None = None, type: str | None = None, fuzzy: bool = False, limit: int = 10) -> list[EntityMatch]
+  .get(self, id: str, *, as_of: date | str | None = None, known_at: date | str | None = None) -> Entity | None
+  .get_many(self, ids: list[str]) -> list[Entity | None]
+  .iterate(self, *, type: str | None = None, name: str | None = None, limit: int = 50, placeholder: bool | None = None) -> AsyncIterator[Entity]
+  .list(self, *, type: str | None = None, name: str | None = None, cursor: str | None = None, limit: int = 50, placeholder: bool | None = None) -> Page[Entity]
+  .merge(self, survivor_id: str, absorbed_id: str, *, dry_run: bool = False, note: str | None = None, actor: str | None = None) -> InsertResult
+  .merges(self, id: str, *, cursor: str | None = None, limit: int = 50) -> Page[MergeRecord]
+  .retype(self, id: str, type: str, *, dry_run: bool = False) -> RetypeResult
+  .unmerge(self, merge_id: str) -> UnmergeResult
+  .update(self, id: str, **fields: Unpack[_EntityUpdate]) -> Entity
+  .update_many(self, updates: list[Mapping[str, Any]]) -> list[Entity]
+selfgraph.resources.Maintenance: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .decay(self, *, half_life_days: float = 30, now: date | str | None = None, dry_run: bool = True) -> DecayResult
+  .dedupe_relations(self, *, dry_run: bool = True) -> DedupeResult
+  .duplicate_entities(self, *, type: str | None = None, threshold: float = 0.92, limit: int = 100, max_comparisons: int | None = None) -> list[DuplicateEntityGroup]
+  .migrate_attributes(self, type: str, action: Literal['rename', 'drop', 'default'], *, from_key: str | None = None, to_key: str | None = None, key: str | None = None, value: object = None, dry_run: bool = True) -> MigrateAttributesResult
+  .prune(self, *, min_relevance: float | None = None, older_than: date | str | None = None, types: list[str] | None = None, relation_types: list[str] | None = None, orphaned: bool = False, retired_before: date | str | None = None, include_certified: bool = False, max_delete: int | None = None, dry_run: bool = True) -> PruneResult
+  .rename_type(self, old: str, new: str, *, kind: Literal['entity', 'relation'] = 'entity', dry_run: bool = True) -> RenameTypeResult
+selfgraph.resources.Preferences: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .correct(self, id: str, *, event_time: date | str, revision: int | None = None) -> CorrectedPreference
+  .create(self, subject_entity: str, key: str, value_entity: str, *, id: str | None = None, stance: Literal['preference', 'disinterest'] = 'preference', about_entity: str | None = None, strength: float | None = None, properties: Mapping[str, JsonValue] | None = None, event_time: date | str | None = None) -> Preference
+  .delete(self, id: str) -> DeleteResult
+  .get(self, id: str, *, as_of: date | str | None = None, known_at: date | str | None = None) -> Preference | None
+  .iterate(self, subject_entity: str | None = None, *, key: str | None = None, stance: Literal['preference', 'disinterest'] | None = None, limit: int = 50) -> AsyncIterator[Preference]
+  .list(self, subject_entity: str | None = None, *, key: str | None = None, stance: Literal['preference', 'disinterest'] | None = None, cursor: str | None = None, limit: int = 50) -> Page[Preference]
+  .update(self, id: str, *, strength: float | None = None, properties: Mapping[str, JsonValue] | None = None, remove_properties: Iterable[str] = (), event_time: date | str | None = None, clear: Iterable[str] = (), **extra: object) -> Preference
+  .versions(self, id: str, *, newest_first: bool = True) -> list[Preference]
+selfgraph.resources.Relations: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .certify(self, id: str, *, by: str, note: str | None = None) -> Relation
+  .correct(self, id: str, *, event_time: date | str, revision: int | None = None) -> CorrectedRelation
+  .count(self, *, type: str | None = None) -> int
+  .create(self, from_entity: str, type: str, to_entity: str, *, id: str | None = None, properties: Mapping[str, JsonValue] | None = None, event_time: date | str | None = None, evidence: Iterable[EvidenceInput] = (), contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, placeholders: bool = False) -> Relation
+  .delete(self, id: str) -> DeleteResult
+  .delete_many(self, ids: list[str]) -> DeleteResult
+  .end(self, id: str, *, at: date | str | None = None, evidence: Iterable[EvidenceInput] | None = None) -> Relation
+  .evidence(self, id: str, *, cursor: str | None = None, limit: int = 50) -> Page[EvidenceRecord]
+  .get(self, id: str, *, as_of: date | str | None = None, known_at: date | str | None = None) -> Relation | None
+  .iterate(self, *, from_entity: str | None = None, type: str | None = None, to_entity: str | None = None, limit: int = 50, certified: bool | None = None, include_invalidated: bool = False, as_of: date | str | None = None, known_at: date | str | None = None) -> AsyncIterator[Relation]
+  .list(self, *, from_entity: str | None = None, type: str | None = None, to_entity: str | None = None, cursor: str | None = None, limit: int = 50, certified: bool | None = None, include_invalidated: bool = False, as_of: date | str | None = None, known_at: date | str | None = None, valid_from: date | str | None = None, valid_to: date | str | None = None, valid_mode: Literal['overlaps', 'starts'] = 'overlaps') -> Page[Relation]
+  .uncertify(self, id: str) -> Relation
+  .update(self, id: str, *, set_properties: Mapping[str, JsonValue] | None = None, remove_properties: Iterable[str] = (), clear: Iterable[str] = (), event_time: date | str | None = None, evidence: Iterable[EvidenceInput] | None = None, **extra: object) -> Relation
+  .update_many(self, updates: list[Mapping[str, Any]]) -> list[Relation]
+  .versions(self, id: str, *, newest_first: bool = True) -> list[Relation]
+selfgraph.resources.Sources: class(Resource)
+  .__init__(self, client: SelfGraph) -> None
+  .check_quotes(self, source_id: str, text: str, *, redact: bool | Sequence[str] | None = None) -> QuoteCheck
+  .erase(self, source_id: str, *, dry_run: bool = False) -> SourceEraseResult
+  .get(self, source_id: str) -> SourceInfo | None
+  .list(self, *, cursor: str | None = None, limit: int = 50) -> Page[SourceInfo]
+  .retire(self, source_id: str, *, at: date | str | None = None) -> SourceRetireResult
+selfgraph.testing.FakeLLM: class()
+  .__init__(self, replies: Mapping[str, Any] | None = None) -> None
+  .generate(self, *, system: str, user: str, output: type[T]) -> T
+selfgraph.testing.StoreFactory = Callable[[], GraphStore | Awaitable[GraphStore]]
+selfgraph.testing.WALL_CLOCK_FIELDS: frozenset
+selfgraph.testing.reset_clock() -> None
+selfgraph.testing.scrub_times(value: Any) -> JsonValue
+selfgraph.testing.store_contract(factory: Callable[[], GraphStore | Awaitable[GraphStore]]) -> dict[str, Callable[[], None]]

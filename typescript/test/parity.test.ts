@@ -31,7 +31,7 @@ import { contextPayload } from "../src/internal/payload.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, utf8 } from "../src/internal/py.js";
 import { epochMicros, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
 import { lint, relevanceScore } from "../src/maintenance.js";
-import { isBlockedQuery } from "../src/mcp.js";
+import { queryRefusal } from "../src/mcp.js";
 import { type DecisionTrace, type Entity, EntityInput, type Preference, type Relation } from "../src/models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "../src/neo4jSchema.js";
 import { Contradictions, versionAsOf } from "../src/ops.js";
@@ -349,7 +349,7 @@ describe("MCP run_cypher write guard matches Python", () => {
   it("blocks and allows the same queries", () => {
     const cases = { ...(fx.cypher_blocked as Record<string, boolean>), ...(fx.cypher_fuzz as Record<string, boolean>) };
     expect(Object.keys(cases).length).toBeGreaterThan(1000);
-    const mismatches = Object.entries(cases).filter(([q, blocked]) => isBlockedQuery(q) !== blocked);
+    const mismatches = Object.entries(cases).filter(([q, blocked]) => (queryRefusal(q) !== null) !== blocked);
     expect(mismatches).toEqual([]);
   });
 

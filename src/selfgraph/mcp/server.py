@@ -15,7 +15,7 @@ import secrets
 import signal
 import socket
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -29,7 +29,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic_core import PydanticCustomError, core_schema
 
 from .._context import ContextFormat
-from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits, lexical_problem
+from .._cypher_guard import _BLANK, CYPHER_MAX_ROWS, blank_lexical_tokens, check_cypher_limits, lexical_problem
 from .._diagram import neighbors_mermaid, subgraph_mermaid
 from .._diff import timeline_view
 from .._human import log_level, write_stderr
@@ -41,7 +41,16 @@ from ..errors import SelfGraphError, ValidationError, install_command, internal_
 from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
 from ..llm.base import summarize_error
-from ..models import ContextEvidence, Stance, Status, check_options, did_you_mean, suggest_key, validation_error
+from ..models import (
+    ContextEvidence,
+    ContextKind,
+    Stance,
+    Status,
+    check_options,
+    did_you_mean,
+    suggest_key,
+    validation_error,
+)
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from ..resources.maintenance import check_prune
@@ -97,13 +106,35 @@ _log = logging.getLogger("selfgraph.mcp")
 __all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS"]
 
 
-class _Evidence(list[ContextEvidence]):
+_HeldRecord = tuple[ContextKind, str, str]
+
+
+class _Evidence(list[_HeldRecord]):
     def __init__(self) -> None:
-        """A session's numbered evidence, the graph it last switched to, and the lock that runs its numbered retrieves
-        one at a time."""
+        """A session's numbered evidence as (kind, id, text) in number order, the one copy kept of each record, the
+        graph it last switched to, and the lock that runs its numbered retrieves one at a time."""
         super().__init__()
+        self.kept: dict[_HeldRecord, _HeldRecord] = {}
         self.lock = asyncio.Lock()
         self.graph: SelfGraph | None = None
+
+    def hold(self, evidence: Iterable[ContextEvidence]) -> None:
+        """Hold a numbered retrieve's records in number order, sharing one copy of a record already held.
+
+        @param evidence (Iterable[ContextEvidence]): the records, numbered on from the last one held.
+        @return (None): nothing.
+        """
+        for r in evidence:
+            record = (r.kind, r.id, r.text)
+            self.append(self.kept.setdefault(record, record))
+
+    def clear(self) -> None:
+        """Drop every record, so the next number is 1.
+
+        @return (None): nothing.
+        """
+        super().clear()
+        self.kept.clear()
 
 
 @dataclass
@@ -136,6 +167,11 @@ _WORD_OR_NUMBER = re.compile(
 )
 _READ_OPENERS = re.compile(r"(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)\b", re.IGNORECASE)
 _LEADING_BLANK = re.compile(r"^[\s\x00]+")
+_FIRST_WORD = re.compile(r"\w{1,40}")
+_WRITE_ADVICE = {
+    "run_cypher": "use the typed tools or insert_facts for writes",
+    "query": "to write, run it without --read-only (or SELFGRAPH_READ_ONLY)",
+}
 _MIN_TOKEN = 16
 _CLOSE_GRACE = 5.0
 
@@ -149,23 +185,42 @@ def _mask_cypher_names(query: str) -> str:
     return _PROP_OR_LABEL.sub(" ", _MAP_KEY.sub(r"\1\2", query))
 
 
-def _is_blocked_query(query: str) -> bool:
-    """Reject ambiguous tokens, Unicode escapes, non-read openers, and executable write keywords in raw MCP Cypher.
+def _query_refusal(query: str, surface: str = "run_cypher") -> str | None:
+    """Name the ambiguous token, Unicode escape, write keyword, or non-read opener that raw Cypher is refused for.
 
     @param query (str): the raw Cypher statement.
-    @return (bool): True when the query must be rejected as not read-only.
+    @param surface (str): what refuses it, run_cypher or query, for the message.
+    @return (str | None): the error message, or None when the query only reads.
     """
-    if _UNICODE_ESCAPE.search(query) or lexical_problem(query):
-        return True
+    if problem := lexical_problem(query):
+        return f"{surface} is read-only and {problem}"
+    refused = f"{surface} is read-only and refused"
+    if _UNICODE_ESCAPE.search(query):
+        return f"{refused} a \\u escape; pass text that holds one as a parameter."
     stripped = _PARAM.sub(_BLANK, blank_lexical_tokens(query))
+    if "\\" in stripped:
+        return f"{refused} a backslash outside a string; remove it or backtick-quote the name that holds it."
     words = _WORD_OR_NUMBER.sub(lambda token: _BLANK if token[1] else token[0], stripped)
-    if "\\" in stripped or _WRITE_CLAUSE.search(_mask_cypher_names(words)):
-        return True
-    heads = (_LEADING_BLANK.sub("", statement) for statement in _mask_cypher_names(stripped).split(";"))
-    return any(head and _READ_OPENERS.match(head) is None for head in heads)
+    if clause := _WRITE_CLAUSE.search(_mask_cypher_names(words)):
+        return (
+            f"{refused} {clause[1].upper()}; {_WRITE_ADVICE[surface]}, and backtick-quote a "
+            "name that is only an alias. https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md lists "
+            "every blocked keyword."
+        )
+    for statement in _mask_cypher_names(stripped).split(";"):
+        head = _LEADING_BLANK.sub("", statement)
+        if head and _READ_OPENERS.match(head) is None:
+            word = _FIRST_WORD.match(head)
+            opener = f"that begins with {word[0]}" if word else "with no opening clause"
+            return (
+                f"{refused} a statement {opener}; begin with MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN, EXPLAIN, "
+                "or PROFILE."
+            )
+    return None
 
 
 _VERBATIM_FIELDS = {"run_cypher": ("rows",)}
+_BEYOND_CORE = {"insert_facts": "Prefer this over the create_* tools for bulk writes and for anything you may retry."}
 
 
 def compact(value: object, keep: tuple[str, ...] = ()) -> object:
@@ -279,6 +334,8 @@ def _tool(fn: Callable[..., Awaitable[Any]], hinted: set[str], tools: str) -> Ca
         hinted_result = _with_warning_hints(result, hinted, tools) if isinstance(result, dict) else result
         return _json_result(hinted_result, wrap=wrap, keep=_VERBATIM_FIELDS.get(fn.__name__, ()))
 
+    if tools != "core" and fn.__name__ in _BEYOND_CORE:
+        wrapper.__doc__ = f"{fn.__doc__}    {_BEYOND_CORE[fn.__name__]}\n"
     return wrapper
 
 
@@ -324,6 +381,7 @@ def _safe_integer(value: object) -> int | float:
 
 PositiveInteger = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER), BeforeValidator(_safe_integer)]
 NonNegativeInteger = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER), BeforeValidator(_safe_integer)]
+RowLimit = Annotated[int, Field(ge=1, le=CYPHER_MAX_ROWS), BeforeValidator(_safe_integer)]
 PageLimit = Annotated[int, Field(ge=1, le=MAX_PAGE_LIMIT), BeforeValidator(_safe_integer)]
 Hops = Annotated[int, Field(ge=1, le=MAX_DEPTH), BeforeValidator(_safe_integer)]
 Fraction = Annotated[float, Field(ge=0, le=1), BeforeValidator(_json_number)]
@@ -353,14 +411,14 @@ _PROPS = _described("object", "JSON properties.")
 _WHEN = _described("string", "When it became true, ISO 8601.")
 FACTS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "description": "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in "
-    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+    "description": "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, which resolves as an "
+    "entity of that type and name in these facts would.",
     "properties": {
         "entities": _items(
             "Entities.",
             ["name"],
-            id=_described("string", "Entity id 'type:name'; omit to derive it from type and name."),
-            type=_described("string", "Entity type, such as Person; may be left out when id is given."),
+            id=_described("string", "'type:name'; omit to derive it from type and name."),
+            type=_described("string", "Such as Person; optional when id is given."),
             name=_described("string", "Entity name."),
             aliases=_described("array", "Other names of the entity.", items=_TEXT),
             external_ids=_described("object", "Ids in other systems, by system.", additionalProperties=_TEXT),
@@ -369,7 +427,7 @@ FACTS_SCHEMA: dict[str, Any] = {
         "relations": _items(
             "Relations between entities.",
             ["from_entity", "type", "to_entity"],
-            id=_described("string", "Relation id; omit to derive it."),
+            id=_described("string", "Omit to derive it."),
             from_entity=_ref("Source entity."),
             type=_described("string", "Relation type, such as WORKS_AT."),
             to_entity=_ref("Target entity."),
@@ -397,9 +455,9 @@ FACTS_SCHEMA: dict[str, Any] = {
         "preferences": _items(
             "Preferences an entity holds.",
             ["subject_entity", "key", "value_entity"],
-            id=_described("string", "Preference id; omit to derive it."),
+            id=_described("string", "Omit to derive it."),
             subject_entity=_ref("Who holds the preference."),
-            stance=_described("string", "preference or disinterest.", enum=list(get_args(Stance))),
+            stance=_described("string", "Default preference.", enum=list(get_args(Stance))),
             key=_described("string", "What the preference is about, such as employer."),
             value_entity=_ref("The preferred entity."),
             about_entity=_ref("The entity the preference is about."),
@@ -410,7 +468,7 @@ FACTS_SCHEMA: dict[str, Any] = {
         "decisions": _items(
             "Decision traces.",
             ["title"],
-            id=_described("string", "Decision id; omit to derive it."),
+            id=_described("string", "Omit to derive it."),
             title=_described("string", "Decision title."),
             steps=_described("array", "Ids of the relations the decision followed.", items=_TEXT),
             actor_entity=_ref("Who decided."),
@@ -418,7 +476,7 @@ FACTS_SCHEMA: dict[str, Any] = {
             rationale=_described("string", "Why."),
             outcome_entity=_ref("The chosen entity."),
             alternative_entities=_described("array", "Entities not chosen.", items=_ref("An alternative.")),
-            status=_described("string", "active, completed or reversed.", enum=list(get_args(Status))),
+            status=_described("string", "State of the decision.", enum=list(get_args(Status))),
             event_time=_WHEN,
         ),
         "exported_at": _described(
@@ -855,33 +913,22 @@ async def insert_text(
     restate: StrictBool = True,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
-    """Extract and upsert facts from text. Uses the
-    configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
-    because the built-in LLM-free extractor is coarse. The text is always stored as a source for passages and
-    citations; without source_id its id is text:<digest of the text>, so the same text maps to one source. With
-    facts, nothing is extracted, evidence without a source_id cites this source, and instructions and prompts must
-    be left out. event_time (ISO 8601 or relative such as 7d) is
-    the default valid time for what is extracted; metadata is stored on the source.
+    """Extract facts from text and upsert them, and store the text as a source for passages and citations. With no LLM
+    configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free
+    extractor is coarse. With facts, nothing is extracted, evidence without a source_id cites this source, and
+    instructions and prompts must be left out.
 
-    Ids are derived from content, so a fact extracted again is not stored twice, and text a source already holds,
-    with the same event_time and metadata and extracted with the same settings, is not extracted or written again
-    unless force is set. It is not idempotent: a new extraction, with force or changed settings, can return other
-    facts. resolver (exact, default,
-    fuzzy, or llm) overrides the server's entity resolution for this call. contradiction (off, warn, supersede, llm)
-    overrides how a relation that breaks a schema max_count is handled. schema (a SelfGraph schema object) and
-    schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
-    cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
-    certifications. In the core profile, contradiction cannot be supersede or llm above the server's, and schema cannot
-    set a max_count while the mode in effect retires relations. instructions and prompts override the extraction
-    instructions and prompt templates for this call.
-    replace_source (needs source_id and the write tool profile) treats the text as the new content of that source:
-    relations only its older versions stated are retired, and source_diff lists the kept, added, and retired relation
-    ids. restate false, with replace_source and facts, finishes a version written over several calls with the same
-    text: only what older versions stated is retired. chunking markdown splits the stored text on headings and keeps
-    each chunk's section, which retrieve shows above its passages.
-    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
-    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    Ids are derived from content, and text a source already holds, with the same event_time, metadata, and extraction
+    settings, is not extracted or written again unless force is set, so retry a write that failed partway as it was, but
+    correct a refused input (retryable: false) first. It is not idempotent: a new extraction can return other facts.
+    replace_source (needs source_id and the write tool profile) treats the text as the new content of that source and
+    retires the relations only its older versions stated. restate false, with replace_source and facts, finishes a
+    version written over several calls with the same text.
+    Below the admin profile, schema_mode cannot be looser than the server's, schema cannot replace the server's, and
+    relations cannot list certifications; in core, contradiction also cannot be supersede or llm above the server's, nor
+    schema set a max_count while the mode in effect retires relations.
+    The reply lists the first 50 ids of each kind, counts every list in counts, and sets truncated when a list was cut;
+    full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction, replace_source)
     g = await _graph_handle()
@@ -921,31 +968,20 @@ async def insert_facts(
     replace_source: StrictBool = False,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
-    """Idempotently upsert ready facts.
-
-    Every write is an idempotent upsert keyed by deterministic id, so re-sending the
-    same facts never duplicates data. Entity ids are 'type:name' (e.g. 'person:jane');
-    omit an id to have it derived. Prefer this over the create_* tools for bulk writes
-    and for anything you may retry. References are validated before any write; the batch
-    is atomic on transactional backends (SQLite, Neo4j, Memgraph), while auto-commit backends
-    (HydraDB, Kuzu, LadybugDB, FalkorDB) apply writes incrementally, so a mid-batch failure can
-    leave earlier writes in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601 or relative such
-    as 7d) is the default valid time for relations, preferences, and decisions that carry none of their own. resolver
-    (exact, default, fuzzy, or llm) overrides the server's entity resolution for this call; each merge is in the
-    result's merges. contradiction (off, warn, supersede, llm) overrides how a relation that breaks a schema max_count
-    is handled: warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object)
-    and schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
-    cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
-    certifications. In the core profile, contradiction cannot be supersede or llm above the server's, and schema cannot
-    set a max_count while the mode in effect retires relations. placeholders stores a placeholder entity for a
-    reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
-    placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
-    cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
-    replace_source (needs source_id and the write tool profile) treats the facts as the new content of that source:
-    relations only its earlier inserts stated are retired, and source_diff lists the kept, added, and retired ids.
-    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
-    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    """Idempotently upsert ready facts: entities, relations, preferences, and decisions. Entity ids are 'type:name'
+    (e.g. 'person:jane'); omit an id to have it derived. References are validated before any write, and re-sending the
+    same facts never duplicates data, so retry a write that failed partway as it was, but correct a refused input
+    (retryable: false) first. The batch is atomic on transactional backends (SQLite, Neo4j, Memgraph). placeholders
+    stores a placeholder entity for a reference that is neither in the facts nor in the graph, instead of failing.
+    Evidence without a source_id cites source_id. To keep the source text for passages and citations, pass it with these
+    facts to insert_text.
+    replace_source (needs source_id and the write tool profile) retires the relations only that source's earlier
+    inserts stated.
+    Below the admin profile, schema_mode cannot be looser than the server's, schema cannot replace the server's, and
+    relations cannot list certifications; in core, contradiction also cannot be supersede or llm above the server's, nor
+    schema set a max_count while the mode in effect retires relations.
+    The reply lists the first 50 ids of each kind, counts every list in counts, and sets truncated when a list was cut;
+    full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction, replace_source)
     at = parse_time(event_time, "event_time")
@@ -1623,8 +1659,9 @@ async def forget_source(
     source_id: str, mode: Literal["retire", "erase"], dry_run: StrictBool = False
 ) -> dict[str, Any]:
     """Take back what one source said. retire: the facts only it states stop counting from now and history is kept,
-    so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts no other
-    source backs, for good. dry_run (erase only) lists what the erase would delete and writes nothing."""
+    so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts only it
+    wrote, for good. A fact also written without a source_id stays current either way. dry_run (erase only)
+    lists what the erase would delete and writes nothing."""
     g = await _graph_handle()
     if mode == "erase":
         return to_jsonable(await g.sources.erase(source_id, dry_run=dry_run))
@@ -1633,39 +1670,33 @@ async def forget_source(
     return to_jsonable(await g.sources.retire(source_id))
 
 
-async def run_cypher(query: str, params: dict | None = None) -> dict[str, Any]:
+async def run_cypher(query: str, params: dict | None = None, limit: RowLimit = DEFAULT_PAGE_LIMIT) -> dict[str, Any]:
     """Run a read Cypher statement and return its rows; a keyword scan rejects writes but is a guard, not a sandbox.
     Not scoped to the namespace: it sees every namespace on the server, so filter on the ns property yourself.
     When no rows come back, warnings name labels and relationship types the namespace never stored and name
-    literals that differ from a stored entity name only by case or spacing."""
+    literals that differ from a stored entity name only by case or spacing.
+    Returns the first limit rows; truncated is true when more came back."""
     if not isinstance(query, str):
         raise ValidationError(f"query must be a string, got {type_name(query)}")
     check_cypher_limits(query)
     require_read(query, "run_cypher")
     bound = bind_params(query, params)
     g = await _graph_handle()
-    return to_jsonable(await checked_cypher(g, query, bound))
+    result = await checked_cypher(g, query, bound)
+    truncated = len(result.rows) > limit
+    result.rows = result.rows[:limit]
+    return {**to_jsonable(result), "truncated": truncated}
 
 
 def require_read(query: str, surface: str) -> None:
     """Reject a Cypher statement that is not a single read, as run_cypher and query --read-only do.
 
     @param query (str): the raw Cypher statement.
-    @param surface (str): what refuses it, such as run_cypher, for the message.
+    @param surface (str): what refuses it, run_cypher or query, for the message.
     @return (None): nothing; raises ValidationError with code read_only_query.
     """
-    if _is_blocked_query(query):
-        raise ValidationError(
-            lexical_problem(query)
-            or f"{surface} is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, "
-            "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O "
-            "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, "
-            "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and "
-            "transaction or admin commands such as BEGIN, COMMIT, TERMINATE, SHOW), even as a bare alias or variable "
-            "name (backtick-quote it), and no unicode escape (pass such text as a parameter). Use the typed "
-            "resources or insert for writes.",
-            code="read_only_query",
-        )
+    if refusal := _query_refusal(query, surface):
+        raise ValidationError(refusal, code="read_only_query")
 
 
 async def retrieve(
@@ -1755,7 +1786,7 @@ async def retrieve(
             source_ids=source_ids,
         )
         if held.graph is None or held.graph is g:
-            held.extend(result.evidence or ())
+            held.hold(result.evidence or ())
     if _pinned_namespace(_state.settings or settings_from_env()):
         result.similar = []
     data = to_jsonable(result)
@@ -1776,7 +1807,11 @@ async def check_citations(answer: str) -> dict[str, Any]:
     held = _session_evidence.get(_state.evidence)
     if not held:
         raise ValidationError("no numbered retrieve in this session; call retrieve with numbered true first")
-    return to_jsonable(_check_citations(answer, held))
+    return to_jsonable(
+        _check_citations(
+            answer, [{"n": n, "kind": kind, "id": id, "text": text} for n, (kind, id, text) in enumerate(held, 1)]
+        )
+    )
 
 
 async def search(
@@ -2043,7 +2078,7 @@ def _upsert_alias(original, name):
     """Alias a tool. @param original (Callable): tool. @param name (str): name. @return (Callable): alias."""
     alias = FunctionType(original.__code__, original.__globals__, name, original.__defaults__)
     alias.__annotations__ = original.__annotations__
-    alias.__doc__ = original.__doc__
+    alias.__doc__ = f"Alias of {original.__name__}: the same upsert, arguments, and result."
     return alias
 
 
@@ -2188,6 +2223,8 @@ _NAMESPACE_ESCAPES = frozenset({"use_namespace", "run_cypher"})
 _DESTRUCTIVE = frozenset(
     {
         "forget_source",
+        "merge_entities",
+        "retype_entity",
         "maintenance_prune",
         "maintenance_dedupe_relations",
         "maintenance_rename_type",

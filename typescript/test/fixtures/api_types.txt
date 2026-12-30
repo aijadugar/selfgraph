@@ -1,0 +1,1423 @@
+type src/index.ts AmbiguousEntity
+  .id: string
+  .name: string
+  .type: string
+type src/index.ts AnswerabilityReport
+  .question: string
+  .verdict: "answerable" | "partial" | "not_answerable" | "uncertain"
+  .terms: TermCoverage[]
+  .missing: string[]
+  .connected: boolean
+  .hops: number | null
+  .hub_only: string[][]
+  .matched_values: MatchedValue[]
+  .missing_information: MissingInformation[]
+  .ambiguities: TermAmbiguity[]
+  .note: string | null
+  .truncated?: boolean | undefined
+type src/index.ts Certification
+  .by: string
+  .at: Date
+  .until: Date | null
+  .note: string | null
+type src/index.ts CertifyOptions
+  .by: string
+  .note?: string | null | undefined
+type src/index.ts ChangeImpactResult
+  .changed: Entity[]
+  .reached: ImpactedEntity[]
+  .deleted: string[]
+  .notices: CodeNotice[]
+  .truncated: boolean
+type src/index.ts CheckAnswerableOptions
+  .terms?: readonly string[] | null | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .depth?: number | undefined
+type src/index.ts Chunk
+  .index: number
+  .text: string
+  .start_offset: number
+  .end_offset: number
+  .section?: string | undefined
+type src/index.ts CitationReport
+  .ok: boolean
+  .unknown: number[]
+  .uncited: string[]
+  .unsupported: UnsupportedSentence[]
+type src/index.ts CodeCommitsOptions
+  .revisions?: string | undefined
+  .limit?: number | undefined
+  .pull_request?: Readonly<Record<string, unknown>> | null | undefined
+type src/index.ts CodeEndpointsOptions
+  .limit?: number | undefined
+type src/index.ts CodeFile
+  .path: string
+  .status: SyncStatus
+  .language: string | null
+  .source_version: string | null
+  .entities: number
+  .relations: number
+  .source_diff: SourceDiff | null
+type src/index.ts CodeImpactOptions
+  .direction?: "out" | "in" | null | undefined
+  .types?: readonly string[] | null | undefined
+  .max_depth?: number | null | undefined
+  .limit?: number | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .at_commit?: string | null | undefined
+  .tests?: boolean | undefined
+type src/index.ts CodeIndexOptions
+  .ref?: string | null | undefined
+  .languages?: readonly string[] | null | undefined
+  .ignore?: readonly string[] | null | undefined
+  .limits?: Given<CodeLimits> | null | undefined
+  .remove_missing?: boolean | undefined
+  .scip?: readonly string[] | null | undefined
+type src/index.ts CodeIndexResult
+  .roots: string[]
+  .files: CodeFile[]
+  .skipped: CodeSkip[]
+  .notices: CodeNotice[]
+  .ignored: number
+  .warnings: InsertWarning[]
+  .totals: CodeTotals
+type src/index.ts CodeLimits
+  .files: number
+  .file_bytes: number
+  .total_bytes: number
+  .entries: number
+  .entities: number
+  .relations: number
+type src/index.ts CodeNotice
+  .path: string
+  .line: number | null
+  .code: string
+  .message: string
+type src/index.ts CodeSkip
+  .path: string
+  .reason: string
+  .message: string
+type src/index.ts CodeTotals
+  .files: Record<string, number>
+  .skipped: number
+  .skipped_by_reason: Record<string, number>
+  .calls: Record<string, number>
+  .entities: number
+  .relations: number
+  .retired: number
+type src/index.ts CodeUnusedOptions
+  .limit?: number | undefined
+  .skip_handlers?: boolean | undefined
+  .skip_tests?: boolean | undefined
+  .skip_exported?: boolean | undefined
+type src/index.ts ContextData
+  .subgraph: Subgraph
+  .records: ContextRecord[]
+type src/index.ts ContextEvidence
+  .n: number
+  .kind: "preference" | "relation" | "entity" | "passage" | "decision"
+  .id: string
+  .text: string
+  .labels?: ContextLabel[] | undefined
+  .source_id: string | null
+  .source_version: string | null
+  .source_ids: string[]
+  .metadata?: JsonObject | null | undefined
+  .start_offset?: number | null | undefined
+  .end_offset?: number | null | undefined
+type src/index.ts ContextRecord
+  .kind: "preference" | "relation" | "entity" | "passage" | "decision"
+  .id: string
+  .text: string
+  .labels: ContextLabel[]
+  .n: number | null
+  .source_id: string | null
+  .source_version: string | null
+  .source_ids: string[]
+  .metadata?: JsonObject | null | undefined
+  .start_offset?: number | null | undefined
+  .end_offset?: number | null | undefined
+  .score?: number | null | undefined
+type src/index.ts CorrectOptions
+  .event_time: DateTimeInput
+  .revision?: number | null | undefined
+type src/index.ts CorrectedPreference
+  .preference: Preference
+  .changed: string[]
+type src/index.ts CorrectedRelation
+  .relation: Relation
+  .changed: string[]
+type src/index.ts Correction
+  .event_time: Date | null
+  .at: Date
+type src/index.ts CountEdgesOptions
+  .current_only?: boolean | undefined
+type src/index.ts CypherLimits
+  .timeout?: number | null | undefined
+  .max_rows?: number | null | undefined
+type src/index.ts CypherResult
+  .columns: string[]
+  .rows: CypherRow[]
+  .counters: Record<string, number>
+  .warnings: string[]
+type src/index.ts CypherStoreOptions extends BoltStoreOptions
+  .read_only?: boolean | undefined
+  .read_timeout?: number | null | undefined
+type src/index.ts DecayOptions
+  .half_life_days?: number | undefined
+  .now?: DateTimeInput | null | undefined
+  .dry_run?: boolean | undefined
+type src/index.ts DecayResult
+  .dry_run: boolean
+  .half_life_days: number
+  .now: Date
+  .entities: Record<string, number>
+  .relations: Record<string, number>
+  .entity_details: Record<string, EntityLabel>
+  .relation_details: Record<string, RelationLabel>
+  .updated_entities: number
+  .updated_relations: number
+type src/index.ts DecisionCreateOptions
+  .steps?: readonly string[] | undefined
+  .id?: string | null | undefined
+  .actor_entity?: string | null | undefined
+  .summary?: string | null | undefined
+  .rationale?: string | null | undefined
+  .outcome_entity?: string | null | undefined
+  .alternative_entities?: readonly string[] | undefined
+  .status?: Status | undefined
+  .event_time?: DateTimeInput | null | undefined
+type src/index.ts DecisionListOptions
+  .actor_entity?: string | null | undefined
+  .status?: Status | null | undefined
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+type src/index.ts DecisionStep
+  .order: number
+  .relation_id: string
+  .from_entity: string
+  .to_entity: string
+type src/index.ts DecisionTrace
+  .warnings: InsertWarning[]
+  .outcome: Outcome | null
+  .id: string
+  .actor_entity: string | null
+  .title: string
+  .summary: string | null
+  .rationale: string | null
+  .status: Status
+  .outcome_entity: string | null
+  .alternative_entities: string[]
+  .steps: DecisionStep[]
+  .event_time: Date | null
+  .created_at: Date
+  .updated_at: Date
+  .status_history: StatusChange[]
+type src/index.ts DecisionUpdateFields
+  .title?: string | undefined
+  .steps?: readonly string[] | undefined
+  .actor_entity?: string | null | undefined
+  .summary?: string | null | undefined
+  .rationale?: string | null | undefined
+  .outcome_entity?: string | null | undefined
+  .alternative_entities?: readonly string[] | undefined
+  .status?: Status | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .clear?: readonly string[] | undefined
+type src/index.ts DedupeGroup
+  .from_entity: string
+  .type: string
+  .to_entity: string
+  .survivor: string
+  .duplicates: string[]
+  .conflicts: Record<string, string[]>
+  .versions_lost: Record<string, number>
+type src/index.ts DedupeRelationsOptions
+  .dry_run?: boolean | undefined
+type src/index.ts DedupeResult
+  .dry_run: boolean
+  .groups: DedupeGroup[]
+  .certified: DedupeGroup[]
+  .deleted?: DeleteResult | undefined
+  .note: string | null
+type src/index.ts DefaultResolverOptions
+  .fuzzy?: boolean | undefined
+  .threshold?: number | undefined
+type src/index.ts DeleteResult
+  .warnings: InsertWarning[]
+  .deleted_entities: number
+  .deleted_relation_versions: number
+  .deleted_decisions: number
+  .deleted_preference_versions: number
+  .restored_relations: number
+type src/index.ts DiffOptions
+  .entity?: string | null | undefined
+  .cursor?: string | null | undefined
+  .limit?: number | null | undefined
+type src/index.ts DropNamespaceOptions
+  .dry_run?: boolean | undefined
+  .confirm?: string | null | undefined
+type src/index.ts DropNamespaceResult
+  .namespace: string
+  .dry_run: boolean
+  .nodes: number
+  .entities: number
+  .relations: number
+  .relation_history: number
+  .preferences: number
+  .preference_history: number
+  .decisions: number
+  .sources: number
+  .source_versions: number
+  .passages: number
+  .tombstones: number
+  .has_schema: boolean
+type src/index.ts DuplicateEntitiesOptions
+  .type?: string | null | undefined
+  .threshold?: number | undefined
+  .limit?: number | undefined
+  .max_comparisons?: number | null | undefined
+  .signal?: AbortSignal | undefined
+type src/index.ts DuplicateEntityGroup
+  .entities: string[]
+  .reason: "alias" | "external_id" | "similarity"
+  .confidence: number
+type src/index.ts EdgeRow
+  .props: Props
+  .from_id: string
+  .to_id: string
+  .type: string
+type src/index.ts Embedder
+  .model?: string | undefined
+  .embed: (texts: string[]) => Promise<EmbeddingVectors>
+type src/index.ts Encoder
+  .encode: (text: string, allowedSpecial?: string[] | "all" | undefined, disallowedSpecial?: string[] | "all" | undefined) => number[]
+  .decode: (tokens: number[]) => string
+type src/index.ts EndOptions
+  .at?: DateTimeInput | null | undefined
+  .evidence?: readonly EvidenceInput[] | null | undefined
+type src/index.ts EndpointsResult
+  .start: Entity
+  .endpoints: ReachedEndpoint[]
+  .truncated: boolean
+type src/index.ts Entity
+  .warnings: InsertWarning[]
+  .outcome: Outcome | null
+  .id: string
+  .type: string
+  .name: string
+  .aliases: string[]
+  .external_ids: Record<string, string>
+  .properties: JsonObject
+  .source_count: number
+  .created_at: Date
+  .updated_at: Date
+  .relevance: number | null
+  .relevance_at: Date | null
+  .placeholder: boolean
+type src/index.ts EntityCreateOptions
+  .id?: string | null | undefined
+  .aliases?: readonly string[] | null | undefined
+  .external_ids?: Record<string, string> | null | undefined
+  .properties?: JsonObject | null | undefined
+type src/index.ts EntityFindOptions
+  .external_id?: Record<string, string> | null | undefined
+  .type?: string | null | undefined
+  .fuzzy?: boolean | undefined
+  .limit?: number | undefined
+type src/index.ts EntityLabel
+  .type: string
+  .name: string
+type src/index.ts EntityListOptions
+  .type?: string | null | undefined
+  .name?: string | null | undefined
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+  .placeholder?: boolean | null | undefined
+type src/index.ts EntityMatch
+  .entity: Entity
+  .score: number
+  .matched: "name" | "alias" | "external_id" | "similarity"
+type src/index.ts EntityResolver
+  .within_batch?: boolean | undefined
+  .resolve: (candidate: ParsedEntityInput, existing: readonly Entity[]) => Promise<ResolutionDecision>
+type src/index.ts EntityTypeCount
+  .count: number
+  .properties: Record<string, number>
+type src/index.ts EntityUpdate
+  .id: string
+  .type: string
+  .name: string
+  .at: Date
+  .changes: Record<string, PropertyChange>
+type src/index.ts ErrorFields
+  .error: string
+  .error_type: string
+  .code: ErrorCode
+  .field?: string | undefined
+  .hint: string
+  .retryable: boolean
+  .docs: string
+  .agent_guide: string
+  .violations?: SchemaViolation[] | undefined
+type src/index.ts Evidence
+  .source_id: string
+  .source_version: string
+  .chunk_id: string | null
+  .quote: string | null
+  .start_offset: number | null
+  .end_offset: number | null
+  .confidence: number | null
+  .alignment: "exact" | "normalized" | null
+type src/index.ts EvidenceRecord extends Evidence
+  .is_current: boolean
+type src/index.ts Extractor
+  .extract: (document: ParsedDocument) => Promise<Extraction>
+  .tier?: string | undefined
+  .popWarnings?: (() => InsertWarning[]) | undefined
+type src/index.ts FalkorDBSocketOptions
+  .host?: string | undefined
+  .port?: number | undefined
+  .tls?: boolean | undefined
+  .connectTimeout?: number | undefined
+type src/index.ts FalkorDBStoreOptions
+  .graph?: string | undefined
+  .read_only?: boolean | undefined
+  .read_timeout?: number | null | undefined
+  .username?: string | undefined
+  .password?: string | undefined
+  .socket?: FalkorDBSocketOptions | undefined
+  .name?: string | undefined
+  .pingInterval?: number | undefined
+  .disableClientInfo?: boolean | undefined
+  .clientInfoTag?: string | undefined
+  .retryWritesOnConnectionLoss?: boolean | undefined
+type src/index.ts FindPathOptions
+  .max_depth?: number | undefined
+  .direction?: Direction | null | undefined
+  .types?: readonly string[] | null | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+type src/index.ts FromTablesOptions
+  .name?: string | null | undefined
+type src/index.ts GetOptions
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+type src/index.ts GraphDiff
+  .since: Date
+  .until: Date
+  .relations_added: Relation[]
+  .relations_retired: Relation[]
+  .relations_revised: RevisedRelation[]
+  .entities_created: Entity[]
+  .entities_updated: EntityUpdate[]
+  .relations_certified: Relation[]
+  .relations_uncertified: Relation[]
+  .preferences_added: Preference[]
+  .preferences_revised: RevisedPreference[]
+  .preferences_retired: Preference[]
+  .decisions_created: DecisionTrace[]
+  .decisions_updated: DecisionTrace[]
+  .entities_merged: MergeRecord[]
+  .entities_unmerged: MergeRecord[]
+  .source_versions_added: SourceVersion[]
+  .entities_deleted: Tombstone[]
+  .relations_deleted: Tombstone[]
+  .limitations: string[]
+  .limitation_codes: string[]
+  .next_cursor: string | null
+type src/index.ts GraphPrimitives
+  .parallelReads?: number | undefined
+  .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits | undefined) => Promise<CypherResult>
+  .getNode: (ns: string, label: string, id: string) => Promise<Props | null>
+  .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
+  .lockNode: (ns: string, label: string, id: string) => Promise<void>
+  .lockAndGetNode?: ((ns: string, label: string, id: string) => Promise<Props | null>) | undefined
+  .lockNodes?: ((ns: string, label: string, ids: readonly string[]) => Promise<void>) | undefined
+  .lockKeys?: ((ns: string, keys: readonly string[]) => Promise<void>) | undefined
+  .lockRefreshesReads?: boolean | undefined
+  .isolatesProcesses?: boolean | undefined
+  .waitsForWriters?: boolean | undefined
+  .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions | undefined) => Promise<void>
+  .upsertNodes: (ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>
+  .upsertNewNodes?: ((ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>) | undefined
+  .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
+  .matchNodes: (ns: string, label: string, options?: MatchNodesOptions | undefined) => Promise<Props[]>
+  .countNodesInNs: (ns: string, label: string) => Promise<number>
+  .countEdgeVersionsInNs: (ns: string) => Promise<[string, string, boolean, number][]>
+  .countNodesByNs: (label: string) => Promise<Map<string, number>>
+  .deleteNode: (ns: string, label: string, id: string) => Promise<void>
+  .deleteNodes: (ns: string, label: string, ids: readonly string[]) => Promise<void>
+  .deleteNodesBy: (ns: string, label: string, equals: Props) => Promise<number>
+  .deleteNamespaceNodes?: ((ns: string, labels: readonly string[]) => Promise<Map<string, number>>) | undefined
+  .createEdge: (ns: string, type: string, fromLabel: string, fromId: string, toLabel: string, toId: string, props: Props) => Promise<boolean>
+  .createEdges: (ns: string, fromLabel: string, toLabel: string, rows: readonly EdgeWrite[]) => Promise<void>
+  .getCurrentEdge: (ns: string, id: string) => Promise<EdgeRow | null>
+  .listEdgeVersions: (ns: string, id: string) => Promise<EdgeRow[]>
+  .updateCurrentEdge: (ns: string, id: string, props: Props) => Promise<void>
+  .deleteEdges: (ns: string, id: string, revisions?: readonly number[] | undefined) => Promise<number>
+  .deleteEdgesFrom?: ((ns: string, ids: readonly string[], sources: readonly string[]) => Promise<number>) | undefined
+  .matchEdges: (ns: string, options: MatchEdgesOptions) => Promise<EdgeRow[]>
+  .iterNodes?: ((ns: string, label: string, page?: number | undefined) => AsyncIterable<Props[]>) | undefined
+  .iterEdges?: ((ns: string, options: Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">, page?: number | undefined) => AsyncIterable<EdgeRow[]>) | undefined
+  .countEdgesByNs: (fromLabel: string, toLabel: string, options?: CountEdgesOptions | undefined) => Promise<Map<string, number>>
+  .childNodes: (ns: string, parentLabel: string, parentId: string, edgeType: string, childLabel: string) => Promise<Props[]>
+  .deleteEdgesTouchingByType: (ns: string, label: string, id: string, type: string) => Promise<void>
+  .checkNodeWrites?: ((ns: string, label: string, rows: readonly NodeRow[]) => void) | undefined
+  .checkEdgeWrites?: ((ns: string, fromLabel: string, toLabel: string, rows: readonly EdgeWrite[]) => void) | undefined
+  .entitiesMatching?: ((ns: string, keys: Iterable<string>) => Promise<Props[]>) | undefined
+  .readPlan?: ((ns: string, plan: StorePlan) => Promise<[string, Props, CypherRow[]]>) | undefined
+  .seedCandidates?: ((ns: string, terms: readonly string[]) => Promise<Props[]>) | undefined
+  .answerCandidates?: ((ns: string, keys: string[], every: boolean) => Promise<Props[]>) | undefined
+  .passageIndex?: ((ns: string, words: readonly string[]) => Promise<PassageIndex | null>) | undefined
+  .passageOrders?: ((chunks: readonly number[]) => Promise<Map<number, Uint32Array<ArrayBufferLike>>>) | undefined
+  .passageHolders?: ((ns: string, names: readonly string[][], most: number) => Promise<Set<number>[]>) | undefined
+  .answerVocabulary?: ((ns: string) => Promise<AnswerVocabulary>) | undefined
+  .valueCandidates?: ((ns: string, spellings: string[][]) => Promise<Props[]>) | undefined
+  .missingNameIndexes?: (() => Promise<string[]>) | undefined
+  .nodesExist?: ((ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>) | undefined
+  .edgeVersions?: ((ns: string, fromLabel: string | null, toLabel: string | null, ids: readonly string[]) => Promise<EdgeRow[] | null>) | undefined
+  .childrenOf?: ((ns: string, parentLabel: string, parentIds: readonly string[], edgeType: string, childLabel: string) => Promise<Map<string, Props[]>>) | undefined
+type src/index.ts GraphSettings
+  .store: string | null
+  .uri: string | null
+  .auth: string | readonly [string, string] | null
+  .auth_env?: string | null | undefined
+  .database: string | null
+  .tenant?: string | null | undefined
+  .sub_tenant?: string | null | undefined
+  .namespace: string
+  .namespace_from?: string | null | undefined
+  .llm_provider: string | null
+  .llm_model: string | null
+  .llm_tasks?: string | Partial<Record<"decisions" | "entities" | "relations" | "preferences" | "resolution" | "contradiction", LLMTask<LLMArg>> & Record<"seeds" | "rerank", EmbeddingTask>> | null | undefined
+  .llm_api_key: string | null
+  .llm_api_key_env: string | null
+  .llm_base_url: string | null
+  .llm_timeout: string | number | null
+  .llm_concurrency: string | number | null
+  .llm_max_tokens: string | number | null
+  .llm_max_retries: string | number | null
+  .llm_requests_per_minute: string | number | null
+  .schema: string | ParsedSchema | Schema | null
+  .instructions: string | ExtractionInstructions | null
+  .prompts: string | ExtractionPrompts | null
+  .schema_mode: string | null
+  .resolver: string | null
+  .contradiction: string | null
+  .extraction: string | null
+  .level: string | null
+  .max_tier: string | null
+  .read_only: string | boolean | null
+  .pin_namespace: string | boolean | null
+  .allow_remote_code: string | boolean | null
+  .tools: string | null
+  .start_local: string | boolean | null
+  .redact?: string | boolean | readonly string[] | null | undefined
+  .sqlite_busy_timeout: string | number | null
+  .kuzu_busy_timeout: string | number | null
+  .telemetry: string | boolean | null
+  .telemetry_url: string | null
+type src/index.ts GraphStore extends GraphPrimitives
+  .initialize: () => Promise<void>
+  .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .releaseRead?: (() => void) | undefined
+  .close?: (() => Promise<void>) | undefined
+type src/index.ts HeldFact
+  .kind: "preference" | "relation" | "decision"
+  .reason: "quote_missing" | "quote_too_short" | "quote_not_found"
+  .quote: string | null
+  .fact: JsonObject
+  .source_id: string | null
+  .chunk_id: string | null
+type src/index.ts HydraDBCloudStoreOptions
+  .api_key: string
+  .collection?: string | undefined
+  .uri?: string | undefined
+type src/index.ts ImpactResult
+  .start: Entity
+  .reached: ImpactedEntity[]
+  .notices: CodeNotice[]
+  .truncated: boolean
+type src/index.ts ImpactedEntity
+  .entity: Entity
+  .distance: number
+  .via: Relation
+type src/index.ts ImportSnapshotOptions
+  .replace?: boolean | undefined
+type src/index.ts InsertExtractOptions
+  .source_id?: string | null | undefined
+  .instructions?: ExtractionInstructions | null | undefined
+  .prompts?: ExtractionPrompts | null | undefined
+  .schema?: ParsedSchema | Schema | null | undefined
+  .chunking?: Chunking | undefined
+  .chunk_size?: number | null | undefined
+  .chunk_overlap?: number | null | undefined
+  .redact?: Redact | null | undefined
+type src/index.ts InsertFactsOptions
+  .source_id?: string | null | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .schema?: ParsedSchema | Schema | null | undefined
+  .schema_mode?: SchemaMode | null | undefined
+  .resolver?: ResolverMode | EntityResolver | null | undefined
+  .contradiction?: ContradictionMode | null | undefined
+  .placeholders?: boolean | undefined
+  .redact?: Redact | null | undefined
+  .replace_source?: boolean | undefined
+  .progress?: ((done: number, total: number) => unknown) | null | undefined
+type src/index.ts InsertResult
+  .source_id: string | null
+  .source_version: string | null
+  .created_at: Date
+  .entities: Entity[]
+  .relations: Relation[]
+  .preferences: Preference[]
+  .decisions: DecisionTrace[]
+  .warnings: InsertWarning[]
+  .held: HeldFact[]
+  .merges: MergeRecord[]
+  .tiers: Record<string, string>
+  .source_diff: SourceDiff | null
+  .status: Outcome
+  .outcomes: Record<string, Record<Outcome, number>>
+  .usage: Record<string, number> | null
+type src/index.ts InsertTextOptions
+  .source_id?: string | null | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .metadata?: JsonObject | null | undefined
+  .instructions?: ExtractionInstructions | null | undefined
+  .prompts?: ExtractionPrompts | null | undefined
+  .schema?: ParsedSchema | Schema | null | undefined
+  .schema_mode?: SchemaMode | null | undefined
+  .resolver?: ResolverMode | EntityResolver | null | undefined
+  .contradiction?: ContradictionMode | null | undefined
+  .extraction?: ExtractionTier | null | undefined
+  .replace_source?: boolean | undefined
+  .chunking?: Chunking | undefined
+  .chunk_size?: number | null | undefined
+  .chunk_overlap?: number | null | undefined
+  .facts?: FactsInput | null | undefined
+  .redact?: Redact | null | undefined
+  .force?: boolean | undefined
+  .restate?: boolean | undefined
+type src/index.ts InsertWarning
+  .code: string
+  .message: string
+  .source_id: string | null
+  .chunk_id: string | null
+  .merge_id: string | null
+type src/index.ts JsonObject
+type src/index.ts KuzuStoreOptions
+  .buffer_pool_size?: number | undefined
+  .max_db_size?: number | undefined
+  .compression?: boolean | undefined
+  .read_only?: boolean | undefined
+  .busyTimeout?: number | undefined
+type src/index.ts LLMClient
+  .generate: <T>(args: { system: string; user: string; output: ZodType<T, unknown, $ZodTypeInternals<T, unknown>>; }) => Promise<T>
+type src/index.ts LLMExtractorOptions
+  .llm_tasks?: Partial<Record<ObjectType, LLMTask<LLMArg>>> | undefined
+  .prompts?: ExtractionPrompts | null | undefined
+  .instructions?: ExtractionInstructions | null | undefined
+  .call_prompts?: ExtractionPrompts | null | undefined
+  .call_instructions?: ExtractionInstructions | null | undefined
+  .schema?: ParsedSchema | null | undefined
+  .source_id?: string | null | undefined
+  .chunking?: Chunking | undefined
+  .sizes?: [number, number] | null | undefined
+  .stored?: ((names: string[]) => Promise<string[]>) | null | undefined
+type src/index.ts LLMResolverOptions
+  .band?: readonly [number, number] | undefined
+  .max_questions?: number | undefined
+type src/index.ts LLMTask<Model = LLMArg>
+  .enabled?: boolean | undefined
+  .model?: Model | undefined
+  .max_tokens?: number | undefined
+  .quotes?: boolean | undefined
+type src/index.ts LintIssue
+  .code: "orphan_entity" | "unsupported_fact" | "stale_decision_step" | "type_off_schema" | "missing_required_property" | "property_type_mismatch" | "property_rule_violation" | "undeclared_property" | "endpoint_type_violation" | "cardinality_violation" | "unresolved_placeholder" | "missing_trgm_index" | "similar_namespace"
+  .severity: "error" | "info" | "warning"
+  .count: number
+  .sample: string[]
+type src/index.ts LogFields
+  .code: string | null
+  .namespace: string | null
+type src/index.ts MatchEdgesOptions
+  .from_label: string
+  .to_label?: string | null | undefined
+  .type?: string | null | undefined
+  .from_id?: string | null | undefined
+  .to_id?: string | null | undefined
+  .from_in?: readonly string[] | null | undefined
+  .to_in?: readonly string[] | null | undefined
+  .current_only?: boolean | undefined
+  .equals?: Props | null | undefined
+  .skip?: number | undefined
+  .limit?: number | undefined
+  .id_gt?: string | null | undefined
+type src/index.ts MatchNodesOptions
+  .equals?: Props | null | undefined
+  .any_of?: Record<string, readonly unknown[]> | null | undefined
+  .skip?: number | undefined
+  .limit?: number | undefined
+  .id_gt?: string | null | undefined
+type src/index.ts MatchedValue
+  .term: string
+  .entity_id: string
+  .property: string
+  .value: string
+type src/index.ts MergeRecord
+  .id: string
+  .survivor_id: string
+  .absorbed_id: string
+  .absorbed: JsonObject
+  .reason: string
+  .confidence: number
+  .matched: string[]
+  .note: string | null
+  .actor: string | null
+  .source_id: string | null
+  .source_ids: string[]
+  .added_aliases: string[]
+  .replaced_aliases: string[]
+  .added_external_ids: string[]
+  .added_properties: string[]
+  .rewrites: MergeRewrite[]
+  .created_at: Date
+  .reverted_at: Date | null
+type src/index.ts MergeRewrite
+  .kind: "preference" | "relation" | "decision"
+  .id: string
+  .original: JsonObject
+  .rewritten: JsonObject
+  .existed: boolean
+  .dropped: boolean
+  .evidence: Evidence[]
+  .evidence_via: string[][]
+  .retired: boolean
+  .carried: JsonObject[]
+type src/index.ts MigrateAttributesOptions
+  .from_key?: string | null | undefined
+  .to_key?: string | null | undefined
+  .key?: string | null | undefined
+  .value?: JsonValue | undefined
+  .dry_run?: boolean | undefined
+type src/index.ts MigrateAttributesResult
+  .dry_run: boolean
+  .entities: number
+  .conflicts: string[]
+  .warnings: InsertWarning[]
+type src/index.ts MissingInformation
+  .reason: "empty_graph" | "no_terms" | "stored_later" | "not_stored" | "schema_only" | "not_connected" | "hub_only" | "no_shared_passage"
+  .terms: string[]
+  .suggestion: string | null
+type src/index.ts NamespaceInfo
+  .namespace: string
+  .entities: number
+  .relations: number
+  .relation_history: number
+  .preferences: number
+  .preference_history: number
+  .decisions: number
+  .sources: number
+  .passages: number
+type src/index.ts Neighbor
+  .entity: Entity
+  .distance: number
+type src/index.ts NeighborsOptions
+  .depth?: number | undefined
+  .direction?: Direction | null | undefined
+  .types?: readonly string[] | null | undefined
+  .limit?: number | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .valid_from?: DateTimeInput | null | undefined
+  .valid_to?: DateTimeInput | null | undefined
+  .valid_mode?: ValidMode | undefined
+  .at_commit?: string | null | undefined
+type src/index.ts NeighborsResult
+  .start: Entity
+  .neighbors: Neighbor[]
+  .relations: Relation[]
+  .truncated: boolean
+type src/index.ts Page<T> extends Iterable<T>, Pick<readonly T[], "length">
+  .items: T[]
+  .next_cursor: string | null
+  .length: number
+type src/index.ts PageOptions
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+type src/index.ts ParsedDocument
+  .text: string
+  .media_type: string
+  .metadata: JsonObject
+type src/index.ts PathResult
+  .start: Entity
+  .end: Entity
+  .found: boolean
+  .steps: PathStep[]
+  .truncated?: boolean | undefined
+type src/index.ts PathStep
+  .relation: Relation
+  .direction: "out" | "in"
+  .entity: Entity
+type src/index.ts PgHydraDBStoreOptions
+  .graph: string
+  .names?: Record<string, string> | undefined
+  .statementTimeout?: number | undefined
+  .seedLimit?: number | undefined
+  .poolSize?: number | undefined
+  .namespace?: string | undefined
+  .connectTimeout?: number | undefined
+type src/index.ts Preference
+  .warnings: InsertWarning[]
+  .outcome: Outcome | null
+  .id: string
+  .revision: number
+  .profile_id: string
+  .subject_entity: string
+  .stance: Stance
+  .key: string
+  .value_entity: string
+  .about_entity: string | null
+  .strength: number | null
+  .properties: JsonObject
+  .event_time: Date | null
+  .created_at: Date
+  .is_current: boolean
+  .invalidated_at: Date | null
+  .invalidated_by: string | null
+  .invalidated_known_at: Date | null
+  .invalidated_reason: EndReason | null
+  .corrections: Correction[]
+type src/index.ts PreferenceCreateOptions
+  .id?: string | null | undefined
+  .stance?: "preference" | "disinterest" | undefined
+  .about_entity?: string | null | undefined
+  .strength?: number | null | undefined
+  .properties?: JsonObject | null | undefined
+  .event_time?: DateTimeInput | null | undefined
+type src/index.ts PreferenceListOptions
+  .key?: string | null | undefined
+  .stance?: Stance | null | undefined
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+type src/index.ts PreferenceUpdateOptions
+  .strength?: number | null | undefined
+  .properties?: JsonObject | null | undefined
+  .remove_properties?: readonly string[] | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .clear?: readonly string[] | undefined
+type src/index.ts PropertyChange
+  .old: JsonValue
+  .new: JsonValue
+type src/index.ts Provider extends LLMClient, Embedder
+  .rerank: (query: string, texts: string[]) => Promise<RerankScores>
+type src/index.ts PruneOptions
+  .min_relevance?: number | null | undefined
+  .older_than?: DateTimeInput | null | undefined
+  .types?: readonly string[] | null | undefined
+  .relation_types?: readonly string[] | null | undefined
+  .orphaned?: boolean | undefined
+  .retired_before?: DateTimeInput | null | undefined
+  .include_certified?: boolean | undefined
+  .max_delete?: number | null | undefined
+  .dry_run?: boolean | undefined
+type src/index.ts PruneResult
+  .dry_run: boolean
+  .entity_ids: string[]
+  .relation_ids: string[]
+  .certified: string[]
+  .decision_steps: string[]
+  .merge_ids: string[]
+  .retired_versions: Record<string, number>
+  .entity_details: Record<string, PrunedEntity>
+  .relation_details: Record<string, PrunedRelation>
+  .deleted?: DeleteResult | undefined
+  .note: string | null
+type src/index.ts PrunedEntity extends EntityLabel
+  .matched: PruneCriterion[]
+type src/index.ts PrunedRelation extends RelationLabel
+  .matched: PruneCriterion[]
+type src/index.ts QueryResult
+  .columns: string[]
+  .rows: CypherRow[]
+  .query: string
+  .params: Record<string, unknown>
+type src/index.ts QuoteCheck
+  .source_id: string
+  .intact: number
+  .drifted: QuoteDrift[]
+type src/index.ts QuoteDrift
+  .relation_id: string
+  .status: "moved" | "ambiguous" | "changed" | "gone"
+  .evidence: Evidence
+  .start_offset: number | null
+  .end_offset: number | null
+type src/index.ts ReachedEndpoint
+  .endpoint: Entity
+  .handler: Entity
+  .distance: number
+type src/index.ts Readiness
+  .ready: boolean
+  .store: string
+  .namespace: string
+  .reachable: boolean
+  .error: string | null
+  .error_code: string | null
+  .has_schema: boolean
+  .tiers: Record<string, string>
+  .counts: ReadinessCounts | null
+  .lint: LintIssue[]
+type src/index.ts ReadinessCounts
+  .entities: number
+  .relations: number
+  .preferences: number
+  .decisions: number
+  .sources: number
+  .entity_types: Record<string, number>
+  .relation_types: Record<string, number>
+type src/index.ts Relation
+  .warnings: InsertWarning[]
+  .outcome: Outcome | null
+  .id: string
+  .revision: number
+  .from_entity: string
+  .type: string
+  .to_entity: string
+  .properties: JsonObject
+  .event_time: Date | null
+  .created_at: Date
+  .is_current: boolean
+  .source_count: number
+  .invalidated_at: Date | null
+  .invalidated_by: string | null
+  .invalidated_known_at: Date | null
+  .invalidated_reason: EndReason | null
+  .relevance: number | null
+  .relevance_at: Date | null
+  .certified_at: Date | null
+  .certified_by: string | null
+  .certifications: Certification[]
+  .corrections: Correction[]
+type src/index.ts RelationConflict
+  .endpoint: string
+  .side: "from" | "to"
+  .type: string
+  .relations: string[]
+type src/index.ts RelationCreateOptions
+  .id?: string | null | undefined
+  .properties?: JsonObject | null | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .evidence?: readonly EvidenceInput[] | undefined
+  .contradiction?: ContradictionMode | null | undefined
+  .placeholders?: boolean | undefined
+type src/index.ts RelationLabel
+  .from_entity: string
+  .type: string
+  .to_entity: string
+type src/index.ts RelationListOptions
+  .from_entity?: string | null | undefined
+  .type?: string | null | undefined
+  .to_entity?: string | null | undefined
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+  .certified?: boolean | null | undefined
+  .include_invalidated?: boolean | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .valid_from?: DateTimeInput | null | undefined
+  .valid_to?: DateTimeInput | null | undefined
+  .valid_mode?: ValidMode | undefined
+type src/index.ts RelationTypeCount
+  .count: number
+  .from_types: Record<string, number>
+  .to_types: Record<string, number>
+  .properties: Record<string, number>
+type src/index.ts RelationUpdateOptions
+  .set_properties?: JsonObject | null | undefined
+  .remove_properties?: readonly string[] | undefined
+  .clear?: readonly string[] | undefined
+  .event_time?: DateTimeInput | null | undefined
+  .evidence?: readonly EvidenceInput[] | null | undefined
+type src/index.ts RenameTypeOptions
+  .kind?: "relation" | "entity" | undefined
+  .dry_run?: boolean | undefined
+type src/index.ts RenameTypeResult
+  .dry_run: boolean
+  .old: string
+  .new: string
+  .entities: number
+  .relations: number
+  .preferences: number
+  .decisions: number
+  .conflicts: string[]
+  .warnings: InsertWarning[]
+type src/index.ts Reranker
+  .score: (query: string, texts: string[]) => Promise<RerankScores>
+type src/index.ts ResolutionDecision
+  .target_id?: string | null | undefined
+  .confidence?: number | null | undefined
+  .reason?: string | null | undefined
+  .matched?: string[] | undefined
+type src/index.ts RetrievalResult
+  .reason: RetrievalReason | null
+  .query: string
+  .strategy: string
+  .seeds: RetrievalSeed[]
+  .subgraph: Subgraph
+  .context: string
+  .tiers: Record<string, string>
+  .hubs: string[]
+  .evidence?: ContextEvidence[] | undefined
+  .context_records: ContextRecord[]
+  .conflicts: RelationConflict[]
+  .truncated?: boolean | undefined
+  .similar?: string[] | undefined
+  .context_tokens: number
+  .omitted_records: number
+  .max_nodes_reached?: boolean | undefined
+type src/index.ts RetrievalSeed
+  .id: string
+  .score: number
+  .matched: string[]
+  .entity: Entity | null
+  .parts?: ScoreParts | undefined
+type src/index.ts RetrieveOptions
+  .entity_ids?: readonly string[] | null | undefined
+  .strategy?: Strategy | null | undefined
+  .depth?: number | undefined
+  .k?: number | undefined
+  .max_nodes?: number | undefined
+  .budget_tokens?: number | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .valid_from?: DateTimeInput | null | undefined
+  .valid_to?: DateTimeInput | null | undefined
+  .valid_mode?: ValidMode | undefined
+  .at_commit?: string | null | undefined
+  .seeds?: SeedTier | null | undefined
+  .skip_hubs?: boolean | undefined
+  .numbered?: number | boolean | undefined
+  .number_passages_only?: boolean | undefined
+  .rerank?: RerankTier | null | undefined
+  .diversity?: number | undefined
+  .context_format?: ContextFormat | ContextRenderer | undefined
+  .explain?: boolean | undefined
+  .max_passages?: number | undefined
+  .types?: readonly string[] | null | undefined
+  .relation_types?: readonly string[] | null | undefined
+  .source_ids?: readonly string[] | null | undefined
+type src/index.ts RetypeResult
+  .entity: Entity
+  .old_id: string
+  .old_type: string
+  .relations: number
+  .preferences: number
+  .decisions: number
+  .new_ids: Record<string, string>
+  .warnings: InsertWarning[]
+type src/index.ts RevisedPreference extends Preference
+  .changes: Record<string, PropertyChange> | null
+type src/index.ts RevisedRelation extends Relation
+  .changes: Record<string, PropertyChange> | null
+type src/index.ts SQLiteStoreOptions
+  .read_only?: boolean | undefined
+  .busyTimeout?: number | undefined
+type src/index.ts SchemaCounts
+  .entities: Record<string, EntityTypeCount>
+  .relations: Record<string, RelationTypeCount>
+type src/index.ts SchemaImport
+  .schema: ParsedSchema
+  .warnings: string[]
+type src/index.ts SchemaSuggestion
+  .draft: ParsedSchema
+  .counts: SchemaCounts
+type src/index.ts SchemaViolation
+  .code: string
+  .message: string
+  .item: string
+  .property: string | null
+  .value: JsonValue
+type src/index.ts ScoreParts
+  .words: number | null
+  .substring: number | null
+  .phrase: number | null
+  .embedding: number | null
+  .rerank: number | null
+type src/index.ts SearchHit
+  .kind: SearchKind
+  .id: string
+  .score: number
+  .matched: string[]
+  .entity: Entity | null
+  .passage: SearchPassage | null
+  .parts?: ScoreParts | undefined
+type src/index.ts SearchOptions
+  .types?: readonly string[] | null | undefined
+  .kinds?: readonly SearchKind[] | null | undefined
+  .k?: number | undefined
+  .seeds?: SeedTier | null | undefined
+  .rerank?: RerankTier | null | undefined
+  .as_of?: DateTimeInput | null | undefined
+  .known_at?: DateTimeInput | null | undefined
+  .valid_from?: DateTimeInput | null | undefined
+  .valid_to?: DateTimeInput | null | undefined
+  .valid_mode?: ValidMode | undefined
+  .explain?: boolean | undefined
+  .source_ids?: readonly string[] | null | undefined
+type src/index.ts SearchPassage
+  .source_id: string
+  .source_version: string
+  .section: string
+  .text: string
+type src/index.ts SearchResult
+  .reason: SearchReason | null
+  .query: string
+  .hits: SearchHit[]
+  .tiers: Record<string, string>
+type src/index.ts SelfGraphOptions
+  .telemetry?: boolean | null | undefined
+  .telemetry_url?: string | null | undefined
+  .llm?: LLMArg
+  .llm_tasks?: Partial<Record<"decisions" | "entities" | "relations" | "preferences" | "resolution" | "contradiction", LLMTask<LLMArg>> & Record<"seeds" | "rerank", EmbeddingTask>> | null | undefined
+  .instructions?: ExtractionInstructions | null | undefined
+  .prompts?: ExtractionPrompts | null | undefined
+  .extractor?: Extractor | null | undefined
+  .namespace?: string | undefined
+  .schema?: ParsedSchema | Schema | null | undefined
+  .schema_mode?: SchemaMode | undefined
+  .resolver?: ResolverMode | EntityResolver | null | undefined
+  .contradiction?: ContradictionMode | null | undefined
+  .level?: Level | undefined
+  .max_tier?: Level | undefined
+  .extraction?: ExtractionTier | null | undefined
+  .seeds?: SeedTier | null | undefined
+  .embedder?: EmbedderArg | null | undefined
+  .rerank?: RerankTier | null | undefined
+  .reranker?: Reranker | null | undefined
+  .provider?: Provider | null | undefined
+  .cypher_timeout?: number | undefined
+  .cypher_max_rows?: number | undefined
+  .redact?: Redact | undefined
+type src/index.ts SnapshotEdge
+  .kind: "edge"
+  .type: string
+  .from_label: string
+  .from_id: string
+  .to_label: string
+  .to_id: string
+  .props: Props
+type src/index.ts SnapshotEnd
+  .kind: "end"
+  .nodes: number
+  .edges: number
+type src/index.ts SnapshotHeader
+  .kind: "snapshot"
+  .version: number
+  .namespace: string
+type src/index.ts SnapshotImport
+  .nodes: number
+  .edges: number
+type src/index.ts SnapshotNode
+  .kind: "node"
+  .label: string
+  .props: Props
+type src/index.ts SourceCheckQuotesOptions
+  .redact?: Redact | null | undefined
+type src/index.ts SourceDiff
+  .kept: string[]
+  .added: string[]
+  .retired: string[]
+type src/index.ts SourceEraseOptions
+  .dry_run?: boolean | undefined
+type src/index.ts SourceEraseResult extends DeleteResult
+  .source_id: string
+  .dry_run: boolean
+  .erased: string[]
+  .source_versions: number
+  .passages: number
+  .evidence: number
+type src/index.ts SourceInfo
+  .id: string
+  .source_id: string
+  .source_version: string | null
+  .versions: SourceVersion[]
+  .created_at: Date | null
+  .retired_at: Date | null
+  .entities: number
+  .relations: number
+  .preferences: number
+  .decisions: number
+type src/index.ts SourceListOptions
+  .cursor?: string | null | undefined
+  .limit?: number | undefined
+type src/index.ts SourceRetireOptions
+  .at?: DateTimeInput | null | undefined
+type src/index.ts SourceRetireResult
+  .source_id: string
+  .source_diff: SourceDiff
+  .warnings: InsertWarning[]
+type src/index.ts SourceVersion
+  .id: string
+  .source_id: string
+  .media_type: string
+  .metadata: JsonObject
+  .event_time: Date | null
+  .created_at: Date
+type src/index.ts StatusChange
+  .status: Status
+  .at: Date
+type src/index.ts StorePlan
+  .relation: boolean
+  .where: [alias: string, field: string, op: string, value: string | string[]][]
+  .select: [alias: string, field: string][]
+  .order_by: [alias: string, field: string, descending: boolean][]
+  .limit: number
+type src/index.ts Subgraph
+  .entities: Entity[]
+  .relations: Relation[]
+  .preferences: Preference[]
+  .decisions: DecisionTrace[]
+type src/index.ts SuggestSchemaOptions
+  .extend?: boolean | undefined
+  .min_count?: number | undefined
+  .counts?: false | undefined
+type src/index.ts SyncOptions
+  .remove_missing?: boolean | undefined
+  .folder?: string | null | undefined
+  .path?: string | null | undefined
+  .instructions?: ExtractionInstructions | null | undefined
+  .prompts?: ExtractionPrompts | null | undefined
+  .schema?: ParsedSchema | Schema | null | undefined
+  .schema_mode?: SchemaMode | null | undefined
+  .resolver?: ResolverMode | EntityResolver | null | undefined
+  .contradiction?: ContradictionMode | null | undefined
+  .extraction?: ExtractionTier | null | undefined
+  .chunking?: Chunking | undefined
+  .chunk_size?: number | null | undefined
+  .chunk_overlap?: number | null | undefined
+  .force?: boolean | undefined
+  .redact?: Redact | null | undefined
+  .dry_run?: boolean | undefined
+  .event_time?: Record<string, DateTimeInput> | null | undefined
+  .metadata?: Record<string, JsonObject> | null | undefined
+type src/index.ts SyncResult
+  .sources: SyncedSource[]
+  .warnings: InsertWarning[]
+type src/index.ts SyncedSource
+  .source_id: string
+  .status: SyncStatus
+  .source_version: string | null
+  .source_diff: SourceDiff | null
+  .result: InsertResult | null
+  .moved_from: string | null
+type src/index.ts TermAmbiguity
+  .term: string
+  .count: number
+  .entities: AmbiguousEntity[]
+type src/index.ts TermCoverage
+  .term: string
+  .status: "type" | "value" | "relation" | "entity" | "passage" | "definition" | "schema_only" | "property" | "missing"
+  .matches: string[]
+  .certified: boolean
+  .matched: "name" | "alias" | null
+type src/index.ts TimelineEvent
+  .at: Date
+  .change: TimelineChange
+  .record: Relation | Preference | Entity | EntityUpdate | DecisionTrace | MergeRecord | SourceVersion | Tombstone
+type src/index.ts Tokenizer
+  .countTokens: (text: string) => number
+  .contextTokens: (text: string) => number
+  .chunkText: (text: string, options?: ChunkSizes) => Chunk[]
+  .exact: boolean
+type src/index.ts Tombstone
+  .id: string
+  .kind: "relation" | "entity"
+  .type: string
+  .cause: "delete" | "prune" | "dedupe"
+  .deleted_at: Date
+  .from_entity: string | null
+  .to_entity: string | null
+type src/index.ts UnmergeResult
+  .merge: MergeRecord
+  .entity: Entity
+  .survivor: Entity | null
+  .relations: Relation[]
+  .preferences: Preference[]
+  .decisions: DecisionTrace[]
+type src/index.ts UnsupportedSentence
+  .sentence: string
+  .cited: number[]
+  .missing: string[]
+  .closest: number | null
+type src/index.ts UnusedFunction
+  .entity: Entity
+  .unresolved_calls: number
+type src/index.ts UnusedResult
+  .unused: UnusedFunction[]
+  .truncated: boolean
+type src/index.ts UpsertNodeOptions
+  .extra_label?: string | null | undefined
+type src/mcp.ts HttpOptions extends MaintenanceOptions
+  .host?: string | undefined
+  .port?: string | number | undefined
+  .token?: string | null | undefined
+  .tokenFile?: string | null | undefined
+  .allowedHosts?: string[] | null | undefined
+  .accessLog?: boolean | undefined
+type src/mcp.ts MaintenanceOptions
+  .maintenanceEvery?: string | null | undefined
+  .maintenancePrune?: string | null | undefined
+type src/mcp.ts Schedule
+  .seconds: number
+  .prune: PruneOptions
+type src/mcp.ts SessionLimits
+  .idleMs: number
+  .maxSessions: number
+type src/mcp.ts Tool
+  .name: string
+  .description: string
+  .input: Shape
+  .run: (graph: SelfGraph, args: Record<string, unknown>, signal?: AbortSignal | undefined) => Promise<unknown>
+  .standalone?: ((args: Record<string, unknown>) => Promise<unknown>) | undefined
+type unexported Abortable
+  .signal?: AbortSignal | undefined
+type unexported AnswerVocabulary
+  .types: [string, unknown][]
+  .relation_types: string[]
+  .keys: string[]
+type unexported AutoCommit
+  .lockRefreshesReads: boolean
+  .isolatesProcesses: boolean
+  .lockNode: (ns: string, label: string, id: string) => Promise<void>
+  .holdWriters: <T>(fn: () => Promise<T>) => Promise<T>
+  .transaction: <T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .writeQueueKey: () => object
+type unexported BoltDriverConfig extends Omit<Config, "connectionTimeout" | "connectionAcquisitionTimeout">
+  .connectionTimeout?: number | undefined
+  .connectionAcquisitionTimeout?: number | undefined
+  .encrypted?: boolean | EncryptionLevel | undefined
+  .trust?: TrustStrategy | undefined
+  .trustedCertificates?: string[] | undefined
+  .fetchSize?: number | undefined
+  .maxConnectionPoolSize?: number | undefined
+  .maxTransactionRetryTime?: number | undefined
+  .maxConnectionLifetime?: number | undefined
+  .connectionLivenessCheckTimeout?: number | undefined
+  .disableAutoCommitRetries?: boolean | undefined
+  .disableLosslessIntegers?: boolean | undefined
+  .notificationFilter?: NotificationFilter | undefined
+  .useBigInt?: boolean | undefined
+  .logging?: LoggingConfig | undefined
+  .resolver?: ((address: string) => string[] | Promise<string[]>) | undefined
+  .userAgent?: string | undefined
+  .telemetryDisabled?: boolean | undefined
+  .clientCertificate?: ClientCertificate | ClientCertificateProvider | undefined
+  .encryptionProfiles?: EncryptionProfile[] | undefined
+type unexported BoltStoreOptions extends BoltDriverConfig
+  .auth?: BoltAuth
+  .database?: string | null | undefined
+type unexported CallToolRequest
+  .params: { name: string; arguments?: Record<string, unknown> | undefined; }
+type unexported ChunkSizes
+  .max_tokens?: number | undefined
+  .overlap_tokens?: number | undefined
+type unexported ExtractionSetup
+  .llm: LLMClient | null
+  .passes?: Partial<Record<Pass, LLMTask<LLMArg>>> | undefined
+  .llm_passes: () => Partial<Record<Pass, LLMTask<LLMArg>>>
+  .resolver_llm: LLMClient | null
+  .instructions: ExtractionInstructions | null
+  .prompts: ExtractionPrompts | null
+  .extractor: Extractor | null
+  .resolver: EntityResolver | null
+  .resolver_tier: string
+  .extraction: string | null
+  .redact: Redactor | null
+  .stored?: ((names: string[]) => Promise<string[]>) | undefined
+type unexported GeneratedPropertySpec extends Partial<ParsedPropertySpec>
+  .name: string
+  .type: PropertyType
+  .required: boolean
+  .description?: string | null | undefined
+  .enum?: readonly string[] | undefined
+  .minimum?: number | undefined
+  .maximum?: number | undefined
+  .pattern?: string | undefined
+type unexported ManualMerge
+  .note?: string | null | undefined
+  .actor?: string | null | undefined
+  .dry_run?: boolean | undefined
+type unexported McpServerLike
+  .server: { setRequestHandler(schema: unknown, handler: RequestHandler): void; registerCapabilities(capabilities: { tools: { listChanged: boolean; }; }): void; }
+  .registerTool: (name: string, config: { description: string; inputSchema: ZodType<unknown, unknown, $ZodTypeInternals<unknown, unknown>>; annotations: ToolAnnotations; }, cb: (args: Record<string, unknown>, extra: { signal: AbortSignal; }) => Promise<unknown>) => unknown
+  .connect: (transport: unknown) => Promise<void>
+  .close: () => Promise<void>
+  .validateToolInput?: ((tool: unknown, args: unknown, name: string) => Promise<unknown>) | undefined
+type unexported MeasuredGraph
+  .namespace: string
+  .store: unknown
+  .schema: { entities: unknown[]; relations: unknown[]; } | null
+  .tiers: { llm: unknown; }
+  .telemetry: UsageReporter | null
+type unexported PassageCorpus
+  .n: number
+  .total: number
+  .repeats: Set<number>
+  .twins: Map<number, number[]>
+type unexported PassageRow
+  .no: number
+  .id: string
+  .version: string
+  .identity: string
+  .quoted: string
+  .body: string
+  .length: number
+type unexported PropertyVersion
+  .properties: JsonObject
+  .until: string
+type unexported Provenance
+  .source_id: string | null
+  .parsed_text: string | null
+  .media_type: string
+  .metadata: JsonObject | null
+  .default_event_time: Date | null
+  .warnings: InsertWarning[]
+  .replace_source: boolean
+  .restated?: boolean | undefined
+  .chunking?: Chunking | undefined
+  .fingerprint?: string | null | undefined
+  .held?: Set<string> | null | undefined
+  .held_titles?: Set<string> | undefined
+  .held_facts?: HeldFact[] | undefined
+  .sizes?: [number, number] | null | undefined
+  .progress?: ((done: number, total: number) => unknown) | null | undefined
+type unexported RelationCap
+  .canonical: string
+  .types: readonly string[]
+  .limits: readonly (readonly [string, number])[]
+type unexported SchemaSubject
+  .entities: readonly { id: string | null; type: string; name: string; properties: JsonObject; }[]
+  .relations: readonly { id: string | null; from_entity: string; type: string; to_entity: string; properties: JsonObject; }[]
+type unexported TierSetup
+  .llm: LLMClient | null
+  .llm_tasks: Partial<Record<"decisions" | "entities" | "relations" | "preferences" | "resolution" | "contradiction", LLMTask<LLMArg>> & Record<"seeds" | "rerank", EmbeddingTask>>
+  .max_tier: Level
+  .seeds: SeedTier
+  .strategy: string
+  .embedder: Embedder | null
+  .rerank_embedder: Embedder | null
+  .embeddings: EmbeddingCache
+  .rerank: "custom" | RerankTier
+  .reranker: Reranker | null
+type unexported UpdateEntityFields
+  .name?: string | undefined
+  .type?: string | undefined
+  .aliases?: readonly string[] | undefined
+  .external_ids?: Record<string, string> | undefined
+  .properties?: JsonObject | undefined
+  .remove_aliases?: readonly string[] | undefined
+  .remove_properties?: readonly string[] | undefined

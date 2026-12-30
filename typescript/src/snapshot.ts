@@ -6,6 +6,7 @@ import { loadsStored } from "./internal/json.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import {
   L_CHUNK,
+  L_CODE_INDEX,
   L_EDGE_KEY,
   L_ENTITY,
   L_ENTITY_KEY,
@@ -37,7 +38,7 @@ import {
 import { typeName } from "./validate.js";
 
 const SNAPSHOT_VERSION = 1;
-const DERIVED_LABELS = [L_WRITE_GENERATION, L_SOURCE_COUNT];
+const DERIVED_LABELS = [L_WRITE_GENERATION, L_SOURCE_COUNT, L_CODE_INDEX];
 const SNAPSHOT_LABELS = LABELS.filter(
   (label) => label !== L_EDGE_KEY && label !== L_ENTITY_KEY && !DERIVED_LABELS.includes(label),
 );

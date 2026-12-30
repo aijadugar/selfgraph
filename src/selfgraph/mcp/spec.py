@@ -44,7 +44,7 @@ OPTIONS: dict[str, str] = {
     "chunking": "How to split the text: tokens, or markdown to split on headings and keep each chunk's section.",
     "clear": "Names of the fields to clear.",
     "context_format": "How the context text is laid out.",
-    "contradiction": "What to do when a relation breaks a schema max_count; default the server's mode.",
+    "contradiction": "What to do when a relation breaks a schema max_count; default the server's.",
     "counts": "true returns {draft, counts}, with how many items hold each type and property.",
     "cursor": "next_cursor of the previous page; omit it for the first page.",
     "depth": "Most hops to walk from the start.",
@@ -61,7 +61,7 @@ OPTIONS: dict[str, str] = {
     "extend": "Return only what the active schema does not declare yet.",
     "external_id": "Instead of name: one {system: id} pair to match exactly.",
     "external_ids": "Ids of the entity in other systems, by system.",
-    "facts": "Facts read from the text, stored with it instead of extracting; same shape as in insert_facts.",
+    "facts": "Facts read from the text, stored with it instead of extracting.",
     "force": "Extract again even when the text and settings are unchanged.",
     "format": "Shape of the result.",
     "from_entity": "Id of the entity the relation starts at.",
@@ -75,7 +75,7 @@ OPTIONS: dict[str, str] = {
     "include_certified": "Also remove certified relations and the entities they connect.",
     "include_invalidated": "Also list relations a contradiction retired.",
     "include_subgraph": "Also return every collected record, which budget_tokens does not bound.",
-    "instructions": "Extraction instructions for this call, by kind: entities, relations, preferences, decisions.",
+    "instructions": "Extraction instructions by kind: entities, relations, preferences, decisions.",
     "k": "Most seed entities to start from.",
     "key": "What the preference is about, such as editor.",
     "kind": "Whether the type is an entity type or a relation type.",
@@ -109,7 +109,7 @@ OPTIONS: dict[str, str] = {
     "paths": "Directories inside the server's working directory, or git URLs when the server allows them.",
     "placeholder": "true lists only placeholders, false only the rest.",
     "placeholders": "Store a placeholder for an entity a fact names that does not exist, instead of failing.",
-    "prompts": "Extraction prompt templates for this call, by kind: entities, relations, preferences, decisions.",
+    "prompts": "Extraction prompt templates by kind, as in instructions.",
     "properties": "JSON properties to store on the record.",
     "query": "Text to search the graph for.",
     "question": "The question to check.",
@@ -121,12 +121,12 @@ OPTIONS: dict[str, str] = {
     "remove_properties": "Property keys to drop.",
     "replace_source": "Treat the text as the new content of source_id and retire what only its older versions stated.",
     "rerank": "How to reorder results by relevance; default the server's level.",
-    "resolver": "How to match new entities to stored ones; default the server's resolver.",
+    "resolver": "How to match new entities to stored ones; default the server's.",
     "restate": "With replace_source and facts, false when this call adds facts to a version already started.",
     "retired_before": f"Also drop relation versions retired before this time, {_TIME}.",
     "revision": "Version number to correct; default the current one.",
-    "schema": "SelfGraph schema object to use for this call instead of the server's.",
-    "schema_mode": "How strictly to check facts against the schema; default the server's mode.",
+    "schema": "SelfGraph schema object to use instead of the server's.",
+    "schema_mode": "How strictly to check facts against the schema; default the server's.",
     "scip": "SCIP index files inside the server's working directory, built for the project beforehand.",
     "seeds": "How to find the seed entities; default the server's level.",
     "set_properties": "Properties to add or change.",
@@ -161,7 +161,7 @@ OPTIONS: dict[str, str] = {
     "value": "JSON value to fill in, for action default.",
     "value_entity": "Id of the entity preferred or not.",
 }
-_DEFAULT_TIME = {"event_time": f"Default time the facts became true, {_TIME}, for those with none of their own."}
+_DEFAULT_TIME = {"event_time": f"When facts with no event_time became true, {_TIME}."}
 _NEW_VERSION_TIME = {"event_time": f"When the new version became true, {_TIME}; omit it to keep the current time."}
 TOOL_OPTIONS: dict[str, dict[str, str]] = {
     "certify_relation": {"note": "Why the relation was verified, kept with the certification."},
@@ -211,7 +211,7 @@ TOOL_OPTIONS: dict[str, dict[str, str]] = {
     "maintenance_prune": {"types": "Entity types to match."},
     "neighbors": {"limit": "Most entities to return."},
     "retype_entity": {"type": "New entity type."},
-    "run_cypher": {"query": "Cypher statement that only reads."},
+    "run_cypher": {"limit": "Most rows to return.", "query": "Cypher statement that only reads."},
     "retrieve": {
         "relation_types": "Relation types to walk and keep; default all.",
         "types": "Entity types to keep, and the relations among them; default all.",
@@ -312,6 +312,11 @@ TOOL_RESULTS: dict[str, Any] = {
 }
 
 
+UNTYPED_OUTPUTS: dict[str, dict[str, Any]] = {
+    "run_cypher": {"type": "object", "properties": {"truncated": {"type": "boolean"}}},
+}
+
+
 def _wire(node: Any, named: bool = False) -> Any:
     """Shape a JSON Schema as results are sent: no titles, and no field required that is left out when null or empty.
 
@@ -345,7 +350,7 @@ def output_schema(tool: str) -> dict[str, Any]:
     @return (dict[str, Any]): the JSON Schema; a plain object for a tool with no typed result.
     """
     if tool not in TOOL_RESULTS:
-        return {"type": "object"}
+        return UNTYPED_OUTPUTS.get(tool, {"type": "object"})
     kind = TOOL_RESULTS[tool]
     if not isinstance(kind, type) or not issubclass(kind, BaseModel):
         text = "What the tool found; null when a single record does not exist."

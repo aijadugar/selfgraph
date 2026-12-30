@@ -47,6 +47,7 @@ L_ENTITY_KEY = "EntityKey"
 L_WRITE_GENERATION = "WriteGeneration"
 L_SCHEDULE = "GraphSchedule"
 L_SOURCE_COUNT = "SourceCountWitness"
+L_CODE_INDEX = "CodeIndexState"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -80,6 +81,7 @@ LABELS = (
     L_WRITE_GENERATION,
     L_SCHEDULE,
     L_SOURCE_COUNT,
+    L_CODE_INDEX,
 )
 EDGE_TYPES = frozenset(
     {
@@ -143,6 +145,15 @@ def now() -> datetime:
         wall, last = datetime.now(timezone.utc), _LAST_NOW[0]
         _LAST_NOW[0] = wall if wall + _CLOCK_SLACK < last else max(wall, last + timedelta(microseconds=1))
         return _LAST_NOW[0]
+
+
+def reset_clock() -> None:
+    """Forget the last time now() took, so tests that freeze the clock get the same times whatever ran before.
+
+    @return (None): nothing.
+    """
+    with _NOW_LOCK:
+        _LAST_NOW[0] = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def aware(dt: datetime) -> datetime:

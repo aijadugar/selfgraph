@@ -384,8 +384,10 @@ await graph.retrieve(entity_ids=["service:auth"], depth=2, budget_tokens=1500)
 await graph.retrieve(null, { entity_ids: ["service:auth"], depth: 2, budget_tokens: 1500 });
 ```
 
-- The given entities are the seeds, each at score 1, in the order given, and
-  all of them stay in `result.seeds`: `k` does not cut them.
+- Each visible entity seeds at score 1, in the order given. `k` does not cut them.
+  With `as_of` or `known_at`, the same visibility rules apply as for a query.
+  If all the given entities were stored later and none are visible, the result
+  is empty with `reason="stored_later"`.
 - Ids are canonicalized as `neighbors` does, so `Service:Auth` is
   `service:auth`; a repeated id seeds once.
 - A missing id raises `NotFoundError`, and an empty list raises
@@ -527,8 +529,8 @@ versions and that no current relation names, such as a function of a deleted
 file. An entity with no evidence, such as one created by hand, still seeds.
 The check runs on the best ranked entities first and widens only until `k`
 remain, so its cost follows `k`, not the number of matching entities.
-Reading `as_of` a time keeps such entities, and `entity_ids` seeds whatever it
-names.
+Reading `as_of` a time keeps such entities, and `entity_ids` still seeds them
+if they are visible at the requested time.
 
 **Embeddings.** Pass any object with an async `embed(texts)` that returns one
 vector per text. SelfGraph ships no embedder. It stores each entity's vector in

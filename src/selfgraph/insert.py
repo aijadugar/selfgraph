@@ -17,7 +17,7 @@ from ._redact import Redact, Redactor, redacted_warning, redactor
 from ._serde import L_SOURCE_VERSION, now
 from ._telemetry import counted
 from ._tracing import insert_attributes, sync_attributes, traced_method
-from .code._index import _current_versions, _retired
+from .code._index import _held_sources, _retired
 from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.chunking import Chunking, chunk_sizes, require_chunking
 from .extraction.extractor import LLMExtractor
@@ -47,6 +47,7 @@ from .models import (
     _NoOptions,
     as_input,
     check_options,
+    tool_signatures,
 )
 from .provenance import applied_fields, check_quotes, find_moves, move_source, version_fields
 from .resolution import EntityResolver, ResolverMode
@@ -63,6 +64,7 @@ _SYNC_PAGE = 100
 _STOPS_SYNC = frozenset({"llm_auth_failed", "llm_model_not_found", "missing_package"})
 
 
+@tool_signatures
 class Insert:
     def __init__(self, client: SelfGraph) -> None:
         self._c = client
@@ -593,7 +595,7 @@ class Insert:
             if remove_missing and not force:
                 moves = await self._moves(given, sources, folder or "", path, sizes, rules, fresh)
             blank = [source_id for source_id, text in given if not text.strip()]
-            held = await _current_versions(await self._c._reader(), ns, blank) if blank else {}
+            held = await _held_sources(await self._c._reader(), ns, blank) if blank else set()
             masked_texts: dict[str, str] = {}
             single: dict[str, dict] = {}
             for position, (source_id, text) in enumerate(given, 1):
@@ -695,7 +697,7 @@ class Insert:
                         f"not from {path}"
                     )
                     warnings.append(InsertWarning(code="folder_conflict", message=message))
-                live = await _current_versions(reader, ns, missing) if other is None else {}
+                live = await _held_sources(reader, ns, missing) if other is None else set()
                 for source_id in (source_id for source_id in missing if source_id in live):
                     await self._remove(source_id, synced, warnings, active, contradiction, dry_run)
             return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)

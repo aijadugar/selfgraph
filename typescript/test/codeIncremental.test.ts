@@ -18,9 +18,11 @@ import type { GraphAccess } from "../src/access.js";
 import { watchCode } from "../src/cli.js";
 import * as files from "../src/code/files.js";
 import { available } from "../src/code/parse.js";
-import type { CodeFile, CodeIndexResult, SelfGraph } from "../src/index.js";
+import { type CodeFile, type CodeIndexResult, KuzuStore, SelfGraph } from "../src/index.js";
 import { epochMicros } from "../src/internal/time.js";
 import { boundedCodeIndex, callTool, close, configure } from "../src/mcp.js";
+import { currentVersions } from "../src/ops.js";
+import * as provenance from "../src/provenance.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
@@ -69,6 +71,87 @@ describe.skipIf(!available("python"))("incremental code index", () => {
   const uri = tempKuzu("sg-code-mcp-");
   afterAll(close);
   beforeAll(buildCli);
+
+  for (const point of ["recordSource", "linkVersion"] as const) {
+    const path = tempKuzu("sg-code-retry-");
+    it(`retries an unlinked version after interruption at ${point}`, async () => {
+      const root = tree(join(dir, point), { "a.py": "def twice(x):\n    return x * 2\n" });
+      const error = new Error("interrupted index");
+      const record = provenance.recordSource;
+      const spy =
+        point === "recordSource"
+          ? vi.spyOn(provenance, point).mockImplementationOnce(async (...args) => {
+              await record(...args);
+              throw error;
+            })
+          : vi.spyOn(provenance, point).mockRejectedValueOnce(error);
+      try {
+        await using graph = new SelfGraph(new KuzuStore(path));
+        await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
+      } finally {
+        spy.mockRestore();
+      }
+
+      await using graph = new SelfGraph(new KuzuStore(path));
+      const { graph: access } = graph.code as unknown as { graph: GraphAccess };
+      const linked = () => access.read((store, ns) => currentVersions(store, ns, "a.py"));
+      expect(await linked()).toEqual([]);
+      tree(root, { "b.py": "def other():\n    pass\n" });
+      const retry = await graph.code.index(root);
+      expect(statuses(retry)).toEqual({ "a.py": "added", "b.py": "added" });
+      expect(await linked()).toEqual([retry.files[0]!.source_version]);
+      const source = await graph.sources.get("a.py");
+      expect([source?.versions.length, source?.entities, source?.relations]).toEqual([1, 2, 1]);
+      expect((await graph.code.index(root)).files.map((f) => f.status)).toEqual(["unchanged", "unchanged"]);
+    });
+  }
+
+  const interrupted = tempKuzu("sg-code-deleted-");
+  it("retires a file deleted after an interrupted index", async () => {
+    const root = tree(join(dir, "interrupted"), { "b.py": "def other():\n    pass\n" });
+    const error = new Error("interrupted index");
+    const record = provenance.recordSource;
+    {
+      await using graph = new SelfGraph(new KuzuStore(interrupted));
+      await graph.code.index(root);
+    }
+
+    for (const name of ["b.py", "a.py"]) {
+      tree(root, { [name]: "def twice(x):\n    return x * 2\n" });
+      const spy =
+        name === "b.py"
+          ? vi.spyOn(provenance, "recordSource").mockImplementationOnce(async (...args) => {
+              await record(...args);
+              throw error;
+            })
+          : vi.spyOn(provenance, "linkVersion").mockRejectedValueOnce(error);
+      try {
+        await using graph = new SelfGraph(new KuzuStore(interrupted));
+        await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
+      } finally {
+        spy.mockRestore();
+      }
+
+      rmSync(join(root, name));
+      await using graph = new SelfGraph(new KuzuStore(interrupted));
+      const relations = async () => (await graph.relations.list({ from_entity: `file:${name}` })).items;
+      expect(await relations()).toHaveLength(1);
+      expect(statuses(await graph.code.index(root))).toEqual({ [name]: "removed" });
+      expect(await relations()).toEqual([]);
+      expect(statuses(await graph.code.index(root))).toEqual({});
+    }
+
+    await using graph = new SelfGraph(new KuzuStore(interrupted));
+    const spy = vi.spyOn(provenance, "linkVersion").mockRejectedValueOnce(error);
+    try {
+      const stopped = await graph.insert.sync({ "note.md": "Ann works at Acme." });
+      expect(stopped.sources.map((s) => s.status)).toEqual(["failed"]);
+    } finally {
+      spy.mockRestore();
+    }
+    const emptied = await graph.insert.sync({ "note.md": "" });
+    expect(emptied.sources.map((s) => [s.source_id, s.status])).toEqual([["note.md", "removed"]]);
+  });
 
   it.skipIf(!available("go"))("follows the methods in other files for a Go interface link", async () => {
     const saved = "package p\n\nfunc (d *Disk) Save() error { return nil }\n";

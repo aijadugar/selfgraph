@@ -276,19 +276,31 @@ same ids and records as every other store.
   node table note each entity any writer adds, changes, or deletes, older
   releases included, and the next `check_answerable` updates their rows first.
   A read-only file with such notes pending reads every entity.
-- A word index (`passage_chunks_v1`, `passage_words_v1`, `passage_orders_v1`)
-  holds the word stems of each chunk, so `search` and `retrieve` without `as_of`
-  read only the words a question uses instead of every chunk. The ranking is the
-  same as a full read. Each stem is kept as a salted number, not as a readable
-  word. Triggers note each chunk any writer adds, changes, or deletes, and the
-  next `search` or `retrieve` indexes those first, 500 chunks per transaction.
-  Writes of the same process run between the batches of the chunks that waited
-  when the read began. They then wait for one last turn, which adds the chunks
-  written meanwhile. Another process can write between any two batches. The
-  first read after a large load, or on a file made before the index existed,
-  takes longer: about a minute for 25,000 chunks. A read-only file without the
-  index, or with such notes pending, reads every chunk. The index adds about 18%
-  to the file. Deleting a chunk takes its words out in the same transaction.
+- A word index (`passage_chunks_v2`, `passage_words_v2`, `passage_orders_v2`,
+  `passage_vocabulary_v2`) holds the word stems of each chunk, so `search` and
+  `retrieve` without `as_of` read only the words a question uses instead of
+  every chunk. The ranking is the same as a full read. Each stem is kept as a
+  salted number, not as a readable word. Triggers note each chunk any writer
+  adds, changes, or deletes, and the next `search` or `retrieve` indexes those
+  first, 500 chunks per transaction. Writes of the same process run between the
+  batches of the chunks that waited when the read began. They then wait for one
+  last turn, which adds the chunks written meanwhile. Another process can write
+  between any two batches. The first read after a large load, or on a file made
+  before the index existed, takes longer: about a minute for 25,000 chunks. A
+  read-only file without the index, or with such notes pending, reads every
+  chunk. An open store keeps the list of a namespace's current chunks (their
+  ids and digests, no text, for at most 40,000 chunks) and reads it again after
+  any write to the file, by itself or by another process. The index adds about
+  9% to a file with extracted facts, and about 80% with `extraction="off"`.
+  Deleting a chunk takes its words out in the same transaction. The number in
+  the table names changes with the word rules or the layout. A release removes
+  indexes with a lower number only at the moment it builds its own, never
+  later. So when an older release opens the file again, it builds its index
+  once more, and from then on both stay and neither is built again. The next
+  higher number removes them all. A graph that was open when a newer release
+  removed its index reads every chunk until it is opened again, and so does a
+  read-only file with only another number. Release 0.4.0 has no word index and
+  reads every chunk; the triggers note what it writes.
 - The file does not shrink after `maintenance.prune`, `drop_namespace`, or
   `sources.erase`: SQLite keeps the freed pages and reuses them for later
   writes. To give the space back, close every graph and process that has the
@@ -1254,8 +1266,7 @@ You do the setup. Self Graph never changes anything in your database.
    ```python
    import asyncio
 
-   from selfgraph import SelfGraph
-   from selfgraph.stores.pg_hydradb import PgHydraDBStore
+   from selfgraph import PgHydraDBStore, SelfGraph
 
 
    async def main():

@@ -1,13 +1,37 @@
 import asyncio
 import inspect
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
+from typing import Any, TypeVar
 
+from pydantic import BaseModel, JsonValue
+
+from ._serde import reset_clock
 from .errors import StoreError
 from .protocols import GraphStore
 
-__all__ = ["StoreFactory", "store_contract"]
+__all__ = ["WALL_CLOCK_FIELDS", "FakeLLM", "StoreFactory", "reset_clock", "scrub_times", "store_contract"]
+
+T = TypeVar("T", bound=BaseModel)
+
+WALL_CLOCK_FIELDS = frozenset(
+    {
+        "at",
+        "certified_at",
+        "created_at",
+        "deleted_at",
+        "exported_at",
+        "invalidated_at",
+        "invalidated_known_at",
+        "now",
+        "relevance_at",
+        "retired_at",
+        "reverted_at",
+        "until",
+        "updated_at",
+    }
+)
 
 StoreFactory = Callable[[], GraphStore | Awaitable[GraphStore]]
 
@@ -251,3 +275,54 @@ def store_contract(factory: StoreFactory) -> dict[str, Callable[[], None]]:
         The cases by name, each a function that runs one case to completion.
     """
     return {case.__name__: partial(_run, factory, case) for case in _CASES}
+
+
+_USER_FIELDS = frozenset({"properties", "metadata", "external_ids"})
+
+
+class FakeLLM:
+    """An LLMClient for tests that returns prepared replies instead of calling a model.
+
+    Each output model SelfGraph asks for has one field, such as `entities` for the entities pass or `same`
+    for entity resolution. The reply fills that field from `replies`, or with an empty list when it has none.
+
+    Args:
+        replies: the value of each output field, such as {"entities": [{"type": "Person", "name": "Ann"}]}.
+    """
+
+    def __init__(self, replies: Mapping[str, Any] | None = None) -> None:
+        self.replies = dict(replies or {})
+        self.calls: list[dict[str, str]] = []
+
+    async def generate(self, *, system: str, user: str, output: type[T]) -> T:
+        """Record the prompt and return the prepared reply for the output's fields.
+
+        @param system (str): the system prompt.
+        @param user (str): the user prompt.
+        @param output (type[T]): the model the reply must validate against.
+        @return (T): the reply.
+        """
+        self.calls.append({"system": system, "user": user})
+        return output.model_validate({name: self.replies.get(name, []) for name in output.model_fields})
+
+
+def scrub_times(value: Any) -> JsonValue:
+    """Turn a result into JSON with every wall-clock field that has a value replaced by "<time>", for snapshot tests.
+
+    Args:
+        value: a result model, or lists and mappings of them.
+
+    Returns:
+        The JSON form of the value, with each key in WALL_CLOCK_FIELDS that is not null set to "<time>". What you
+        stored in properties, metadata, and external_ids stays as it is.
+    """
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    if isinstance(value, Mapping):
+        return {
+            k: "<time>" if k in WALL_CLOCK_FIELDS and v is not None else v if k in _USER_FIELDS else scrub_times(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [scrub_times(v) for v in value]
+    return value

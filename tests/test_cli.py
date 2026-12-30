@@ -1621,7 +1621,15 @@ def test_cli_flag_aliases_units_read_only_query_and_json_diff(capsys, tmp_path):
     assert main([*store, "diff", "--since", "1d"]) == 0
     assert "entities_created" in json.loads(capsys.readouterr().out)
     assert main([*store, "query", "MATCH (n) DETACH DELETE n", "--read-only"]) == 2
-    assert capsys.readouterr().err.startswith("error[read_only_query]: query is read-only: it runs a single read")
+    assert capsys.readouterr().err.startswith(
+        "error[read_only_query]: query is read-only and refused DETACH; to write, run it without --read-only "
+        "(or SELFGRAPH_READ_ONLY), and backtick-quote a name that is only an alias. "
+    )
+    assert main([*store, "query", "RETURN 'open", "--read-only"]) == 2
+    assert capsys.readouterr().err.startswith(
+        "error[read_only_query]: query is read-only and refuses a query that engines can read in different ways: close "
+        "the string, backtick name, or block comment that has no end\n"
+    )
     seconds = build_parser().parse_args(["sync", "d", "--watch", "--watch-interval", "1m"]).watch_interval
     assert (seconds, build_parser().parse_args(["sync", "d", "--watch-interval", "5"]).watch_interval) == (60, 5)
 

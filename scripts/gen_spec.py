@@ -82,6 +82,8 @@ def render_mcp() -> tuple[str, list[str]]:
         options[tool] = spec.tool_options(tool, names)
         own = {"facts"} if tool.endswith("_facts") else set()
         problems += [f"{tool}.{name}: no description" for name in names if name not in {*options[tool], *own}]
+        if tool in spec.UNTYPED_OUTPUTS:
+            outputs[tool] = spec.output_schema(tool)
         if tool in spec.TOOL_RESULTS:
             schema = spec.output_schema(tool)
             defs |= schema["$defs"]
@@ -90,7 +92,7 @@ def render_mcp() -> tuple[str, list[str]]:
     tables = (
         ("Record<string, string>", options),
         ("object", defs),
-        ("{ $defs: string[]; [key: string]: unknown }", outputs),
+        ("{ $defs?: string[]; [key: string]: unknown }", outputs),
     )
     for name, (kind, rows) in zip(("TOOL_OPTIONS", "RESULT_MODELS", "TOOL_OUTPUTS"), tables, strict=True):
         body = [f"  {key}: {json.dumps(value, ensure_ascii=False)}," for key, value in rows.items()]

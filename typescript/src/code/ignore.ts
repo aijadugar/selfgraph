@@ -5,6 +5,7 @@ export interface Rule {
   pattern: Glob;
   negate: boolean;
   dirOnly: boolean;
+  raw: string;
 }
 
 const CLASSES: ReadonlyMap<string, Array<[number, number]>> = new Map(
@@ -136,6 +137,7 @@ export function parseRules(text: string, base: string): Rule[] {
     let line = raw.replace(/\r+$/, "");
     while (line.endsWith(" ") && !line.endsWith("\\ ")) line = line.slice(0, -1);
     if (!line || line.startsWith("#")) continue;
+    const source = line;
     const negate = line.startsWith("!");
     if (negate || line.startsWith("\\!") || line.startsWith("\\#")) line = line.slice(1);
     const dirOnly = line.endsWith("/");
@@ -150,7 +152,7 @@ export function parseRules(text: string, base: string): Rule[] {
     } catch {
       continue;
     }
-    rules.push({ base, pattern, negate, dirOnly });
+    rules.push({ base, pattern, negate, dirOnly, raw: source });
   }
   return rules;
 }

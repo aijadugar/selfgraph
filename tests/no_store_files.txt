@@ -1,3 +1,4 @@
+tests/test_api_surface.py
 tests/test_citations_cjk.py
 tests/test_code_bindings.py
 tests/test_code_calls.py

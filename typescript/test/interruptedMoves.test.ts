@@ -395,7 +395,10 @@ function suite(spec: StoreSpec) {
         expect(err, name).toMatchObject({ code: "unfinished_move", message });
       }
       await OPS[op]!(g);
-      expect(await state(g)).toEqual(want);
+      const facts = (await state(g)) as unknown[][];
+      const evidence = facts.pop() as Array<[string, string, unknown]>;
+      expect(evidence.filter(([, sourceId]) => !sourceId).map(([id]) => id)).toEqual([target]);
+      expect([...facts, evidence.filter(([, sourceId]) => sourceId)]).toEqual(want);
     },
     600_000,
   );

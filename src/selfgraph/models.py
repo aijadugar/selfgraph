@@ -1,3 +1,4 @@
+import inspect
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import date, datetime, timezone
@@ -252,8 +253,26 @@ def key_hint(key: str, valid: list[str], noun: str = "keys") -> str:
     return hint
 
 
+_C = TypeVar("_C", bound=type)
+
+
 class _NoOptions(TypedDict):
     pass
+
+
+def tool_signatures(cls: _C) -> _C:
+    """Hide an empty **options from each public method's runtime signature, so a tool built from it sees real arguments.
+
+    @param cls (type): the class whose methods to fix in place.
+    @return (type): the same class.
+    """
+    for name, fn in vars(cls).items():
+        if not name.startswith("_") and inspect.isfunction(fn):
+            sig = inspect.signature(fn, eval_str=True)
+            params = [p for p in sig.parameters.values() if get_args(p.annotation) != (_NoOptions,)]
+            if len(params) < len(sig.parameters):
+                fn.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+    return cls
 
 
 def check_options(method: str, given: Iterable[str], allowed: Iterable[str]) -> None:

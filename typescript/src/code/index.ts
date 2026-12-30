@@ -2,11 +2,12 @@ import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
 import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId } from "../ids.js";
 import type { Insert } from "../insert.js";
+import { activeGenTrack } from "../internal/execution.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
 import { countMethods } from "../internal/telemetry.js";
 import { now } from "../internal/time.js";
 import { codeIndexAttributes, traced } from "../internal/tracing.js";
-import { L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION } from "../labels.js";
+import { L_ENTITY, L_EVIDENCE, L_SOURCE, L_SOURCE_VERSION, R_HAS_VERSION } from "../labels.js";
 import {
   type ChangeImpactResult,
   type CodeFile,
@@ -41,6 +42,7 @@ import {
   suggestKey,
   typeName,
 } from "../validate.js";
+import * as cache from "./cache.js";
 import {
   type CommitFacts,
   commitFacts,
@@ -56,7 +58,7 @@ import { COMMIT_SOURCE, withUserConfig, workTreeCommit } from "./git.js";
 import { ignored, parseRules } from "./ignore.js";
 import { LANGUAGES, languageFor } from "./languages.js";
 import type { FileModel, ResolvedEdge } from "./model.js";
-import { available, parseFile } from "./parse.js";
+import * as parse from "./parse.js";
 import { withRoots } from "./remote.js";
 import { resolve } from "./resolve.js";
 import { ReadIndexes, readIndexes, type ScipIndex } from "./scip.js";
@@ -247,27 +249,56 @@ interface RunOutput {
 type SourceState = [Map<string, Record<string, unknown>>, Map<string, string[]>];
 
 /**
- * Read the versions no other version replaced of many sources at once, oldest first per source.
+ * Read the linked versions no other version replaced of many sources at once, oldest first per source.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
  * @param sourceIds (string[]): the source ids.
  * @return (Map<string, string[]>): each source's current version ids, for the sources that have any.
  */
-export async function currentVersions(
+async function currentVersions(
   store: GraphPrimitives,
   ns: string,
   sourceIds: string[],
 ): Promise<Map<string, string[]>> {
-  const rows = await ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", sourceIds);
+  if (sourceIds.length === 1) {
+    const source = sourceIds[0]!;
+    const current = await ops.currentVersions(store, ns, source);
+    return current.length ? new Map([[source, current]]) : new Map();
+  }
+  const sources = new Map(sourceIds.map((source) => [sourceNodeId(source), source]));
+  const linked = new Map<string, string>();
+  for (const from_in of ops.batches([...sources.keys()])) {
+    const links = await ops.allEdges(store, ns, {
+      from_label: L_SOURCE,
+      to_label: L_SOURCE_VERSION,
+      type: R_HAS_VERSION,
+      from_in,
+    });
+    for (const edge of links) linked.set(edge.to_id, sources.get(edge.from_id)!);
+  }
+  const rows = [...(await ops.nodesById(store, ns, L_SOURCE_VERSION, [...linked.keys()])).values()];
   const versions = new Map<string, string[]>();
   rows.sort((a, b) => comparePy(String(a.created_at), String(b.created_at)) || comparePy(String(a.id), String(b.id)));
   for (const row of rows) {
-    if (row.replaced_by != null) continue;
+    if (row.replaced_by != null || linked.get(String(row.id)) !== row.source_id) continue;
     const id = String(row.source_id);
     versions.set(id, [...(versions.get(id) ?? []), String(row.id)]);
   }
   return versions;
+}
+
+/**
+ * Pick the sources with something to retire: a version no other replaced, linked or left unlinked by a stopped run.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param sourceIds (string[]): the source ids.
+ * @return (Set<string>): the ids of the sources that hold such a version.
+ */
+export async function heldSources(store: GraphPrimitives, ns: string, sourceIds: string[]): Promise<Set<string>> {
+  const rows = await ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", sourceIds);
+  return new Set(rows.filter((row) => row.replaced_by == null).map((row) => String(row.source_id)));
 }
 
 class SourceTaken extends Error {}
@@ -618,16 +649,29 @@ export class Code {
       if (remote.has(path)) prefixes[i] = `${remote.get(path)}/`;
     }
     const indexes = scipIndexes(options.scip);
-    const stored = await this.indexed();
-    const indexed = new Set(stored.values());
+    const indexed = await this.indexedPaths(selected);
+    const available = cache.memoAvailable();
     const found = await walk(real, prefixes, { languages: selected, patterns, limits: bounds, available, indexed });
+    const commits = withUserConfig((config) => real.map((root) => workTreeCommit(root, config)));
+    const outRoots = real.map((path) => remote.get(path) ?? path);
+    const meta = {
+      roots: outRoots,
+      prefixes,
+      languages: selected,
+      patterns,
+      remove_missing: removeMissing,
+      scip: indexes.map((i) => [i.path, i.digest]),
+    };
+    const [digest, genBefore, hit] = await cache.checkCache(this.graph, meta, found, commits, bounds, available);
+    if (hit !== null) return hit;
+    const stored = await this.indexed();
     const skipped: CodeSkip[] = [...found.skipped];
     const notices: CodeNotice[] = [...found.notices];
     const parsed: FileModel[] = [];
     for (const source of found.files) {
       let model: FileModel;
       try {
-        model = await parseFile(source);
+        model = await parse.parseFile(source);
       } catch {
         if (!source.context) {
           skipped.push({ path: source.source_id, reason: "unparsable", message: "the parser could not read it" });
@@ -678,17 +722,19 @@ export class Code {
         );
       }
     }
-    const commits = withUserConfig((config) => real.map((root) => workTreeCommit(root, config)));
     const files: CodeFile[] = [];
     const warnings: InsertWarning[] = [];
     const out: RunOutput = { files, warnings, skipped };
     warnings.push(...rootChanged(stored, gone, removeMissing, chosen.length));
-    await this.write(facts, gone, out);
-    if (removeMissing) await this.remove([...new Set(gone.values())], out);
-    await this.mark(chosen, commits, patterns);
+    const track: [string | null, boolean, boolean, object] = [genBefore, true, false, this.graph];
+    await activeGenTrack.run(track, async () => {
+      await this.write(facts, gone, out);
+      if (removeMissing) await this.remove([...new Set(gone.values())], out);
+      await this.mark(chosen, commits, patterns);
+    });
     warnings.push(...grammarMissing(skipped));
-    return {
-      roots: real.map((path) => remote.get(path) ?? path),
+    const result: CodeIndexResult = {
+      roots: outRoots,
       files: files.sort((a, b) => comparePy(a.path, b.path)),
       skipped: skipped.sort((a, b) => comparePy(a.path, b.path)),
       notices: notices.sort((a, b) => comparePy(a.path, b.path) || (a.line ?? 0) - (b.line ?? 0)),
@@ -696,6 +742,14 @@ export class Code {
       warnings,
       totals: totalsOf(files, skipped, calls),
     };
+    const counts = [found.files.length, facts.length] as const;
+    await cache.saveCache(this.graph, [digest, track[0], track[1], track[2]], counts, result);
+    return result;
+  }
+
+  /** Return stored file paths when filtering languages. @param selected (readonly string[] | null): languages. @return (Promise<Set<string> | undefined>): paths. */
+  private async indexedPaths(selected: readonly string[] | null): Promise<Set<string> | undefined> {
+    return selected !== null ? new Set((await this.indexed()).values()) : undefined;
   }
 
   /**
@@ -881,18 +935,26 @@ export class Code {
   }
 
   /**
-   * Retire the sources of indexed files that are gone, keeping one that another insert wrote to.
+   * Retire the sources of indexed files that are gone, linked or left unlinked by a stopped run, keeping one that another insert wrote to.
    *
    * @param paths (string[]): the source ids.
    * @param out (RunOutput): the run's file statuses, warnings, and skipped files, appended to.
    * @return (Promise<void>): nothing.
    */
   private async remove(paths: string[], { files, warnings, skipped }: RunOutput): Promise<void> {
-    const versions = await this.graph.read((store, ns) => currentVersions(store, ns, paths));
+    const [held, taken] = await this.graph.read(async (store, ns) => {
+      const cur = await heldSources(store, ns, paths);
+      const ids = [...cur];
+      return [cur, new Set(ids.length ? await takenSources(store, ns, ids, "source_id", ids) : [])] as const;
+    });
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
     const settle = contradiction === "supersede" ? caps : null;
     for (const path of paths) {
-      if (!versions.has(path)) continue;
+      if (!held.has(path)) continue;
+      if (taken.has(path)) {
+        skipped.push(takenSkip(path));
+        continue;
+      }
       const at = now();
       const removed = await unlessTaken(
         path,

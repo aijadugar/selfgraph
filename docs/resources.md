@@ -713,7 +713,7 @@ await graph.decisions.create("Picked the backend", {
   `"completed"`, and so is one without a `status` that was `reversed` only
   because its [source stopped stating it](inserting.md#replacing-a-source).
   `DecisionTraceInput.status` is therefore `None` until the insert fills it. To clear a field, use `decisions.update(clear=[...])`.
-- An insert with a `source_id` does not change a decision that was first written by
+- An insert with a `source_id` does not change a decision that was also written by
   hand, with `create` or an insert without a source. It keeps every stored field,
   empty ones too, and a [`stored_kept`](errors.md#stored_kept) warning names the
   decision and the fields the source gives other values. The source still counts as
@@ -787,6 +787,7 @@ await graph.sources.erase("crm-export-2024");
 - `retire` does what `insert.sync` does for a removed file (see
   [Replacing a source](inserting.md#replacing-a-source)): a relation or
   preference only this source states is retired, a decision is marked reversed,
+  one also written without a source stays current,
   and shared facts drop it from `source_count` and lose the property values only it stated.
   Entities lose the aliases only it added. No fact is deleted, so `as_of`
   before `at` still reads them. `at` defaults to now and may not be in the
@@ -796,12 +797,14 @@ await graph.sources.erase("crm-export-2024");
   `source_id` raises `NotFoundError`.
 - `erase` removes a source for good. It retires the source first, so shared
   facts drop it from `source_count`, then deletes every relation, preference,
-  and decision whose evidence all comes from this source, with all their
-  versions, and every entity whose evidence all comes from it and that no kept
-  relation, preference, or decision references. A decision that uses a deleted
-  relation as a step goes with it, as in `relations.delete`, and is listed in
-  `erased`. A relation that a deleted one had superseded under `max_count`, or
-  that the [LLM judge](schema.md#llm-judged-contradictions) retired for it,
+  and decision that only this source wrote, with all their versions, and every
+  entity that only it wrote and that no kept relation, preference, or decision
+  references. A fact or entity also written without a source stays, with
+  `source_count` 0, and so do the values that write gave, whichever of the two
+  came first. A decision that uses a deleted relation as a step goes with it, as
+  in `relations.delete`, and is listed in `erased`. A relation that a deleted one
+  had superseded under `max_count`, or that the
+  [LLM judge](schema.md#llm-judged-contradictions) retired for it,
   comes back from its own start, as in `relations.delete`, and counts in
   `restored_relations`. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,

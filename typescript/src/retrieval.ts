@@ -7,7 +7,7 @@ import { readAtCommit } from "./code/git.js";
 import { type Bridge, CONSTRUCTION, DATA, inTests } from "./code/languages.js";
 import { plainName, unresolved } from "./code/unused.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
-import { StoreError, ValidationError } from "./errors.js";
+import { errorMessage, StoreError, ValidationError } from "./errors.js";
 import {
   canonicalEntityId,
   contentHash,
@@ -68,20 +68,32 @@ import type {
   TermCoverage,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type {
-  AnswerVocabulary,
-  EdgeRow,
-  Embedder,
-  GraphPrimitives,
-  PassageIndex,
-  PassageRow,
-  PassageSource,
-  Props,
+import {
+  type AnswerVocabulary,
+  type EdgeRow,
+  type Embedder,
+  type GraphPrimitives,
+  type PassageCorpus,
+  type PassageIndex,
+  type PassageRow,
+  PassageRows,
+  type PassageSource,
+  type PassageStems,
+  type Props,
 } from "./protocols.js";
 import { canonicalEntityType, entityTypeSpellings, type ParsedSchema, relationTypeForms } from "./schema.js";
 import { lookupSeeds, typeKeep } from "./seedScan.js";
 import { decodeEntity } from "./serde.js";
-import { definitionIndex, expandTokens, groundedTerms, relationPhrases, schemaForms, spells, stem } from "./terms.js";
+import {
+  definitionIndex,
+  expandTokens,
+  groundedTerms,
+  relationPhrases,
+  schemaForms,
+  spells,
+  stem,
+  stemParts,
+} from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, keysOf, requireBool, requireInt, requireList, requireUnit, typeName } from "./validate.js";
 
@@ -263,6 +275,7 @@ const BM25_K1 = 0.5;
 const BM25_B = 0.65;
 const PASSAGE_BM25 = [1.6, 0.8] as const;
 const SCORE_DIGITS = 9;
+const ROUGH_ERROR = 1e-6;
 const GREP_WEIGHT = 1.0;
 const GREP_MIN_ASCII = 3;
 const POOL_FACTOR = 4;
@@ -271,7 +284,7 @@ const PPR_DAMPING = 0.5;
 const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
-const PASSAGE_CACHE = 40_000;
+export const PASSAGE_CACHE = 40_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
 type PassageDoc = [length: number, counts: Map<string, number>, seq: Uint32Array];
 const SPAN_END = 0xffffffff;
@@ -2875,8 +2888,8 @@ export class PassageScan implements PassageSource {
   async passageIndex(_ns: string, words: readonly string[]): Promise<PassageIndex> {
     const wanted = new Set(words);
     const lone = loneTerms(words);
-    const rows: PassageIndex[0] = new Map();
-    const held: PassageIndex[1] = new Map();
+    const rows = new PassageRows();
+    const held: PassageStems = new Map();
     for await (const [version, section, text, id] of this.read()) {
       const no = rows.size;
       const doc = loneDoc(lone, section, text);
@@ -2885,15 +2898,15 @@ export class PassageScan implements PassageSource {
       rows.set(no, { no, id, version, identity, quoted: quotedAs, body, length: doc[0] });
       if (rows.size <= PASSAGE_CACHE) this.docs.set(no, doc);
       else this.docs.clear();
-      const found: Array<[number, string, number]> = [];
       let first = 0;
       for (const [word, n] of doc[1]) {
-        if (wanted.has(word)) found.push([first, word, n]);
+        if (wanted.has(word)) {
+          if (!held.has(word)) held.set(word, new Map());
+          held.get(word)!.set(no, [first, n]);
+          this.orders.set(no, doc[2]);
+        }
         first += 1;
       }
-      if (!found.length) continue;
-      held.set(no, found);
-      this.orders.set(no, doc[2]);
     }
     return [rows, held];
   }
@@ -2922,6 +2935,21 @@ export class PassageScan implements PassageSource {
 }
 
 /**
+ * Look passages up, and once more when a newer release removes the word index of the file in the middle.
+ *
+ * @param look (() => Promise<T>): the whole lookup, whose second run finds no index and reads in full.
+ * @return (Promise<T>): what it found.
+ */
+async function lookAgain<T>(look: () => Promise<T>): Promise<T> {
+  try {
+    return await look();
+  } catch (exc) {
+    if (!errorMessage(exc).includes("no such table: passage_")) throw exc;
+  }
+  return look();
+}
+
+/**
  * Read the quotable passages and the query stems they hold, from the store's index or by reading every chunk.
  *
  * @param store (GraphPrimitives): the graph reader.
@@ -2944,7 +2972,155 @@ async function passageSource(
   return [scan, await scan.passageIndex(ns, [...terms])];
 }
 
+/**
+ * List the query stems a chunk holds.
+ *
+ * @param held (PassageStems): where each query stem stands, from a passage index.
+ * @param no (number): the chunk number.
+ * @return (Map<string, [number, number]>): each stem's place and count, in first-occurrence order.
+ */
+function wordsIn(held: PassageStems, no: number): Map<string, [number, number]> {
+  const found: Array<[string, [number, number]]> = [];
+  for (const [word, chunks] of held) if (chunks.has(no)) found.push([word, chunks.get(no)!]);
+  return new Map(found.sort((a, b) => a[1][0] - b[1][0]));
+}
+
+/**
+ * Measure the passages of an index, once for each read of its rows.
+ *
+ * @param rows (PassageRows): the chunks by number.
+ * @param same ((row: PassageRow) => string): the digest that chunks counted once in the corpus share, always the same one for the same rows.
+ * @return (PassageCorpus): the measures.
+ */
+function passageCorpus(rows: PassageRows, same: (row: PassageRow) => string): PassageCorpus {
+  if (rows.corpus) return rows.corpus;
+  const lengths = new Map<string, number>();
+  const texts = new Map<string, number[]>();
+  const repeats = new Set<number>();
+  for (const [no, row] of rows) {
+    const group = texts.get(row.body);
+    if (group) group.push(no);
+    else texts.set(row.body, [no]);
+    if (lengths.has(same(row))) repeats.add(no);
+    lengths.set(same(row), row.length);
+  }
+  let total = 0;
+  for (const length of lengths.values()) total += length;
+  const twins = new Map<number, number[]>();
+  for (const group of texts.values()) if (group.length > 1) for (const no of group) twins.set(no, group);
+  rows.corpus = { n: lengths.size, total, repeats, twins };
+  return rows.corpus;
+}
+
+/**
+ * List the groups of chunks with the same text that some chunks belong to, each group once.
+ *
+ * @param nos (Iterable<number>): the chunk numbers.
+ * @param twins (Map<number, number[]>): the chunks that share their text, from passageCorpus.
+ * @return (Set<number[]>): the groups, a chunk whose text no other has in one of its own.
+ */
+function twinGroups(nos: Iterable<number>, twins: Map<number, number[]>): Set<number[]> {
+  return new Set(Array.from(new Set(nos), (no) => twins.get(no) ?? [no]));
+}
+
+/**
+ * Drop the chunks that cannot be among the best k, by their BM25 score and the most a phrase bonus can add to it.
+ *
+ * @param index (PassageIndex): the chunks and where each query stem stands.
+ * @param idf (Map<string, number>): each query stem's weight.
+ * @param avgdl (number): the average length.
+ * @param twins (Map<number, number[]>): the chunks that share their text, which rank as one, from passageCorpus.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, whose bonus only a chunk with both earns.
+ * @param k (number): how many distinct texts the caller keeps.
+ * @return (Iterable<number>): the chunks to score exactly, a chunk's twins with it.
+ */
+function contenders(
+  [rows, held]: PassageIndex,
+  idf: Map<string, number>,
+  avgdl: number,
+  twins: Map<number, number[]>,
+  pairs: Array<[string, string]>,
+  k: number,
+): Iterable<number> {
+  const [k1, b] = PASSAGE_BM25;
+  const [base, slope] = [k1 * (1 - b), (k1 * b) / avgdl];
+  const rough = new Map<number, number>();
+  for (const [word, chunks] of held) {
+    const weight = idf.get(word)! * (k1 + 1);
+    for (const [no, [, n]] of chunks) {
+      rough.set(no, (rough.get(no) ?? 0) + (weight * n) / (n + base + slope * rows.get(no)!.length));
+    }
+  }
+  const alone = Float64Array.from([...rough].filter(([no]) => !twins.has(no)).map(([, score]) => score)).sort();
+  if (alone.length < k) return rough.keys();
+  const floor = alone[alone.length - k]! - ROUGH_ERROR;
+  for (const [one, other] of pairs) {
+    const [first, second] = [held.get(one), held.get(other)];
+    if (!first || !second) continue;
+    const bonus = (idf.get(one)! + idf.get(other)!) / 2;
+    for (const no of first.keys()) if (second.has(no)) rough.set(no, rough.get(no)! + bonus);
+  }
+  const kept = new Set<number>();
+  for (const [no, score] of rough) if (score >= floor) kept.add(no);
+  for (const group of twinGroups([...kept], twins)) for (const no of group) if (rough.has(no)) kept.add(no);
+  return kept;
+}
+
 type IndexScores = [scores: Map<number, number>, idf: Map<string, number>, avgdl: number];
+
+/**
+ * Score some chunks of a passage index in full, as passageScore scores their text.
+ *
+ * @param source (PassageSource): what the index was read from.
+ * @param index (PassageIndex): the chunks and the query stems each holds.
+ * @param terms (Set<string>): the query stems.
+ * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs.
+ * @param idf (Map<string, number>): each query stem's weight.
+ * @param avgdl (number): the average length.
+ * @param wanted (Iterable<number>): the chunk numbers.
+ * @param parts (Map<number, ScoreParts> | null): filled with the BM25 and phrase parts of each score, by chunk number.
+ * @return (Promise<Map<number, number>>): the scores, by chunk number, of those that hold a query stem.
+ */
+async function scoreRows(
+  source: Pick<PassageSource, "passageOrders">,
+  [rows, held]: PassageIndex,
+  terms: Set<string>,
+  pairs: Array<[string, string]>,
+  idf: Map<string, number>,
+  avgdl: number,
+  wanted: Iterable<number>,
+  parts: Map<number, ScoreParts> | null = null,
+): Promise<Map<number, number>> {
+  const chosen = new Set(wanted);
+  const places = new Map<number, Array<[string, [number, number]]>>();
+  for (const [word, chunks] of held) {
+    const [fewer, more] = chunks.size < chosen.size ? [chunks, chosen] : [chosen, chunks];
+    for (const no of fewer.keys()) {
+      if (!more.has(no)) continue;
+      if (!places.has(no)) places.set(no, []);
+      places.get(no)!.push([word, chunks.get(no)!]);
+    }
+  }
+  const counted = new Map(Array.from(places, ([no, found]) => [no, new Map(found.sort((a, b) => a[1][0] - b[1][0]))]));
+  const paired = [...counted].filter(([, found]) => pairs.some(([a, b]) => found.has(a) && found.has(b)));
+  const orders = paired.length ? await source.passageOrders(paired.map(([no]) => no)) : new Map<number, Uint32Array>();
+  const scores = new Map<number, number>();
+  for (const [no, found] of counted) {
+    const counts = new Map(Array.from(found, ([word, [, count]]) => [word, count]));
+    const score = bm25Counts(terms, idf, [rows.get(no)!.length, counts], avgdl, PASSAGE_BM25);
+    const order = orders.get(no);
+    let bonus = 0;
+    let next = false;
+    for (const [a, b] of order ? pairs : []) {
+      if (!counts.has(a) || !counts.has(b) || !follows(order!, found.get(a)![0], found.get(b)![0])) continue;
+      bonus += ((idf.get(a) ?? 0) + (idf.get(b) ?? 0)) / 2;
+      next = true;
+    }
+    scores.set(no, next ? roundScore(score + bonus) : score);
+    parts?.set(no, { words: score, substring: 0, phrase: bonus, embedding: null, rerank: null });
+  }
+  return scores;
+}
 
 /**
  * Score the chunks of a passage index that hold a query stem, as passageScore scores their text.
@@ -2955,45 +3131,31 @@ type IndexScores = [scores: Map<number, number>, idf: Map<string, number>, avgdl
  * @param pairs (Array<[string, string]>): the query's adjacent stem pairs, from queryPairs.
  * @param same ((row: PassageRow) => string): the digest that chunks counted once in the corpus share.
  * @param parts (Map<number, ScoreParts> | null): filled with the BM25 and phrase parts of each score, by chunk number.
+ * @param k (number | null): score only the chunks that can be among the best k texts, or null to score all.
  * @return (IndexScores): each such chunk's score by its number, each query stem's weight, and the average length.
  */
-async function indexedScores(
-  source: PassageSource,
+export async function indexedScores(
+  source: Pick<PassageSource, "passageOrders">,
   [rows, held]: PassageIndex,
   terms: Set<string>,
   pairs: Array<[string, string]>,
   same: (row: PassageRow) => string,
   parts: Map<number, ScoreParts> | null = null,
+  k: number | null = null,
 ): Promise<IndexScores> {
-  const lengths = new Map([...rows.values()].map((row) => [same(row), row.length]));
-  const texts = new Map([...terms].map((t) => [t, new Set<string>()]));
-  const counted = new Map<number, [Map<string, number>, Map<string, number>]>();
-  for (const [no, found] of held) {
-    found.sort((a, b) => a[0] - b[0]);
-    counted.set(no, [new Map(found.map(([, word, n]) => [word, n])), new Map(found.map(([at, word]) => [word, at]))]);
-    for (const [, word] of found) texts.get(word)!.add(same(rows.get(no)!));
+  const { n, total, repeats, twins } = passageCorpus(rows, same);
+  const df = new Map<string, number>();
+  for (const t of terms) {
+    let count = 0;
+    for (const no of held.get(t)?.keys() ?? []) if (!repeats.has(no)) count += 1;
+    df.set(t, count);
   }
-  let total = 0;
-  for (const length of lengths.values()) total += length;
-  const df = new Map([...texts].map(([t, holding]) => [t, holding.size]));
-  const [idf, avgdl] = passageWeights({ n: lengths.size, total, df });
-  const paired = [...counted].filter(([, [n]]) => pairs.some(([a, b]) => n.has(a) && n.has(b))).map(([no]) => no);
-  const orders = paired.length ? await source.passageOrders(paired) : new Map<number, Uint32Array>();
-  const scores = new Map<number, number>();
-  for (const [no, [counts, first]] of counted) {
-    const score = bm25Counts(terms, idf, [rows.get(no)!.length, counts], avgdl, PASSAGE_BM25);
-    const order = orders.get(no);
-    let bonus = 0;
-    let next = false;
-    for (const [a, b] of order ? pairs : []) {
-      if (!counts.has(a) || !counts.has(b) || !follows(order!, first.get(a)!, first.get(b)!)) continue;
-      bonus += ((idf.get(a) ?? 0) + (idf.get(b) ?? 0)) / 2;
-      next = true;
-    }
-    scores.set(no, next ? roundScore(score + bonus) : score);
-    parts?.set(no, { words: score, substring: 0, phrase: bonus, embedding: null, rerank: null });
-  }
-  return [scores, idf, avgdl];
+  const [idf, avgdl] = passageWeights({ n, total, df });
+  const wanted =
+    k === null
+      ? new Set([...held.values()].flatMap((chunks) => [...chunks.keys()]))
+      : contenders([rows, held], idf, avgdl, twins, pairs, k);
+  return [await scoreRows(source, [rows, held], terms, pairs, idf, avgdl, wanted, parts), idf, avgdl];
 }
 
 /**
@@ -3004,9 +3166,9 @@ async function indexedScores(
  * @param k (number): the most chunks to keep.
  * @return (number[]): the chunk numbers, best first, ties by chunk id.
  */
-function bestRows([rows, held]: PassageIndex, scores: Map<number, number>, k: number): number[] {
+export function bestRows([rows]: PassageIndex, scores: Map<number, number>, k: number): number[] {
   const first = new Map<string, PassageRow>();
-  for (const no of held.keys()) {
+  for (const no of scores.keys()) {
     const row = rows.get(no)!;
     const kept = first.get(row.body);
     if (!kept || comparePy(row.id, kept.id) < 0) first.set(row.body, row);
@@ -3026,15 +3188,10 @@ function bestRows([rows, held]: PassageIndex, scores: Map<number, number>, k: nu
  * @param by ("body" | "quoted"): "body" for one per text, "quoted" for one per section and text.
  * @return (number[]): the chunk numbers, best first, ties by chunk id.
  */
-function bestSections(
-  [rows, held]: PassageIndex,
-  scores: Map<number, number>,
-  k: number,
-  by: "body" | "quoted",
-): number[] {
+function bestSections([rows]: PassageIndex, scores: Map<number, number>, k: number, by: "body" | "quoted"): number[] {
   const ranked = (a: PassageRow, b: PassageRow) => scores.get(b.no)! - scores.get(a.no)! || comparePy(a.id, b.id);
   const best = new Map<string, PassageRow>();
-  for (const no of held.keys()) {
+  for (const no of scores.keys()) {
     const row = rows.get(no)!;
     const kept = best.get(row[by]);
     if (!kept || ranked(row, kept) < 0) best.set(row[by], row);
@@ -3079,7 +3236,7 @@ async function linkedRows(
   best ||= 1;
   const links: Array<[number, PassageRow, PassageRow]> = [];
   for (const [start, found] of names) {
-    const covered = new Set((held.get(start) ?? []).map(([, word]) => word));
+    const covered = wordsIn(held, start);
     const rest = new Map([...idf].map(([t, weight]) => [t, weight * (covered.has(t) ? LINK_REPEAT : 1)]));
     const shared = new Map<number, number>();
     for (const name of found) {
@@ -3094,7 +3251,7 @@ async function linkedRows(
     }
     for (const [other, weight] of shared) {
       const row = rows.get(other)!;
-      const counts = new Map([...(held.get(other) ?? [])].sort((a, b) => a[0] - b[0]).map(([, word, n]) => [word, n]));
+      const counts = new Map(Array.from(wordsIn(held, other), ([word, [, n]]) => [word, n]));
       const own = bm25Counts(terms, rest, [row.length, counts], avgdl, PASSAGE_BM25) / best;
       const score = (LINK_START * (scores.get(start) ?? 0)) / best + LINK_STEP * (own + LINK_WEIGHT * weight);
       links.push([roundScore(score), rows.get(start)!, row]);
@@ -3163,7 +3320,7 @@ async function spreadSources(
  * @param asOf (ops.AsOf | null): the point in time read, or null for now.
  * @param sources (ReadonlySet<string> | null): quote only the versions of these sources, or null for all.
  * @param read (EvidenceRead): filled with the source versions and the chunks read, by id, so supersededPassages and attachSources read them once.
- * @param pick ((found: Copies[], more: () => Copies[]) => Promise<Map<string, string>>): currentFirst, which keeps the best passages from the copies of each and reads on down the ranking when too few of them are current. A passage's copies come before those of the same text under another section, which stand in for a superseded one.
+ * @param pick ((found: Copies[], more: () => Promise<Copies[]>) => Promise<Map<string, string>>): currentFirst, which keeps the best passages from the copies of each and reads on down the ranking when too few of them are current. A passage's copies come before those of the same text under another section, which stand in for a superseded one.
  * @param meaning (Meaning | null): set when embeddings help to choose, filled with the query's vector when there are passages to score and with the similarity of each, else null.
  * @param idf (Map<string, number>): filled with each query stem's weight, so assemble can cut passages.
  * @return (Map<string, string>): passage texts and their chunk ids, in the order to quote them.
@@ -3176,7 +3333,7 @@ async function choosePassages(
   asOf: ops.AsOf | null,
   sources: ReadonlySet<string> | null,
   read: EvidenceRead,
-  pick: (found: Copies[], more: () => Copies[]) => Promise<Map<string, string>>,
+  pick: (found: Copies[], more: () => Promise<Copies[]>) => Promise<Map<string, string>>,
   meaning: Meaning | null,
   idf: Map<string, number>,
 ): Promise<Map<string, string>> {
@@ -3186,7 +3343,8 @@ async function choosePassages(
   const [rows] = index;
   const idOf = (no: number): string => rows.get(no)!.id;
   const { chunks } = read;
-  const scored = await indexedScores(source, index, terms, queryPairs(query, terms), (row) => row.identity);
+  const pairs = queryPairs(query, terms);
+  const scored = await indexedScores(source, index, terms, pairs, (row) => row.identity, null, PASSAGE_POOL);
   for (const [t, weight] of scored[1]) idf.set(t, weight);
   let order = bestSections(index, scored[0], PASSAGE_POOL, "body");
   const { capitalizedNames } = await import("./extraction/basic.js");
@@ -3208,40 +3366,50 @@ async function choosePassages(
     keep(order.slice(i, i + 1));
   }
   order = [...kept.values()];
-  const copiesOf = (nos: number[]): Map<number, string[]> => {
-    const same = new Map<string, PassageRow[]>(nos.map((no) => [rows.get(no)!.body, []]));
-    const own = new Map<string, string[]>();
-    for (const row of rows.values()) {
-      const group = same.get(row.body);
-      if (!group) continue;
-      group.push(row);
-      if (!own.has(row.quoted)) own.set(row.quoted, []);
-      own.get(row.quoted)!.push(row.id);
+  const score = async (nos: Iterable<number>): Promise<void> => {
+    const rest = [...nos].filter((no) => !scored[0].has(no));
+    for (const [no, value] of await scoreRows(source, index, terms, pairs, scored[1], scored[2], rest)) {
+      scored[0].set(no, value);
     }
+  };
+  const copiesOf = async (nos: number[]): Promise<Map<number, string[]>> => {
+    const groups = [...twinGroups(nos, passageCorpus(rows, (row) => row.identity).twins)];
+    await score(groups.filter((group) => group.length > 1).flat());
     const scoreOf = (row: PassageRow) => scored[0].get(row.no) ?? 0;
     const ranked = (a: PassageRow, b: PassageRow) => scoreOf(b) - scoreOf(a) || comparePy(a.id, b.id);
-    for (const [body, group] of same) same.set(body, group.sort(ranked).slice(0, PASSAGE_POOL));
-    const all = (row: PassageRow) => [
-      ...own.get(row.quoted)!.sort(comparePy),
-      ...same.get(row.body)!.map((other) => other.id),
-    ];
+    const best = new Map<string, string[]>();
+    const own = new Map<string, string[]>();
+    for (const group of groups) {
+      const same = group.map((no) => rows.get(no)!);
+      for (const row of same) {
+        if (!own.has(row.quoted)) own.set(row.quoted, []);
+        own.get(row.quoted)!.push(row.id);
+      }
+      const first = same.sort(ranked).slice(0, PASSAGE_POOL);
+      best.set(
+        first[0]!.body,
+        first.map((row) => row.id),
+      );
+    }
+    const all = (row: PassageRow): string[] => [...own.get(row.quoted)!.sort(comparePy), ...best.get(row.body)!];
     return new Map(nos.map((no) => [no, [...new Set(all(rows.get(no)!))]]));
   };
-  const more = (): Copies[] => {
+  const more = async (): Promise<Copies[]> => {
     const quoted = new Set([...kept.values()].map((no) => rows.get(no)!.quoted));
     const seen = new Set(kept.keys());
     const fresh: number[] = [];
     const repeats: number[] = [];
+    await score([...index[1].values()].flatMap((found) => [...found.keys()]));
     for (const no of bestSections(index, scored[0], rows.size, "quoted")) {
       const row = rows.get(no)!;
       if (quoted.has(row.quoted)) continue;
       (seen.has(row.body) ? repeats : fresh).push(no);
       seen.add(row.body);
     }
-    const copies = copiesOf([...fresh, ...repeats]);
+    const copies = await copiesOf([...fresh, ...repeats]);
     return [...copies.values()].map((cids) => cids.map((cid): [string, string] => [cid, cid]));
   };
-  const copies = copiesOf([...kept.values()]);
+  const copies = await copiesOf([...kept.values()]);
   const readTexts = async (cids: string[]): Promise<void> => {
     const unread = cids.filter((cid) => !chunks.has(cid));
     for (const [cid, chunk] of await ops.nodesById(store, ns, L_CHUNK, unread)) chunks.set(cid, chunk);
@@ -3311,14 +3479,14 @@ function blend(order: number[], scores: number[]): number[] {
 /**
  * Cut a passage to the run of whole sentences that holds the most query weight in CUT_TOKENS, the first such run.
  *
- * A line break ends a sentence, unless a line of 40 characters or more goes on with a lowercase letter, a bracket, or inline code.
+ * A line break ends a sentence, unless a line of 40 characters or more goes on with a lowercase letter, a bracket, or inline code. Only a run that starts at a sentence with a query word can weigh the most, or one just before it that weighs the same, so the tokens of other sentences are not counted.
  *
  * @param chunk (Props): the stored chunk.
  * @param idf (ReadonlyMap<string, number>): each query stem's weight, from choosePassages.
  * @param countTokens ((text: string) => number): the token counter.
  * @return ([string, number, number] | null): the cut passage under its section or its own title, and where the run starts and ends in the chunk's text, in characters, or null when the passage is short enough whole.
  */
-function cutPassage(
+export function cutPassage(
   chunk: Props,
   idf: ReadonlyMap<string, number>,
   countTokens: (text: string) => number,
@@ -3327,41 +3495,57 @@ function cutPassage(
   const body = pyStrip(chunk.text as string);
   const title = !chunk.section && body.startsWith("# ") ? body.indexOf("\n") + 1 : 0;
   const section = (chunk.section as string) || pyStrip(body.slice(2, title));
-  const spans: Array<{ start: number; end: number; size: number; stems: string[] }> = [];
+  const parts = [...idf.keys()].flatMap(stemParts);
   const lone = loneTerms(idf.keys());
+  const spans: Array<{ start: number; end: number; size?: number; stems: string[] }> = [];
   let start = title;
   for (const m of [...body.slice(title).matchAll(SENTENCE_BREAK), null]) {
     const end = m === null ? body.length : title + m.index + m[0].length;
     const text = body.slice(start, end);
     if (pyStrip(text)) {
-      const said = stemSet(tokens(codeWords(text)));
-      const stems = [...said].filter((t) => idf.has(t));
-      if (lone.length) stems.push(...loneCounts(lone, said, text, text).map(([t]) => t));
-      spans.push({ start, end, size: countTokens(text), stems });
+      const lower = text.toLowerCase();
+      const stems: string[] = [];
+      if (NON_ASCII.test(text) || parts.some((part) => lower.includes(part))) {
+        const said = stemSet(tokens(codeWords(text)));
+        stems.push(...[...said].filter((t) => idf.has(t)));
+        if (lone.length) stems.push(...loneCounts(lone, said, text, text).map(([t]) => t));
+      }
+      spans.push({ start, end, stems });
     }
     start = end;
   }
-  let best = -1;
-  let run = "";
-  let at = 0;
-  for (let i = 0; i < spans.length; i++) {
+  const reach = (i: number): [weight: number, end: number] => {
     const held = new Set<string>();
     let used = 0;
     let j = i;
-    for (; j < spans.length && (j === i || used + spans[j]!.size <= CUT_TOKENS); j++) {
-      used += spans[j]!.size;
-      for (const t of spans[j]!.stems) held.add(t);
+    for (; j < spans.length; j++) {
+      const span = spans[j]!;
+      span.size ??= countTokens(body.slice(span.start, span.end));
+      if (j > i && used + span.size > CUT_TOKENS) break;
+      used += span.size;
+      for (const t of span.stems) held.add(t);
     }
-    const score = roundScore([...held].sort(comparePy).reduce((sum, t) => sum + idf.get(t)!, 0));
-    if (score <= best) continue;
-    best = score;
-    at = spans[i]!.start;
-    run = body.slice(at, spans[j - 1]!.end);
+    return [roundScore([...held].sort(comparePy).reduce((sum, t) => sum + idf.get(t)!, 0)), j];
+  };
+  let first = 0;
+  let [best, last] = [-1, 0];
+  for (const [i, { stems }] of spans.entries()) {
+    if (!stems.length) continue;
+    const [weight, end] = reach(i);
+    if (weight > best) [first, best, last] = [i, weight, end];
   }
+  if (best < 0) [best, last] = reach(0);
+  while (first && !spans[first - 1]!.stems.length) {
+    const [weight, end] = reach(first - 1);
+    if (weight !== best) break;
+    [first, last] = [first - 1, end];
+  }
+  const at = spans[first]!.start;
+  const run = body.slice(at, spans[last - 1]!.end);
   const quote = pyStrip(run);
   const raw = chunk.text as string;
-  const first = cpLen(raw.slice(0, raw.indexOf(body) + at + run.indexOf(quote)));
-  return [quoted(section, quote), first, first + cpLen(quote)];
+  const from = cpLen(raw.slice(0, raw.indexOf(body) + at + run.indexOf(quote)));
+  return [quoted(section, quote), from, from + cpLen(quote)];
 }
 
 /**
@@ -3394,6 +3578,7 @@ async function indexedHits(
     pairs,
     (row) => row.identity,
     parts,
+    k,
   );
   const top = bestRows(index, scores, k).map((no) => rows.get(no)!);
   const read = await ops.nodesById(
@@ -3413,7 +3598,7 @@ async function indexedHits(
       section: (chunk.section as string) || "",
       text: pyStrip(chunk.text as string),
     };
-    const stems = new Set(held.get(row.no)!.map(([, word]) => word));
+    const stems = new Set(wordsIn(held, row.no).keys());
     const score = scores.get(row.no)!;
     const hit: SearchHit = {
       kind: "passage",
@@ -3696,7 +3881,7 @@ async function supersededPassages(
  * @param judge ((cids: string[]) => Promise<Set<string>>): picks the superseded ones among some chunk ids.
  * @param judged (Map<string, boolean>): whether each chunk id is superseded, filled with the ones judged here.
  * @param limit (number): the most passages to keep.
- * @param more ((() => Copies[]) | null): gives the next passages when too few are current.
+ * @param more ((() => Promise<Copies[]>) | null): gives the next passages when too few are current.
  * @return (Promise<Map<string, string>>): the passage texts kept and their chunk ids, the superseded ones last.
  */
 async function currentFirst(
@@ -3704,7 +3889,7 @@ async function currentFirst(
   judge: (cids: string[]) => Promise<Set<string>>,
   judged: Map<string, boolean>,
   limit: number,
-  more: (() => Copies[]) | null = null,
+  more: (() => Promise<Copies[]>) | null = null,
 ): Promise<Map<string, string>> {
   const settle = async (cids: string[]): Promise<void> => {
     const unknown = cids.filter((cid) => !judged.has(cid));
@@ -3719,7 +3904,7 @@ async function currentFirst(
   let size = limit;
   for (let start = 0; kept.size < limit && (start < found.length || rest !== null); ) {
     if (start >= found.length && rest !== null) {
-      found = [...found, ...rest()];
+      found = [...found, ...(await rest())];
       rest = null;
     }
     const page = found.slice(start, start + size);
@@ -4240,8 +4425,9 @@ async function evidenceSources(
   read: EvidenceRead = newEvidenceRead(),
 ): Promise<Map<string, Set<string>>> {
   const unread = ids.filter((id) => !read.rows.has(id));
-  const rows = ids.flatMap((id) => read.rows.get(id) ?? []);
-  if (unread.length) rows.push(...(await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", unread)));
+  const stored = ids.flatMap((id) => read.rows.get(id) ?? []);
+  if (unread.length) stored.push(...(await ops.nodesWhere(store, ns, L_EVIDENCE, "target_id", unread)));
+  const rows = stored.filter((row) => !ops.isHand(row));
   const wanted = [...new Set(rows.map((row) => row.source_version as string))];
   const versions = heldVersions(read, wanted);
   const missing = wanted.filter((sv) => !read.versions.has(sv));
@@ -4690,13 +4876,25 @@ function firstNumber(numbered: unknown): number {
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param entityIds (string[]): the canonical entity ids, in the order to keep them.
- * @return ([Entity, number][]): each entity with score 1; throws NotFoundError for the first missing id.
+ * @param asked (ops.AsOf | null): the requested time, or null for a default read.
+ * @param valid (Preference[] | null): the preference versions valid at asked.
+ * @return ([Entity, number][]): each visible entity with score 1; throws NotFoundError for the first missing id.
  */
-async function idSeeds(store: GraphPrimitives, ns: string, entityIds: readonly string[]): Promise<[Entity, number][]> {
+async function idSeeds(
+  store: GraphPrimitives,
+  ns: string,
+  entityIds: readonly string[],
+  asked: ops.AsOf | null,
+  valid: Preference[] | null,
+): Promise<[Entity, number][]> {
   const known = new Map<string, Entity>();
   await load(store, ns, known, entityIds);
   const missing = entityIds.find((eid) => !known.has(eid));
   if (missing !== undefined) throw await ops.missingEntity(store, ns, missing);
+  if (asked !== null) {
+    const visible = await visibleAt(store, ns, known.values(), asked, valid ?? []);
+    entityIds = entityIds.filter((eid) => visible.has(eid));
+  }
   return entityIds.map((eid) => [known.get(eid) as Entity, 1]);
 }
 
@@ -4734,7 +4932,7 @@ async function run(
   const ranked = new Map<string, Map<string, number>>();
   let seedTokens = new Set<string>();
   if (query === null) {
-    seedsScored = await idSeeds(store, ns, entityIds ?? []);
+    seedsScored = await idSeeds(store, ns, entityIds ?? [], asked, valid);
     topic = seedsScored.flatMap(([e]) => [e.name, ...e.aliases]).join(" ");
     queryTokens = tokens(topic);
     seeded = "entity_ids";
@@ -4843,8 +5041,11 @@ async function run(
       const behind = await collectPassages(store, ns, entities, dist, queryTokens, asOf, ...args);
       passages = await currentFirst(behind, judge, judged, maxPassages);
     } else {
-      const pick = (found: Copies[], more: () => Copies[]) => currentFirst(found, judge, judged, maxPassages, more);
-      passages = await choosePassages(store, ns, query, queryTokens, asOf, quotedFrom, read, pick, meaning, idf);
+      const pick = (found: Copies[], more: () => Promise<Copies[]>) =>
+        currentFirst(found, judge, judged, maxPassages, more);
+      passages = await lookAgain(() =>
+        choosePassages(store, ns, query, queryTokens, asOf, quotedFrom, read, pick, meaning, idf),
+      );
     }
   }
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
@@ -4920,9 +5121,11 @@ async function run(
   );
   const reason: RetrievalReason | null = records.length
     ? null
-    : !seedsScored.length
-      ? await emptyReason(store, ns, await unseeded(graph, store, ns, query ?? "", seeds, asked))
-      : "no_visible_context";
+    : seedsScored.length
+      ? "no_visible_context"
+      : query === null
+        ? "stored_later"
+        : await emptyReason(store, ns, await unseeded(graph, store, ns, query, seeds, asked));
   const similar = reason === "empty_graph" ? ops.similarNamespaces(ns, await ops.listNamespaces(store)) : [];
   return {
     reason,
@@ -5079,8 +5282,11 @@ async function passageHits(
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   const lone = loneTerms(terms);
-  const index = lone.length || sources !== null ? null : await passageIndex(store, ns, terms, asOf);
-  if (index !== null) return indexedHits(store, ns, index, queryTokens, k, pairs, explain);
+  const ranked = await lookAgain(async () => {
+    const index = lone.length || sources !== null ? null : await passageIndex(store, ns, terms, asOf);
+    return index && indexedHits(store, ns, index, queryTokens, k, pairs, explain);
+  });
+  if (ranked !== null) return ranked;
   let stats: CorpusStats | null = null;
   const found = new Map<string, [string, SearchPassage, PassageDoc]>();
   const seenTexts = new Set<string>();

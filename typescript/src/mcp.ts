@@ -13,16 +13,22 @@ import { neighborsMermaid, subgraphMermaid } from "./diagram.js";
 import { diffTimelineView } from "./diff.js";
 import { internalError, mcpWarningHints, SelfGraphError, surfaceHint, ValidationError } from "./errors.js";
 import { toOssie } from "./export.js";
-import { BLANK, blankLexicalTokens, checkCypherLimits, lexicalProblem } from "./internal/cypherGuard.js";
+import {
+  BLANK,
+  blankLexicalTokens,
+  CYPHER_MAX_ROWS,
+  checkCypherLimits,
+  lexicalProblem,
+} from "./internal/cypherGuard.js";
 import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
 import { comparePy, cpLen, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
+import { SessionEvidence } from "./internal/sessionEvidence.js";
 import { setEntrypoint, telemetryOwners } from "./internal/telemetry.js";
 import { summarizeError } from "./llm/index.js";
 import { RESULT_MODELS, TOOL_OPTIONS, TOOL_OUTPUTS } from "./mcpSpec.js";
 import {
-  type ContextEvidence,
   DEFAULT_STANCE,
   DEFAULT_STATUS,
   type EvidenceInput,
@@ -120,6 +126,12 @@ const WORD_OR_NUMBER = new RegExp(
 const PARAM = new RegExp(`\\$(?:[0-9]+|[${PY_WORD_CLASS}]+)`, "gu");
 const READ_OPENERS = new RegExp(`^(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)${WB_END}`, "iu");
 const LEADING_BLANK = new RegExp(`^[${PY_WS_CLASS}\\x00]+`, "u");
+const FIRST_WORD = new RegExp(`^[${PY_WORD_CLASS}]{1,40}`, "u");
+const WRITE_ADVICE = {
+  run_cypher: "use the typed tools or insert_facts for writes",
+  query: "to write, run it without --read-only (or SELFGRAPH_READ_ONLY)",
+};
+type Surface = keyof typeof WRITE_ADVICE;
 
 /**
  * Mask map keys, properties, and labels without masking aliases.
@@ -135,31 +147,47 @@ function maskCypherNames(query: string): string {
  * Reject a Cypher statement that is not a single read, as run_cypher and query --read-only do.
  *
  * @param query (string): the raw Cypher statement.
- * @param surface (string): what refuses it, such as run_cypher, for the message.
+ * @param surface (Surface): what refuses it, for the message.
  */
-export function requireRead(query: string, surface: string): void {
-  if (isBlockedQuery(query)) {
-    throw new ValidationError(lexicalProblem(query) ?? `${surface} ${READ_ONLY_RULE}`, { code: "read_only_query" });
-  }
+export function requireRead(query: string, surface: Surface): void {
+  const refusal = queryRefusal(query, surface);
+  if (refusal !== null) throw new ValidationError(refusal, { code: "read_only_query" });
 }
 
 /**
- * Reject ambiguous tokens, Unicode escapes, non-read openers, and executable write keywords in raw MCP Cypher.
+ * Name the ambiguous token, Unicode escape, write keyword, or non-read opener that raw Cypher is refused for.
  *
  * @param query (string): the raw Cypher statement.
- * @return (boolean): true when the query must be rejected.
+ * @param surface (Surface): what refuses it, for the message.
+ * @return (string | null): the error message, or null when the query only reads.
  */
-export function isBlockedQuery(query: string): boolean {
-  if (UNICODE_ESCAPE.test(query) || lexicalProblem(query) !== null) return true;
+export function queryRefusal(query: string, surface: Surface = "run_cypher"): string | null {
+  const problem = lexicalProblem(query);
+  if (problem !== null) return `${surface} is read-only and ${problem}`;
+  const refused = `${surface} is read-only and refused`;
+  if (UNICODE_ESCAPE.test(query)) return `${refused} a \\u escape; pass text that holds one as a parameter.`;
   const stripped = blankLexicalTokens(query).replace(PARAM, BLANK);
+  if (stripped.includes("\\"))
+    return `${refused} a backslash outside a string; remove it or backtick-quote the name that holds it.`;
   const words = stripped.replace(WORD_OR_NUMBER, (token: string, number?: string) => (number ? BLANK : token));
-  if (stripped.includes("\\") || WRITE_CLAUSE.test(maskCypherNames(words))) return true;
-  return maskCypherNames(stripped)
-    .split(";")
-    .some((statement) => {
-      const head = statement.replace(LEADING_BLANK, "");
-      return head.length > 0 && !READ_OPENERS.test(head);
-    });
+  const clause = WRITE_CLAUSE.exec(maskCypherNames(words));
+  if (clause)
+    return (
+      `${refused} ${clause[1]!.toUpperCase()}; ${WRITE_ADVICE[surface]}, and backtick-quote a ` +
+      "name that is only an alias. https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md lists " +
+      "every blocked keyword."
+    );
+  for (const statement of maskCypherNames(stripped).split(";")) {
+    const head = statement.replace(LEADING_BLANK, "");
+    if (!head || READ_OPENERS.test(head)) continue;
+    const word = FIRST_WORD.exec(head);
+    const opener = word ? `that begins with ${word[0]}` : "with no opening clause";
+    return (
+      `${refused} a statement ${opener}; begin with MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN, EXPLAIN, ` +
+      "or PROFILE."
+    );
+  }
+  return null;
 }
 
 type Shape = Record<string, z.ZodType>;
@@ -232,19 +260,19 @@ const WHEN = described("string", "When it became true, ISO 8601.");
 export const FACTS_SCHEMA: JsonSchema = {
   type: "object",
   description:
-    "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, as in " +
-    "{'type': 'Person', 'name': 'Ann'}, which resolves as an entity of that type and name in these facts would.",
+    "Facts to upsert. Reference an entity by id ('type:name') or by {type, name}, which resolves as an entity of " +
+    "that type and name in these facts would.",
   properties: {
     entities: items("Entities.", ["name"], {
-      id: described("string", "Entity id 'type:name'; omit to derive it from type and name."),
-      type: described("string", "Entity type, such as Person; may be left out when id is given."),
+      id: described("string", "'type:name'; omit to derive it from type and name."),
+      type: described("string", "Such as Person; optional when id is given."),
       name: described("string", "Entity name."),
       aliases: described("array", "Other names of the entity.", { items: TEXT }),
       external_ids: described("object", "Ids in other systems, by system.", { additionalProperties: TEXT }),
       properties: PROPS,
     }),
     relations: items("Relations between entities.", ["from_entity", "type", "to_entity"], {
-      id: described("string", "Relation id; omit to derive it."),
+      id: described("string", "Omit to derive it."),
       from_entity: ref("Source entity."),
       type: described("string", "Relation type, such as WORKS_AT."),
       to_entity: ref("Target entity."),
@@ -266,9 +294,9 @@ export const FACTS_SCHEMA: JsonSchema = {
       }),
     }),
     preferences: items("Preferences an entity holds.", ["subject_entity", "key", "value_entity"], {
-      id: described("string", "Preference id; omit to derive it."),
+      id: described("string", "Omit to derive it."),
       subject_entity: ref("Who holds the preference."),
-      stance: described("string", "preference or disinterest.", { enum: [...Stance.options] }),
+      stance: described("string", "Default preference.", { enum: [...Stance.options] }),
       key: described("string", "What the preference is about, such as employer."),
       value_entity: ref("The preferred entity."),
       about_entity: ref("The entity the preference is about."),
@@ -277,7 +305,7 @@ export const FACTS_SCHEMA: JsonSchema = {
       event_time: WHEN,
     }),
     decisions: items("Decision traces.", ["title"], {
-      id: described("string", "Decision id; omit to derive it."),
+      id: described("string", "Omit to derive it."),
       title: described("string", "Decision title."),
       steps: described("array", "Ids of the relations the decision followed.", { items: TEXT }),
       actor_entity: ref("Who decided."),
@@ -285,7 +313,7 @@ export const FACTS_SCHEMA: JsonSchema = {
       rationale: described("string", "Why."),
       outcome_entity: ref("The chosen entity."),
       alternative_entities: described("array", "Entities not chosen.", { items: ref("An alternative.") }),
-      status: described("string", "active, completed or reversed.", { enum: [...Status.options] }),
+      status: described("string", "State of the decision.", { enum: [...Status.options] }),
       event_time: WHEN,
     }),
     exported_at: described("string", "When export_facts wrote these facts; a record changed since keeps its values."),
@@ -293,15 +321,12 @@ export const FACTS_SCHEMA: JsonSchema = {
   additionalProperties: false,
 };
 const factsInput = z.record(z.string(), z.any()).meta(FACTS_SCHEMA);
-const SCHEMA_ARGS =
-  " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
-  " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
-  " has one, and relations in facts cannot list certifications. In the core profile, contradiction cannot be" +
-  " supersede or llm above the server's, and schema cannot set a max_count while the mode in effect retires relations.";
 const INSERT_REPLY =
-  " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
-  " held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
-  " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
+  " Below the admin profile, schema_mode cannot be looser than the server's, schema cannot replace the server's, and " +
+  "relations cannot list certifications; in core, contradiction also cannot be supersede or llm above the server's, nor " +
+  "schema set a max_count while the mode in effect retires relations." +
+  " The reply lists the first 50 ids of each kind, counts every list in counts, and sets truncated when a list was cut;" +
+  " full_result returns every full record.";
 /**
  * Refuse write arguments that would loosen the server's policy under its tool profile.
  *
@@ -603,14 +628,6 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
 }
 
 const MIN_TOKEN = 16;
-const READ_ONLY_RULE =
-  "is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
-  "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
-  "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, " +
-  "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and " +
-  "transaction or admin commands such as BEGIN, COMMIT, TERMINATE, SHOW), even as a bare alias or variable " +
-  "name (backtick-quote it), and no unicode escape (pass such text as a parameter). Use the typed " +
-  "resources or insert for writes.";
 
 const READ_INSTRUCTIONS =
   "SelfGraph is a knowledge graph built from text. To answer from it: call check_readiness once to confirm the " +
@@ -755,7 +772,7 @@ export const TOOLS: Tool[] = [
         graph.set(switched);
       } else selected.graph = switched;
       const evidence = heldEvidence();
-      evidence.length = 0;
+      evidence.clear();
       evidenceGraphs.set(evidence, switched);
       const listed = await switched.namespaces();
       const held = listed.find((n) => n.namespace === a.namespace);
@@ -773,25 +790,15 @@ export const TOOLS: Tool[] = [
   tool({
     name: "insert_text",
     description:
-      "Extract and upsert facts from text. Uses the configured LLM; with none " +
-      "configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free extractor " +
-      "is coarse. The text is always stored as a source for passages and citations; without source_id its id is " +
-      "text:<digest of the text>, so the same text maps to one source. With facts, nothing is extracted, evidence " +
-      "without a source_id cites this source, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
-      "valid time for what is extracted; metadata is stored on the source. Ids are derived from content, so a fact " +
-      "extracted again is not stored twice, and text a source already holds, with the same event_time and metadata " +
-      "and extracted with the same settings, is not extracted or written again unless force is set. It is not " +
-      "idempotent: a new extraction, with force or changed settings, can return other facts. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
-      "resolution for this call. contradiction (off, warn, supersede, llm) overrides how a relation that breaks " +
-      "a schema max_count is handled." +
-      SCHEMA_ARGS +
-      " instructions and prompts override the extraction instructions and prompt templates for this call." +
-      " replace_source (needs source_id and the write tool profile) treats the text as the new content of that" +
-      " source: relations only its older versions stated are retired, and source_diff lists the kept, added, and" +
-      " retired relation ids. restate false, with replace_source and facts, finishes a version written over" +
-      " several calls with the same text: only what older versions stated is retired." +
-      " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
-      " above its passages." +
+      "Extract facts from text and upsert them, and store the text as a source for passages and citations. With no LLM " +
+      "configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free " +
+      "extractor is coarse. With facts, nothing is extracted, evidence without a source_id cites this source, and " +
+      "instructions and prompts must be left out. Ids are derived from content, and text a source already holds, with " +
+      "the same event_time, metadata, and extraction settings, is not extracted or written again unless force is set, " +
+      "so retry a write that failed partway as it was, but correct a refused input (retryable: false) first. It is not " +
+      "idempotent: a new extraction can return other facts. replace_source (needs source_id and the write tool profile) " +
+      "treats the text as the new content of that source and retires the relations only its older versions stated. " +
+      "restate false, with replace_source and facts, finishes a version written over several calls with the same text." +
       INSERT_REPLY,
     input: {
       text: str,
@@ -841,24 +848,14 @@ export const TOOLS: Tool[] = [
   tool({
     name: "insert_facts",
     description:
-      "Idempotently upsert ready facts. Every write is an " +
-      "idempotent upsert keyed by deterministic id, so re-sending the same facts never duplicates data. " +
-      "Entity ids are 'type:name' (e.g. 'person:jane'); omit an id to have it derived. Prefer this over the " +
-      "create_* tools for bulk writes and for anything you may retry. References are validated before any " +
-      "write; the batch is atomic on transactional backends (SQLite, Neo4j, Memgraph), while auto-commit backends " +
-      "(HydraDB, Kuzu, LadybugDB, FalkorDB) apply writes incrementally, so a mid-batch failure can leave earlier writes " +
-      "in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601 or relative such as 7d) is the default valid time for " +
-      "relations, preferences, and decisions that carry none of their own. resolver (exact, default, fuzzy, or llm) overrides the " +
-      "server's entity resolution for this call; each merge is in the result's merges. contradiction (off, " +
-      "warn, supersede, llm) overrides how a relation that breaks a schema max_count is handled: warn keeps both " +
-      "and reports it, supersede retires the older relation." +
-      SCHEMA_ARGS +
-      " placeholders stores a placeholder entity for a reference that is neither in the facts nor in the graph, " +
-      "instead of failing, and reports each one as a placeholder_created warning; inserting an entity with that id " +
-      "later fills it in. Evidence without a source_id cites source_id. To keep the source text for passages and " +
+      "Idempotently upsert ready facts: entities, relations, preferences, and decisions. Entity ids are 'type:name' " +
+      "(e.g. 'person:jane'); omit an id to have it derived. References are validated before any write, and re-sending " +
+      "the same facts never duplicates data, so retry a write that failed partway as it was, but correct a refused " +
+      "input (retryable: false) first. The batch is atomic on transactional backends (SQLite, Neo4j, Memgraph). " +
+      "placeholders stores a placeholder entity for a reference that is neither in the facts nor in the graph, " +
+      "instead of failing. Evidence without a source_id cites source_id. To keep the source text for passages and " +
       "citations, pass it with these facts to insert_text. replace_source (needs source_id and the write tool " +
-      "profile) treats the facts as the new content of that source: relations only its earlier inserts stated are " +
-      "retired, and source_diff lists the kept, added, and retired ids." +
+      "profile) retires the relations only that source's earlier inserts stated." +
       INSERT_REPLY,
     input: {
       facts: factsInput,
@@ -1558,8 +1555,9 @@ export const TOOLS: Tool[] = [
     name: "forget_source",
     description:
       "Take back what one source said. retire: the facts only it states stop counting from now and history is kept, " +
-      "so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts no other " +
-      "source backs, for good. dry_run (erase only) lists what the erase would delete and writes nothing.",
+      "so as_of before now still reads them. erase: delete its versions, passages, and evidence and the facts only it " +
+      "wrote, for good. A fact also written without a source_id stays current either way. dry_run (erase only) " +
+      "lists what the erase would delete and writes nothing.",
     input: { source_id: str, mode: z.enum(["retire", "erase"]), dry_run: z.boolean().default(false) },
     run: (g, a) => {
       if (a.mode === "erase") return g.sources.erase(a.source_id, { dry_run: a.dry_run });
@@ -1573,12 +1571,18 @@ export const TOOLS: Tool[] = [
       "Run a read Cypher statement and return its rows; a keyword scan rejects writes but is a guard, not a sandbox. " +
       "Not scoped to the namespace: it sees every namespace on the server, so filter on the ns property yourself. " +
       "When no rows come back, warnings name labels and relationship types the namespace never stored and name " +
-      "literals that differ from a stored entity name only by case or spacing.",
-    input: { query: str, params: optObj },
+      "literals that differ from a stored entity name only by case or spacing. " +
+      "Returns the first limit rows; truncated is true when more came back.",
+    input: {
+      query: str,
+      params: optObj,
+      limit: safeInt().min(1).max(CYPHER_MAX_ROWS).default(DEFAULT_PAGE_LIMIT),
+    },
     run: async (g, a) => {
       checkCypherLimits(a.query);
       requireRead(a.query, "run_cypher");
-      return checkedCypher(g, a.query, bindParams(a.query, a.params));
+      const result = await checkedCypher(g, a.query, bindParams(a.query, a.params));
+      return { ...result, rows: result.rows.slice(0, a.limit), truncated: result.rows.length > a.limit };
     },
   }),
   tool({
@@ -1681,7 +1685,7 @@ export const TOOLS: Tool[] = [
           valid_mode: a.valid_mode,
           at_commit: a.at_commit,
           seeds: a.seeds,
-          numbered: a.numbered ? held.length + 1 : false,
+          numbered: a.numbered ? held.records.length + 1 : false,
           number_passages_only: a.number_passages_only,
           rerank: a.rerank,
           diversity: a.diversity,
@@ -1692,7 +1696,7 @@ export const TOOLS: Tool[] = [
           relation_types: a.relation_types,
           source_ids: a.source_ids,
         });
-        if ((evidenceGraphs.get(held) ?? g) === g) held.push(...(result.evidence ?? []));
+        if ((evidenceGraphs.get(held) ?? g) === g) held.hold(result.evidence ?? []);
         return result;
       };
       const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
@@ -1717,9 +1721,12 @@ export const TOOLS: Tool[] = [
     input: { answer: str },
     run: async (_g, a) => {
       const held = heldEvidence();
-      if (!held.length)
+      if (!held.records.length)
         throw new ValidationError("no numbered retrieve in this session; call retrieve with numbered true first");
-      return checkCitations(a.answer, held);
+      return checkCitations(
+        a.answer,
+        held.records.map((record, i) => ({ n: i + 1, ...record })),
+      );
     },
   }),
   tool({
@@ -1978,22 +1985,23 @@ for (const [original, name] of [
   ["insert_facts", "upsert_facts"],
 ]) {
   const entry = TOOLS.find((t) => t.name === original);
-  if (entry) TOOLS.push({ ...entry, name });
+  if (entry)
+    TOOLS.push({ ...entry, name, description: `Alias of ${original}: the same upsert, arguments, and result.` });
 }
 
 let settings: GraphSettings | null = null;
-const sessionEvidence: ContextEvidence[] = [];
-let serverEvidence = new WeakMap<Set<string>, ContextEvidence[]>();
-const evidenceScope = new AsyncLocalStorage<ContextEvidence[]>();
+const sessionEvidence = new SessionEvidence();
+let serverEvidence = new WeakMap<Set<string>, SessionEvidence>();
+const evidenceScope = new AsyncLocalStorage<SessionEvidence>();
 let serverGraphs = new WeakMap<Set<string>, { graph: SelfGraph | null }>();
 const graphScope = new AsyncLocalStorage<{ graph: SelfGraph | null }>();
 
 /**
  * The evidence of the server session running the current call, or the shared list for a call made without a server.
  *
- * @return (ContextEvidence[]): the evidence check_citations checks against.
+ * @return (SessionEvidence): the evidence check_citations checks against.
  */
-function heldEvidence(): ContextEvidence[] {
+function heldEvidence(): SessionEvidence {
   return evidenceScope.getStore() ?? sessionEvidence;
 }
 
@@ -2006,17 +2014,17 @@ function heldEvidence(): ContextEvidence[] {
 function slimSeed({ id, score, matched, parts }: RetrievalSeed): Omit<RetrievalSeed, "entity"> {
   return parts ? { id, score, matched, parts } : { id, score, matched };
 }
-const evidenceTurns = new WeakMap<ContextEvidence[], Promise<unknown>>();
-const evidenceGraphs = new WeakMap<ContextEvidence[], SelfGraph>();
+const evidenceTurns = new WeakMap<SessionEvidence, Promise<unknown>>();
+const evidenceGraphs = new WeakMap<SessionEvidence, SelfGraph>();
 
 /**
  * Run a numbered retrieve after the session's earlier ones settle, so concurrent calls never share a number.
  *
- * @param held (ContextEvidence[]): the session's evidence.
+ * @param held (SessionEvidence): the session's evidence.
  * @param run (() => Promise<T>): the retrieve that numbers from held and appends to it.
  * @return (Promise<T>): the retrieve's result.
  */
-function inEvidenceTurn<T>(held: ContextEvidence[], run: () => Promise<T>): Promise<T> {
+function inEvidenceTurn<T>(held: SessionEvidence, run: () => Promise<T>): Promise<T> {
   const turn = (evidenceTurns.get(held) ?? Promise.resolve()).then(run, run);
   evidenceTurns.set(
     held,
@@ -2045,7 +2053,7 @@ const graph = new Lazy(async () => {
  */
 export async function configure(value: GraphSettings | null = null): Promise<void> {
   settings = value ?? settingsFromEnv();
-  sessionEvidence.length = 0;
+  sessionEvidence.clear();
   serverEvidence = new WeakMap();
   serverGraphs = new WeakMap();
   await close();
@@ -2214,12 +2222,17 @@ const ADMIN = [
 const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
   "forget_source",
+  "merge_entities",
+  "retype_entity",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
   "maintenance_migrate_attributes",
 ];
 const VERBATIM_FIELDS: Record<string, readonly string[]> = { run_cypher: ["rows"] };
+const BEYOND_CORE: Record<string, string> = {
+  insert_facts: " Prefer this over the create_* tools for bulk writes and for anything you may retry.",
+};
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision", "get_source"];
 const IDEMPOTENT = [
   "insert_facts",
@@ -2395,7 +2408,7 @@ async function respond(
   refuse?: (name: string) => ValidationError,
   profile = "all",
 ) {
-  if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
+  if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, new SessionEvidence());
   if (!serverGraphs.has(hinted)) serverGraphs.set(hinted, { graph: null });
   const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
     evidenceScope.run(serverEvidence.get(hinted)!, () =>
@@ -2434,7 +2447,7 @@ function describedInput(tool: Tool): z.ZodType {
  */
 export function outputSchema(tool: string): Record<string, unknown> {
   const output = TOOL_OUTPUTS[tool];
-  if (!output) return { type: "object" };
+  if (!output?.$defs) return output ?? { type: "object" };
   return { ...output, $defs: Object.fromEntries(output.$defs.map((name) => [name, RESULT_MODELS[name]])) };
 }
 
@@ -2479,7 +2492,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     server.registerTool(
       t.name,
       {
-        description: t.description,
+        description: t.description + (profile === "core" ? "" : (BEYOND_CORE[t.name] ?? "")),
         inputSchema: describedInput(t),
         annotations: toolAnnotations(t.name, profile, remote),
       },

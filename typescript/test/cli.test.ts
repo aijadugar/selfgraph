@@ -1563,8 +1563,14 @@ describe("CLI help, aliases, and completion", () => {
     const write = cli([...kuzu, "query", "MATCH (n) DETACH DELETE n", "--read-only"]);
     expect([write.code, write.err.split("\n")[0]]).toEqual([
       2,
-      expect.stringMatching(/^error\[read_only_query\]: query is read-only: it runs a single read/),
+      "error[read_only_query]: query is read-only and refused DETACH; to write, run it without --read-only " +
+        "(or SELFGRAPH_READ_ONLY), and backtick-quote a name that is only an alias. " +
+        "https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md lists every blocked keyword.",
     ]);
+    expect(cli([...kuzu, "query", "RETURN 'open", "--read-only"]).err.split("\n")[0]).toBe(
+      "error[read_only_query]: query is read-only and refuses a query that engines can read in different ways: " +
+        "close the string, backtick name, or block comment that has no end",
+    );
     expect(cli([...kuzu, "sync", dir, "--watch-interval", "1m"]).err).toContain("--watch-interval needs --watch");
   });
 

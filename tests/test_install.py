@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -1753,6 +1754,106 @@ def test_remove_keeps_symlinks(capsys, dirs, tmp_path):
     assert json.loads((tmp_path / "mcp.json").read_text()) == {"mcpServers": {}}
     assert not (tmp_path / "t").read_text().strip()
     assert not any((tmp_path / "skills").iterdir()) and not any((tmp_path / "github").iterdir())
+
+
+@pytest.mark.parametrize("link", ["SKILL.md", "scripts/readiness.sh", ".selfgraph-install.json", "references", ""])
+def test_never_overwrites_a_file_a_link_in_the_project_leads_to(capsys, dirs, tmp_path, link):
+    project, home = dirs
+    target = tmp_path / "mine"
+    skill = project / ".claude/skills/selfgraph"
+    if link in ("", "references"):
+        target.mkdir()
+        (target / ("memory.md" if link else "SKILL.md")).write_text("mine\n")
+    else:
+        target.write_text("mine\n")
+    (skill / link).parent.mkdir(parents=True)
+    (skill / link).symlink_to(target)
+    before = snapshot(project, home, tmp_path)
+    code, out, err = install(capsys, "claude")
+    assert code != 0 and "a symlink leads to another file" in "".join(err) and not out
+    assert snapshot(project, home, tmp_path) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",)])
+def test_a_link_whose_target_goes_up_from_another_link_is_followed_as_the_file_system_does(
+    capsys, dirs, tmp_path, flags
+):
+    project, _ = dirs
+    outer = tmp_path / "work"
+    (outer / "sub").mkdir(parents=True)
+    for folder in (outer, project):
+        (folder / "notes").mkdir()
+        (folder / "notes/SKILL.md").write_text("mine\n")
+    (project / "mid").symlink_to(outer / "sub")
+    (project / ".claude/skills").mkdir(parents=True)
+    (project / ".claude/skills/selfgraph").symlink_to("../../mid/../notes")
+    before = snapshot(tmp_path)
+    code, _, err = install(capsys, "claude", *flags)
+    assert code == 2 and "a symlink leads to another file" in "".join(err)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("record", [None, "not json", "[]", "{}", '{"other.md": "1"}', '{"SKILL.md": "1"}'])
+def test_force_never_overwrites_a_file_install_did_not_write_through_a_linked_folder(capsys, dirs, tmp_path, record):
+    project, _ = dirs
+    (project / ".claude/skills").mkdir(parents=True)
+    (tmp_path / "mine").mkdir()
+    (project / ".claude/skills/selfgraph").symlink_to(tmp_path / "mine")
+    (tmp_path / "mine/SKILL.md").write_text("mine\n")
+    if record is not None:
+        (tmp_path / "mine/.selfgraph-install.json").write_text(record)
+    before = snapshot(tmp_path)
+    code, _, err = install(capsys, "claude", "--force")
+    assert code != 0 and "a symlink leads to another file" in "".join(err)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",)])
+def test_a_record_inside_the_project_does_not_make_an_outside_file_ours(capsys, dirs, tmp_path, flags):
+    project, _ = dirs
+    skill = project / ".claude/skills/selfgraph"
+    skill.mkdir(parents=True)
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine/memory.md").write_text("mine\n")
+    (skill / "references").symlink_to(tmp_path / "mine")
+    (skill / ".selfgraph-install.json").write_text(json.dumps({"references/memory.md": sha256(b"mine\n").hexdigest()}))
+    before = snapshot(tmp_path)
+    code, _, err = install(capsys, "claude", *flags)
+    assert code != 0 and "a symlink leads to another file" in "".join(err)
+    assert snapshot(tmp_path) == before
+
+
+def test_a_linked_skill_folder_takes_a_new_release(capsys, dirs, tmp_path):
+    project, _ = dirs
+    (project / ".claude/skills").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (project / ".claude/skills/selfgraph").symlink_to(tmp_path / "shared")
+    (tmp_path / "shared/SKILL.md").write_text("an older release\n")
+    record = {"SKILL.md": sha256(b"an older release\n").hexdigest()}
+    (tmp_path / "shared/.selfgraph-install.json").write_text(json.dumps(record))
+    assert install(capsys, "claude")[0] == 0
+    assert (tmp_path / "shared/SKILL.md").read_text().startswith("---")
+    (tmp_path / "shared/SKILL.md").write_text("my edit\n")
+    assert install(capsys, "claude")[0] == 0 and install(capsys, "claude", "--force")[0] != 0
+    assert (tmp_path / "shared/SKILL.md").read_text() == "my edit\n"
+
+
+def test_updates_and_keeps_its_own_files_in_a_linked_folder(capsys, dirs, tmp_path):
+    project, _ = dirs
+    skill = project / ".claude/skills/selfgraph"
+    skill.mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (skill / "references").symlink_to(tmp_path / "shared")
+    assert install(capsys, "claude")[0] == 0
+    memory = tmp_path / "shared/memory.md"
+    first = memory.read_text()
+    assert install(capsys, "claude", "--tools", "write")[0] == 0
+    assert memory.read_text() != first
+    memory.write_text("my edit\n")
+    assert install(capsys, "claude")[0] == 0 and memory.read_text() == "my edit\n"
+    before = snapshot(tmp_path)
+    assert install(capsys, "claude", "--force")[0] != 0
+    assert snapshot(tmp_path) == before
 
 
 def test_remove_leaves_a_symlinked_skill_folder_alone(capsys, dirs, tmp_path):
