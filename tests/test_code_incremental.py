@@ -544,6 +544,295 @@ def test_a_note_stored_while_the_index_runs_is_kept(tmp_path, monkeypatch, metho
     assert (statuses(result), current(g, "OWNS")) == ({}, [("person:ann", "service:app")])
 
 
+def source_marks(g) -> dict[str, list[tuple]]:
+    """Read who wrote each stored version of the code files.
+
+    @param g (SelfGraph): the graph.
+    @return (dict[str, list[tuple]]): per source id, the code_index mark of each version and whether it is current.
+    """
+    found: dict[str, list[tuple]] = {}
+    rows = run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=1000))
+    for row in sorted(rows, key=lambda row: (row["created_at"], row["id"])):
+        if not row["source_id"].startswith("commit:"):
+            found.setdefault(row["source_id"], []).append((row.get("code_index"), row.get("replaced_by") is None))
+    return found
+
+
+def unmark(g) -> None:
+    """Take the code_index mark off every stored version, as in a graph an earlier release indexed.
+
+    @param g (SelfGraph): the graph.
+    """
+    for row in run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=1000)):
+        run(g.store.upsert_node(g.namespace, _ops.L_SOURCE_VERSION, row["id"], {**row, "code_index": None}))
+
+
+OWNS_NOTE = {
+    "entities": [{"type": "Person", "name": "Ann"}, {"type": "Service", "name": "App"}],
+    "relations": [{"from_entity": "person:ann", "type": "OWNS", "to_entity": "service:app"}],
+}
+
+
+@pytest.mark.parametrize("text", ["def one():\n    pass\n", "x = 1\n"], ids=["declares", "declares nothing"])
+@pytest.mark.parametrize("then", ["unchanged", "edited", "gone"])
+def test_a_file_whose_file_entity_was_deleted_is_indexed_or_retired_again(tmp_path, text, then):
+    root = tree(tmp_path, {"a.py": text, "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-file-deleted")
+    run(g.code.index(str(root)))
+    run(g.entities.delete("file:a.py"))
+    if then == "edited":
+        tree(root, {"a.py": "def two():\n    pass\n"})
+    elif then == "gone":
+        (root / "a.py").unlink()
+    result = run(g.code.index(str(root)))
+    assert (result.skipped, statuses(result)) == ([], {"a.py": "removed" if then == "gone" else "updated"})
+    held = {"unchanged": ["function:a.py:one"] if "one" in text else [], "edited": ["function:a.py:two"], "gone": []}
+    assert [end for start, end in current(g, "CONTAINS") if start == "file:a.py"] == held[then]
+    assert (run(g.sources.get("a.py")).retired_at is None) == (then != "gone")
+    entity = run(g.entities.get("file:a.py"))
+    assert (entity is not None and "digest" in entity.properties) == (then != "gone")
+    again = run(g.code.index(str(root)))
+    assert (again.skipped, statuses(again)) == ([], {})
+
+
+def test_files_deleted_together_are_each_indexed_or_retired_again(tmp_path):
+    root = tree(tmp_path, {name: f"def {name[0]}():\n    pass\n" for name in ("a.py", "b.py", "c.py")})
+    g = fresh_graph("code-files-deleted")
+    run(g.code.index(str(root)))
+    run(g.entities.delete_many(["file:a.py", "file:b.py"]))
+    (root / "b.py").unlink()
+    kept = run(g.code.index(str(root), remove_missing=False))
+    assert (kept.skipped, statuses(kept)) == ([], {"a.py": "updated"})
+    assert statuses(run(g.code.index(str(root)))) == {"b.py": "removed"}
+
+
+@pytest.mark.parametrize("name", ["a", "z"], ids=["sorted before its importer", "sorted after its importer"])
+@pytest.mark.parametrize("retired", [False, True], ids=["current", "retired"])
+def test_a_returning_file_gets_the_edges_of_its_unchanged_importers_back(tmp_path, name, retired):
+    caller = f"from {name} import one\n\n\ndef run():\n    one()\n"
+    root = tree(tmp_path, {f"{name}.py": "def one():\n    pass\n", "m.py": caller, "other.py": "x = 1\n"})
+    g = fresh_graph("code-importer")
+    run(g.code.index(str(root)))
+    imports = [("file:m.py", f"file:{name}.py")]
+    assert current(g, "IMPORTS") == imports
+    run(g.entities.delete(f"file:{name}.py"))
+    assert current(g, "IMPORTS") == []
+    if retired:
+        run(g.sources.retire(f"{name}.py"))
+    returned = {f"{name}.py": "added" if retired else "updated", "m.py": "updated"}
+    assert statuses(run(g.code.index(str(root)))) == returned
+    assert current(g, "IMPORTS") == imports
+    assert run(g.entities.list(placeholder=True)).items == []
+    assert statuses(run(g.code.index(str(root)))) == {}
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["current", "retired"])
+@pytest.mark.parametrize("name", ["a", "z"], ids=["sorted before its importers", "sorted after its importers"])
+def test_a_run_stopped_while_a_file_returns_still_restores_every_importer(tmp_path, monkeypatch, name, retired):
+    caller = f"from {name} import one\n\n\ndef run():\n    one()\n"
+    root = tree(tmp_path, {f"{name}.py": "def one():\n    pass\n", "m.py": caller, "n.py": caller})
+    g = fresh_graph("code-importer-stopped")
+    run(g.code.index(str(root)))
+    imports = current(g, "IMPORTS")
+    for allowed in (1, 2):
+        run(g.entities.delete(f"file:{name}.py"))
+        if retired:
+            run(g.sources.retire(f"{name}.py"))
+        write, calls = g._apply_facts, []
+
+        async def stop(*args, write=write, calls=calls, allowed=allowed, **kwargs):
+            """Write some files, then stop the run.
+
+            @param args (tuple): the write's arguments.
+            @param write (Callable): the write.
+            @param calls (list): the writes so far.
+            @param allowed (int): the writes to let through.
+            @param kwargs (dict): the write's keyword arguments.
+            @return (InsertResult): what the write returns.
+            """
+            if len(calls) == allowed:
+                raise RuntimeError("stopped")
+            calls.append(kwargs["source_id"])
+            return await write(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(g, "_apply_facts", stop)
+            with pytest.raises(RuntimeError, match="stopped"):
+                run(g.code.index(str(root)))
+        run(g.code.index(str(root)))
+        assert current(g, "IMPORTS") == imports
+        assert run(g.entities.list(placeholder=True)).items == []
+        assert statuses(run(g.code.index(str(root)))) == {}
+
+
+@pytest.mark.parametrize("facts", [OWNS_NOTE, "later"], ids=["facts", "later"])
+@pytest.mark.parametrize("same", [True, False], ids=["same text", "other text"])
+@pytest.mark.parametrize("replace", [True, False], ids=["replaces", "adds"])
+def test_a_note_stored_after_the_file_entity_was_deleted_is_kept(tmp_path, facts, same, replace):
+    text = "def one():\n    pass\n"
+    root = tree(tmp_path, {"a.py": text, "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-note-after")
+    run(g.code.index(str(root)))
+    run(g.entities.delete("file:a.py"))
+    body = text if same else "Ann owns the app."
+    run(g.insert.text(body, source_id="a.py", facts=facts, replace_source=replace))
+    marks = [(False, True)] if same else [(True, not replace), (None, True)]
+    assert source_marks(g)["a.py"] == marks
+    owns = current(g, "OWNS")
+    for step in ("unchanged", "edited", "gone"):
+        if step == "edited":
+            tree(root, {"a.py": "def two():\n    pass\n"})
+        elif step == "gone":
+            (root / "a.py").unlink()
+        result = run(g.code.index(str(root)))
+        assert statuses(result) == {}
+        if step != "gone":
+            assert [(s.path, s.reason) for s in result.skipped] == [("a.py", "source_taken")]
+        assert (source_marks(g)["a.py"], current(g, "OWNS")) == (marks, owns)
+
+
+@pytest.mark.parametrize("then", ["edited", "gone"])
+def test_facts_added_to_an_indexed_file_are_kept_until_the_source_is_retired(tmp_path, then):
+    text = "def one():\n    pass\n"
+    root = tree(tmp_path, {"a.py": text, "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-note-shared")
+    run(g.code.index(str(root)))
+    run(g.insert.text(text, source_id="a.py", facts=OWNS_NOTE))
+    if then == "edited":
+        tree(root, {"a.py": "def two():\n    pass\n"})
+    else:
+        (root / "a.py").unlink()
+    result = run(g.code.index(str(root)))
+    assert (statuses(result), [(s.path, s.reason) for s in result.skipped]) == ({}, [("a.py", "source_taken")])
+    assert (source_marks(g)["a.py"], current(g, "OWNS")) == ([(False, True)], [("person:ann", "service:app")])
+    run(g.sources.retire("a.py"))
+    tree(root, {"a.py": text})
+    assert statuses(run(g.code.index(str(root)))) == {"a.py": "added"}
+    assert (source_marks(g)["a.py"], current(g, "OWNS")) == ([(True, True)], [])
+    tree(root, {"a.py": "def two():\n    pass\n"})
+    edited = run(g.code.index(str(root)))
+    assert (edited.skipped, statuses(edited)) == ([], {"a.py": "updated"})
+
+
+def test_a_replacing_note_is_never_marked_as_an_indexed_file(tmp_path):
+    root = tree(tmp_path, {"a.py": "def one():\n    pass\n", "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-note-mark")
+    run(g.insert.text("Ann owns the app.", source_id="gone.py", facts=OWNS_NOTE, replace_source=True))
+    result = run(g.code.index(str(root)))
+    assert statuses(result) == {"a.py": "added", "b.py": "added"}
+    assert source_marks(g) == {"a.py": [(True, True)], "b.py": [(True, True)], "gone.py": [(None, True)]}
+    assert current(g, "OWNS") == [("person:ann", "service:app")]
+    run(g.insert.text("def one():\n    pass\n", source_id="a.py", facts=OWNS_NOTE))
+    assert source_marks(g)["a.py"] == [(False, True)]
+    run(g.code.index(str(root)))
+    assert source_marks(g)["a.py"] == [(False, True)]
+
+
+def test_a_graph_an_earlier_release_indexed_is_marked_by_its_next_run(tmp_path):
+    root = tree(tmp_path, {"a.py": "def one():\n    pass\n", "b.py": "def b():\n    pass\n", "c.py": "x = 1\n"})
+    g = fresh_graph("code-backfill")
+    run(g.code.index(str(root)))
+    run(g.insert.text("def b():\n    pass\n", source_id="b.py", facts=OWNS_NOTE))
+    unmark(g)
+    run(g.entities.create("Ping", "Thing"))
+    assert statuses(run(g.code.index(str(root)))) == {}
+    assert source_marks(g) == {"a.py": [(True, True)], "b.py": [(None, True)], "c.py": [(True, True)]}
+    run(g.entities.delete_many(["file:a.py", "file:b.py", "file:c.py"]))
+    (root / "c.py").unlink()
+    result = run(g.code.index(str(root)))
+    assert statuses(result) == {"a.py": "updated", "c.py": "removed"}
+    assert [(s.path, s.reason) for s in result.skipped] == [("b.py", "source_taken")]
+
+
+def test_a_retired_file_whose_entity_was_deleted_stays_retired(tmp_path):
+    root = tree(tmp_path, {"a.py": "def one():\n    pass\n", "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-retired-deleted")
+    run(g.code.index(str(root)))
+    (root / "a.py").unlink()
+    assert statuses(run(g.code.index(str(root)))) == {"a.py": "removed"}
+    assert source_marks(g)["a.py"] == [(True, False)]
+    run(g.entities.delete("file:a.py"))
+    assert statuses(run(g.code.index(str(root)))) == {}
+    tree(root, {"a.py": "def one():\n    pass\n"})
+    assert statuses(run(g.code.index(str(root)))) == {"a.py": "added"}
+
+
+def test_a_case_only_rename_after_the_file_entity_was_deleted_retires_the_old_path(tmp_path):
+    root = tree(tmp_path, {"Util.py": "def audit():\n    pass\n"})
+    g = fresh_graph("code-case-deleted")
+    run(g.code.index(str(root)))
+    run(g.entities.delete("file:util.py"))
+    (root / "Util.py").rename(root / "util.py")
+    renamed = run(g.code.index(str(root)))
+    assert (renamed.skipped, statuses(renamed)) == ([], {"Util.py": "removed", "util.py": "added"})
+    assert statuses(run(g.code.index(str(root)))) == {}
+
+
+def test_paths_that_differ_in_case_are_both_found_after_their_entities_were_deleted(tmp_path):
+    root = tree(tmp_path, {"a.py": "def one():\n    pass\n", "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-case-pair")
+    run(g.code.index(str(root)))
+    row = next(
+        row
+        for row in run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=1000))
+        if row["source_id"] == "a.py"
+    )
+    run(
+        g.store.upsert_node(
+            g.namespace, _ops.L_SOURCE_VERSION, "srcver:upper", {**row, "id": "srcver:upper", "source_id": "A.py"}
+        )
+    )
+    run(g.entities.delete("file:a.py"))
+    assert set(run(g.code._indexed()).values()) == {"A.py", "a.py", "b.py"}
+
+
+def test_languages_keeps_a_file_whose_file_entity_was_deleted(tmp_path):
+    root = tree(tmp_path, {"a.py": "def one():\n    pass\n", "b.js": "export function b() {}\n"})
+    g = fresh_graph("code-languages-deleted")
+    run(g.code.index(str(root)))
+    run(g.entities.delete("file:a.py"))
+    narrowed = run(g.code.index(str(root), languages=["javascript"]))
+    assert statuses(narrowed) == {}
+    assert [(s.path, s.reason) for s in narrowed.skipped] == [("a.py", "not_selected")]
+    assert run(g.sources.get("a.py")).retired_at is None
+    assert statuses(run(g.code.index(str(root)))) == {"a.py": "updated"}
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+@pytest.mark.parametrize("stopped", ["edit", "removal"])
+def test_a_file_gone_after_a_stopped_run_is_retired_without_its_file_entity(tmp_path, monkeypatch, stopped):
+    root = tree(tmp_path / "app", {"a.py": ONE, "b.py": "def b():\n    pass\n"})
+    path = str(tmp_path / "graph")
+    module, point = (client, "link_version") if stopped == "edit" else (_ops, "_resettle_retired")
+
+    async def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await graph.code.index(root)
+        if stopped == "edit":
+            tree(root, {"a.py": TWO})
+        else:
+            (root / "a.py").unlink()
+        with monkeypatch.context() as patch:
+            patch.setattr(module, point, interrupt)
+            patch.setattr(EmbeddedStore, "hold_writes", lambda store: None)
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                with pytest.raises(RuntimeError, match="interrupted index"):
+                    await graph.code.index(root)
+        (root / "a.py").unlink(missing_ok=True)
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await graph.entities.delete("file:a.py")
+            result = await graph.code.index(root)
+            assert (result.skipped, statuses(result)) == ([], {"a.py": "removed"})
+            assert (await graph.relations.list(from_entity="file:a.py")).items == []
+            assert (await graph.entities.list(placeholder=True)).items == []
+            assert statuses(await graph.code.index(root)) == {}
+
+    asyncio.run(scenario())
+
+
 def test_retirements_warn_once_per_file_and_the_result_has_run_totals(tmp_path):
     root = tree(
         tmp_path,

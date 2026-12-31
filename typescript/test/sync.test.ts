@@ -392,6 +392,22 @@ function suite(spec: StoreSpec): void {
     expect(rows.map((r) => Boolean(r.unfinished))).toEqual([false, false]);
   });
 
+  it.each([false, true])("no longer marks a moved source as an indexed file, target held before %s", async (held) => {
+    const g = open({ extractor: countingExtractor() });
+    const text = "ann KNOWS bob";
+    if (held) {
+      await g.insert.sync({ "b.md": text });
+      await g.sources.retire("b.md");
+    }
+    await g.insert.sync({ "a.md": text });
+    for (const row of await g.store.matchNodes(g.namespace, "SourceVersion", { limit: 10 }))
+      await g.store.upsertNode(g.namespace, "SourceVersion", String(row.id), { ...row, code_index: true });
+    const moved = await g.insert.sync({ "b.md": text }, { remove_missing: true });
+    expect(statuses(moved)).toEqual({ "b.md": "moved" });
+    const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { limit: 10 });
+    expect(Object.fromEntries(rows.map((r) => [r.source_id, r.code_index]))).toEqual({ "a.md": true, "b.md": false });
+  });
+
   it("leaves the entities of a removed source out of search and retrieve seeding", async () => {
     const g = open({ extractor: countingExtractor() });
     const first = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea" });

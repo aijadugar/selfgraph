@@ -111,8 +111,8 @@ the state from before the write.
 `selfgraph export snapshot FILE` writes a new file beside `FILE` and moves it over
 once complete, so it needs write access to the folder. The new file keeps the old
 one's owner, group, and permissions, but not its access control list or other hard links.
-When the group cannot be kept, the old file has such a list, or the folder gives new files
-one, only the owner can read it.
+When the export replaces an old file and the group cannot be kept, the old file has
+such a list, or the folder gives new files one, only the owner can read it.
 
 - The first row is a header, `{"kind": "snapshot", "version": 1, "namespace": ...}`.
   Then come a `node` row per stored node, with its `label` and stored `props`,

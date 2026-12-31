@@ -586,10 +586,12 @@ class Evidence(BaseModel):
     chunk_id: str | None = Field(default=None, description="The chunk of that source version, when it was split.")
     quote: str | None = Field(default=None, description="The text that states the fact.")
     start_offset: int | None = Field(
-        default=None, description="Where the quote starts, in characters into the source text."
+        default=None,
+        description="Where the quote starts, in characters into the source text as stored, after any masking.",
     )
     end_offset: int | None = Field(
-        default=None, description="Where the quote ends, in characters into the source text."
+        default=None,
+        description="Where the quote ends, in characters into the source text as stored, after any masking.",
     )
     confidence: float | None = Field(default=None, description="How sure the extractor was, from 0 to 1.")
     alignment: QuoteAlignment | None = Field(
@@ -1889,8 +1891,14 @@ class ContextEvidence(BaseModel):
     source_version: str | None = None
     source_ids: list[str] = Field(default_factory=list)
     metadata: dict[str, JsonValue] | None = None
-    start_offset: int | None = None
-    end_offset: int | None = None
+    start_offset: int | None = Field(
+        default=None,
+        description="Where a passage starts, in characters into the source text as stored, after any masking.",
+    )
+    end_offset: int | None = Field(
+        default=None,
+        description="Where a passage ends, in characters into the source text as stored, after any masking.",
+    )
 
 
 class ContextRecord(BaseModel):
@@ -1903,8 +1911,14 @@ class ContextRecord(BaseModel):
     source_version: str | None = None
     source_ids: list[str] = Field(default_factory=list)
     metadata: dict[str, JsonValue] | None = None
-    start_offset: int | None = None
-    end_offset: int | None = None
+    start_offset: int | None = Field(
+        default=None,
+        description="Where a passage starts, in characters into the source text as stored, after any masking.",
+    )
+    end_offset: int | None = Field(
+        default=None,
+        description="Where a passage ends, in characters into the source text as stored, after any masking.",
+    )
     score: float | None = None
 
 

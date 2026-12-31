@@ -794,6 +794,11 @@ given to `insert.text`, and in `relations.create` and `relations.update`, which
 follow the graph's setting. Entity names, properties, and metadata are stored
 as given, and so are the files `code.index` reads.
 
+Chunk and evidence offsets count into the masked text. `[redacted]` rarely has
+the length of what it replaces, so after the first masked value `start_offset`
+and `end_offset` no longer fit the text you gave. `redact=False` avoids the
+shift, but then any secret in the text is stored as it is.
+
 Masking is on by default. The result carries one `redacted` warning that
 counts what was masked, never the values. `redact` on the graph, or on one
 `insert.text`, `insert.sync`, or `insert.facts` call, takes `True` (the default

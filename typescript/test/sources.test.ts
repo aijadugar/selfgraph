@@ -58,6 +58,16 @@ const REMOVALS = ["erase", "delete", "batch", "entity", "prune"].flatMap((remove
   ["replace", "retire"].map((how) => [remove, how] as const),
 );
 
+const ERASE_EVIDENCE = [
+  ["update", 1],
+  ["create", 1],
+  ["both", 1],
+  ["retire", 1],
+  ["hand", 0],
+  ["witness", 20],
+  ["facts", 1],
+] as const;
+
 const JUDGE: LLMClient = {
   generate: async (args) => args.output.parse({ retired: [1] }),
 };
@@ -450,6 +460,51 @@ function suite(spec: StoreSpec): void {
     expect((await g.search("advises Globex", { kinds: ["passage"] })).hits).toEqual([]);
     await expect(g.sources.erase("crm")).rejects.toThrow("Source 'crm' does not exist");
     await expect(g.sources.erase("wiki", { dry_run: "yes" as never })).rejects.toThrow("dry_run must be a boolean");
+  });
+
+  it.each(ERASE_EVIDENCE)("recounts manual relation evidence on erase: %s", async (how, expected) => {
+    const g = open();
+    const args = [WORKS.from_entity, WORKS.type, WORKS.to_entity] as const;
+    const works = relationId(...args);
+    const people = { entities: PEOPLE.slice(0, 2) };
+    const state = (source_id: string) =>
+      g.insert.text(`${source_id}: Ann works at Acme.`, { source_id, facts: { ...people, relations: [WORKS] } });
+    await g.insert.facts(people, { source_id: "y" });
+    if (how === "create" || how === "hand") {
+      await g.insert.facts(people, { source_id: "x" });
+      const evidence = how === "create" ? [{ source_id: "x" }, { source_id: "y" }] : [];
+      await g.relations.create(...args, { evidence });
+    } else {
+      await state("x");
+      if (how === "witness") {
+        for (let i = 0; i < 19; i++) await state(`other-${i}`);
+      }
+    }
+
+    if (how === "facts") {
+      await g.insert.facts({ relations: [{ ...WORKS, evidence: [{ source_id: "y" }] }] });
+    } else if (how !== "create") {
+      await g.relations.update(works, { evidence: [{ source_id: "y" }] });
+    }
+    if (how === "both") await state("y");
+    if (how === "retire") {
+      await g.sources.retire("y");
+      expect((await g.relations.get(works))!.source_count).toBe(2);
+    }
+
+    const plan = await g.sources.erase("y", { dry_run: true });
+    expect((await g.relations.get(works))!.source_count).toBe(expected + 1);
+    const done = await g.sources.erase("y");
+    expect([done.erased, done.evidence]).toEqual([plan.erased, plan.evidence]);
+    const evidence = (await g.relations.evidence(works)).items;
+    const sources = new Set(evidence.filter((e) => e.is_current).map((e) => e.source_id));
+    expect(sources.has("y")).toBe(false);
+    expect(sources.size).toBe(expected);
+    const listed = (await g.relations.list()).items;
+    expect([(await g.relations.get(works))!.source_count, ...listed.map((r) => r.source_count)]).toEqual([
+      sources.size,
+      sources.size,
+    ]);
   });
 
   it("keeps an alias another source spells with an invisible character", async () => {

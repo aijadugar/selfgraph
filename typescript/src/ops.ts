@@ -10768,6 +10768,12 @@ export async function eraseSource(
   await unstate(runner, ns, sourceId, rows, others, new Set([...shared, ...held]), stored);
   await unstateDeleted(runner, ns, sourceId);
   await dropMerges(runner, ns, merges, new Set(evidence), shared);
+  const cited = rows.filter((row) => shared.has(row.target_id as string));
+  const counted = await liveSources(runner, ns, cited);
+  const remaining = others.filter((row) => counted.has(row.target_id as string));
+  const left = await liveSources(runner, ns, remaining);
+  const sizes = [...counted.keys()].map((target) => [target, left.get(target)?.size ?? 0] as const);
+  await writeSourceCounts(runner, ns, new Map(sizes));
   const doomed: Array<[string, string[]]> = [
     [L_EVIDENCE, evidence],
     [L_CHUNK, chunks.map((edge) => edge.to_id)],

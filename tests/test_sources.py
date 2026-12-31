@@ -16,6 +16,7 @@ from helpers import (
 import selfgraph.resources.sources as sources_mod
 from selfgraph import (
     Evidence,
+    EvidenceInput,
     NotFoundError,
     Schema,
     ValidationError,
@@ -457,6 +458,45 @@ def test_sources_erase_removes_what_only_one_source_backs():
         run(g.sources.erase("crm"))
     with pytest.raises(ValidationError, match="dry_run must be a boolean"):
         run(g.sources.erase("wiki", dry_run="yes"))
+
+
+@pytest.mark.parametrize(
+    ("how", "expected"),
+    [("update", 1), ("create", 1), ("both", 1), ("retire", 1), ("hand", 0), ("witness", 20), ("facts", 1)],
+)
+def test_erase_recounts_manual_relation_evidence(how, expected):
+    g = fresh_graph(f"sources-erase-manual-{how}")
+    works = relation_id(**WORKS)
+    people = {"entities": PEOPLE[:2]}
+    run(g.insert.facts(people, source_id="y"))
+    if how in ("create", "hand"):
+        run(g.insert.facts(people, source_id="x"))
+        evidence = [EvidenceInput(source_id=s) for s in ("x", "y")] if how == "create" else []
+        run(g.relations.create(**WORKS, evidence=evidence))
+    else:
+        _state(g, "x")
+        if how == "witness":
+            for i in range(19):
+                _state(g, f"other-{i}")
+
+    if how == "facts":
+        run(g.insert.facts({"relations": [{**WORKS, "evidence": [{"source_id": "y"}]}]}))
+    elif how != "create":
+        run(g.relations.update(works, evidence=[EvidenceInput(source_id="y")]))
+    if how == "both":
+        _state(g, "y")
+    if how == "retire":
+        run(g.sources.retire("y"))
+        assert run(g.relations.get(works)).source_count == 2
+
+    plan = run(g.sources.erase("y", dry_run=True))
+    assert run(g.relations.get(works)).source_count == expected + 1
+    done = run(g.sources.erase("y"))
+    assert (done.erased, done.evidence) == (plan.erased, plan.evidence)
+    sources = {e.source_id for e in run(g.relations.evidence(works)).items if e.is_current}
+    assert "y" not in sources and len(sources) == expected
+    [listed] = run(g.relations.list()).items
+    assert (run(g.relations.get(works)).source_count, listed.source_count) == (len(sources), len(sources))
 
 
 def test_sources_erase_takes_back_the_values_only_that_source_wrote():

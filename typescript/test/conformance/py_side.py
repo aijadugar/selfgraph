@@ -3710,6 +3710,14 @@ async def sources_erase(graph):
     done = await g.sources.erase("crm")
     past = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase_past")
     plain = {"entities": [{"type": "Person", "name": "Ann"}, *people[1:]], "relations": [{**works}]}
+    manual = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase_manual")
+    await manual.insert.facts(plain, source_id="x")
+    await manual.insert.facts({"entities": people[1:2]}, source_id="y")
+    rid = ids.relation_id(**works)
+    await manual.relations.update(rid, evidence=[EvidenceInput(source_id="y")])
+    await manual.sources.erase("y")
+    manual_count = (await manual.relations.get(rid)).source_count
+    assert manual_count == 1
     await past.insert.facts(plain, source_id="wiki")
     for pin in ("1", "2"):
         said = {**people[0], "properties": {"pin": pin, "a": 1}}
@@ -3817,6 +3825,7 @@ async def sources_erase(graph):
         "plan": counts(plan),
         "done": [*counts(done), done.deleted_relation_versions],
         "left": [s.source_id for s in (await g.sources.list()).items],
+        "manual_count": manual_count,
         "shared": (await g.relations.get(ids.relation_id(**works))).source_count,
         "created": (await g.entities.get("company:bo")).source_count,
         "past": [before, await recorded()],
@@ -5775,6 +5784,7 @@ async def write(graph):
     out["code_unused"] = await code_unused(graph)
     out["code_at_commit"] = await code_at_commit(graph)
     out["code_commits"] = await code_commits(graph)
+    out["code_deleted_files"] = await code_deleted_files(graph)
     out["diagrams"] = await diagrams(graph)
     out["refused_inputs"] = await refused_inputs(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
@@ -8044,6 +8054,65 @@ async def code_commits(graph):
             "entities": [(e.id, e.type, e.name, e.properties) for e in found],
             "relations": sorted((r.from_entity, r.type, r.to_entity, r.event_time) for r in links),
             "errors": errors,
+        }
+    )
+
+
+async def code_deleted_files(graph):
+    """Index files, delete their File entities, and index again, with a note under one path and a graph without marks.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each run's statuses and skips, the relations, and who wrote each stored version.
+    """
+    import tempfile
+
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_code_deleted")
+    files = {
+        "a.py": "def one():\n    pass\n",
+        "b.py": "from a import one\n\n\ndef run():\n    one()\n",
+        "c.py": "x = 1\n",
+        "d.py": "y = 1\n",
+    }
+    runs = []
+
+    async def versions():
+        rows = await g.store.match_nodes(g.namespace, "SourceVersion", limit=100)
+        return sorted(rows, key=lambda row: row["id"])
+
+    with tempfile.TemporaryDirectory() as root:
+
+        async def index():
+            result = await g.code.index(root)
+            runs.append([[[f.path, f.status] for f in result.files], [[s.path, s.reason] for s in result.skipped]])
+
+        for name, text in files.items():
+            Path(root, name).write_bytes(text.encode("utf-8"))
+        await index()
+        for row in await versions():
+            await g.store.upsert_node(g.namespace, "SourceVersion", row["id"], {**row, "code_index": None})
+        await g.insert.text("Ann", source_id="note", facts={"entities": []}, replace_source=True)
+        await index()
+        await g.entities.delete_many(["file:a.py", "file:c.py", "file:d.py"])
+        await g.insert.text(files["d.py"], source_id="d.py", facts={"entities": []})
+        Path(root, "c.py").unlink()
+        await index()
+        await index()
+        await g.entities.delete("file:a.py")
+        for name in ("a.py", "d.py"):
+            await g.sources.retire(name)
+        await index()
+        await g.insert.text(files["b.py"], source_id="b.py", facts={"entities": []})
+        Path(root, "b.py").write_bytes(b"z = 1\n")
+        await index()
+    links = [r for t in ("CONTAINS", "IMPORTS", "CALLS") for r in (await g.relations.list(type=t)).items]
+    return to_jsonable(
+        {
+            "runs": runs,
+            "relations": sorted((r.from_entity, r.type, r.to_entity) for r in links),
+            "marks": [
+                [row["id"], row["source_id"], row.get("code_index"), row.get("replaced_by") is None]
+                for row in await versions()
+            ],
         }
     )
 

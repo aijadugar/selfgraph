@@ -440,6 +440,19 @@ describe("error codes", () => {
     expect(sections("Warning codes", "Warnings and logging")).toEqual(WARNING_HINTS);
   });
 
+  it("covers both cases in inconsistent_snapshot hint and scopes export permissions to replacement", () => {
+    const hint = HINTS.inconsistent_snapshot;
+    expect(hint).toContain("inside a write on the same store");
+    expect(hint).toContain("wait for the write on the same store to finish");
+    expect(hint).toContain("Stop every writer first, then set `allow_inconsistent`");
+    expect(hint).toContain("Ask the user before you set `allow_inconsistent` while anything writes.");
+    const exports = readFileSync(new URL("../../docs/exports.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+    expect(exports).toContain(
+      "When the export replaces an old file and the group cannot be kept, the old file has such a list, or the folder gives new files one, only the owner can read it.",
+    );
+    expect(exports).not.toContain("When the group cannot be kept, the old file has such a list");
+  });
+
   it("raises every code from a real call", async () => {
     const driver = stubHydraDB({ agent: "Neo4j/5.26.0 compatible - SlateDBGraph/0.5.0" });
     const hydra = SelfGraph.connect(HYDRA_SETTINGS);

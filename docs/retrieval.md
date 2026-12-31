@@ -441,7 +441,7 @@ in context order, and lists them in `result.evidence` as
 | `source_version` | The source version a passage was quoted from; `None` for other records. |
 | `labels` | The record's [trust labels](#context-format), as in `context_records`. |
 | `metadata` | The `metadata` of the source version a passage was quoted from; `None` for other records. |
-| `start_offset`, `end_offset` | Where the passage starts and ends in the source text, as stored; `None` for other records. For a whole passage they cover the stored chunk: `text` drops its surrounding whitespace and puts a `section` line above it when it has one. For an [extract](#extracts) they cover only the sentences it quotes. |
+| `start_offset`, `end_offset` | Where the passage starts and ends in the source text, as stored; `None` for other records. They count into the text after [secrets are masked](inserting.md#redacting-secrets), so they may not fit the text you inserted. For a whole passage they cover the stored chunk: `text` drops its surrounding whitespace and puts a `section` line above it when it has one. For an [extract](#extracts) they cover only the sentences it quotes. |
 
 Only records that fit the budget are numbered. A whole number such as
 `numbered=7` starts the numbering there, to continue it across calls. Without

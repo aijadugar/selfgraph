@@ -113,6 +113,7 @@ async def record_source(
     version: str | None = None,
     unfinished: bool = False,
     waits: bool = False,
+    code_index: bool = False,
 ) -> tuple[str, list[Evidence], dict[str, Any]]:
     """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
@@ -130,6 +131,9 @@ async def record_source(
     @param version (str | None): the version id from insert_version, or None for the one of the text.
     @param unfinished (bool): mark the version unfinished until link_version, so code.index resumes a stopped write.
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
+    @param code_index (bool): code.index writes the version, which is marked its own unless another insert wrote it too.
+        Any other insert takes that mark off until the version is replaced or retired, so the index never replaces or
+        retires what it stored.
     @return (tuple[str, list[Evidence], dict[str, Any]]): the source version id, one source-level evidence (chunk_id
         None), and the version row as written.
     """
@@ -141,6 +145,12 @@ async def record_source(
     split = chunk_by(parsed_text, chunking, sizes)
     stored = await runner.get_node(ns, L_SOURCE_VERSION, sv)
     marks = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
+    shared = stored is not None and stored.get("code_index") is False and stored.get("replaced_by") is None
+    if code_index and not shared:
+        marks["code_index"] = True
+    elif stored is not None and stored.get("code_index") and not code_index:
+        stored = {**stored, "code_index": False}
+        await runner.upsert_node(ns, L_SOURCE_VERSION, sv, stored)
     waiting = {}
     if waits:
         waiting = _waiting_fields(parsed_text, split, chunking, sizes, created_at, failed_in_part(stored or {}))
@@ -495,6 +505,7 @@ async def _copy_version(
         **base,
         "extraction_fingerprint": source["extraction_fingerprint"],
         **({"incomplete": None} if base.get("incomplete") else {}),
+        **({"code_index": False} if base.get("code_index") else {}),
         **({} if applied == applied_fields(base) else {"applied_json": json.dumps(applied, sort_keys=True)}),
         "replaced_at": history[-1]["at"],
         "replaced_by": source["id"],

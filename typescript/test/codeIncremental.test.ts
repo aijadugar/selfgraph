@@ -72,6 +72,44 @@ async function current(g: SelfGraph, type: string): Promise<string[]> {
   return items.map((r) => `${r.from_entity} -> ${r.to_entity}`).sort();
 }
 
+/**
+ * Read the stored source versions, oldest first.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<Record<string, unknown>[]>): the version rows.
+ */
+async function versionRows(g: SelfGraph): Promise<Record<string, unknown>[]> {
+  const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { limit: 1000 });
+  return rows.sort((a, b) => (String(a.created_at) < String(b.created_at) ? -1 : 1));
+}
+
+/**
+ * Read who wrote each stored version of the code files.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<Record<string, unknown[]>>): the code_index mark of each version by source id, oldest first.
+ */
+async function marks(g: SelfGraph): Promise<Record<string, unknown[]>> {
+  const found: Record<string, unknown[]> = {};
+  for (const row of await versionRows(g)) {
+    const id = String(row.source_id);
+    if (!id.startsWith("commit:")) found[id] = [...(found[id] ?? []), row.code_index ?? null];
+  }
+  return found;
+}
+
+const skips = (result: CodeIndexResult) => result.skipped.map((s) => [s.path, s.reason]);
+const placeholders = async (g: SelfGraph) => (await g.entities.list({ placeholder: true })).items;
+const DEF = (name: string) => `def ${name}():\n    pass\n`;
+const importer = (name: string) => `from ${name} import one\n\n\ndef run():\n    one()\n`;
+const OWNS_NOTE: FactsInput = {
+  entities: [
+    { type: "Person", name: "Ann" },
+    { type: "Service", name: "App" },
+  ],
+  relations: [{ from_entity: "person:ann", type: "OWNS", to_entity: "service:app" }],
+};
+
 describe.skipIf(!available("python"))("incremental code index", () => {
   const open = freshGraphs(KUZU_SPEC, "code_incremental");
   const dir = tempDir("sg-code-incremental-");
@@ -570,6 +608,247 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     const result = await g.code.index(root);
     expect(result.skipped.map((s) => [s.path, s.reason])).toEqual([["app.py", "source_taken"]]);
     expect([statuses(result), await current(g, "OWNS")]).toEqual([{}, ["person:ann -> service:app"]]);
+  });
+
+  it("indexes or retires each of several files whose File entities were deleted together", async () => {
+    const root = tree(join(dir, "files-deleted"), { "a.py": DEF("a"), "b.py": DEF("b"), "c.py": DEF("c") });
+    const g = open();
+    await g.code.index(root);
+    await g.entities.deleteMany(["file:a.py", "file:b.py"]);
+    rmSync(join(root, "b.py"));
+    const kept = await g.code.index(root, { remove_missing: false });
+    expect([kept.skipped, statuses(kept)]).toEqual([[], { "a.py": "updated" }]);
+    expect(statuses(await g.code.index(root))).toEqual({ "b.py": "removed" });
+  });
+
+  it.each([
+    ["declares", DEF("one"), "unchanged"],
+    ["declares", DEF("one"), "edited"],
+    ["declares", DEF("one"), "gone"],
+    ["declares nothing", "x = 1\n", "unchanged"],
+    ["declares nothing", "x = 1\n", "edited"],
+    ["declares nothing", "x = 1\n", "gone"],
+  ])("indexes or retires a file again after its File entity was deleted: %s, %s, %s", async (name, text, then) => {
+    const root = tree(join(dir, `file-deleted-${name}-${then}`), { "a.py": text, "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    await g.entities.delete("file:a.py");
+    if (then === "edited") tree(root, { "a.py": DEF("two") });
+    else if (then === "gone") rmSync(join(root, "a.py"));
+    const result = await g.code.index(root);
+    expect([result.skipped, statuses(result)]).toEqual([[], { "a.py": then === "gone" ? "removed" : "updated" }]);
+    const held = { unchanged: text === DEF("one") ? ["one"] : [], edited: ["two"], gone: [] }[then];
+    const contains = (await current(g, "CONTAINS")).filter((r) => r.startsWith("file:a.py"));
+    expect(contains).toEqual(held!.map((n) => `file:a.py -> function:a.py:${n}`));
+    expect((await g.sources.get("a.py"))!.retired_at === null).toBe(then !== "gone");
+    expect(Object.hasOwn((await g.entities.get("file:a.py"))?.properties ?? {}, "digest")).toBe(then !== "gone");
+    const again = await g.code.index(root);
+    expect([again.skipped, statuses(again)]).toEqual([[], {}]);
+  });
+
+  const returns = [
+    ["a", "current"],
+    ["z", "current"],
+    ["a", "retired"],
+    ["z", "retired"],
+  ] as const;
+  it.each(returns)("gives a returning file %s.py the edges of its importers back, source %s", async (name, state) => {
+    const files = { [`${name}.py`]: DEF("one"), "m.py": importer(name), "other.py": "x = 1\n" };
+    const root = tree(join(dir, `importer-${name}-${state}`), files);
+    const g = open();
+    await g.code.index(root);
+    const imports = [`file:m.py -> file:${name}.py`];
+    expect(await current(g, "IMPORTS")).toEqual(imports);
+    await g.entities.delete(`file:${name}.py`);
+    expect(await current(g, "IMPORTS")).toEqual([]);
+    if (state === "retired") await g.sources.retire(`${name}.py`);
+    const status = state === "retired" ? "added" : "updated";
+    expect(statuses(await g.code.index(root))).toEqual({ [`${name}.py`]: status, "m.py": "updated" });
+    expect(await current(g, "IMPORTS")).toEqual(imports);
+    expect(await placeholders(g)).toEqual([]);
+    expect(statuses(await g.code.index(root))).toEqual({});
+  });
+
+  it.each(returns)(
+    "restores every importer after a run stopped while %s.py returned, source %s",
+    async (name, state) => {
+      const files = { [`${name}.py`]: DEF("one"), "m.py": importer(name), "n.py": importer(name) };
+      const root = tree(join(dir, `importer-stopped-${name}-${state}`), files);
+      const g = open();
+      await g.code.index(root);
+      const imports = await current(g, "IMPORTS");
+      const { insert } = g.code as unknown as { insert: { apply: (...args: unknown[]) => Promise<unknown> } };
+      const apply = insert.apply.bind(insert);
+      for (const allowed of [1, 2]) {
+        await g.entities.delete(`file:${name}.py`);
+        if (state === "retired") await g.sources.retire(`${name}.py`);
+        let calls = 0;
+        const spy = vi.spyOn(insert, "apply").mockImplementation(async (...args) => {
+          if (calls++ === allowed) throw new Error("stopped");
+          return apply(...args);
+        });
+        try {
+          await expect(g.code.index(root)).rejects.toThrow("stopped");
+        } finally {
+          spy.mockRestore();
+        }
+        await g.code.index(root);
+        expect(await current(g, "IMPORTS")).toEqual(imports);
+        expect(await placeholders(g)).toEqual([]);
+        expect(statuses(await g.code.index(root))).toEqual({});
+      }
+    },
+  );
+
+  it.each([
+    ["facts, same text, replaces", OWNS_NOTE, DEF("one"), true],
+    ["facts, same text, adds", OWNS_NOTE, DEF("one"), false],
+    ["facts, other text, replaces", OWNS_NOTE, "Ann owns the app.", true],
+    ["facts, other text, adds", OWNS_NOTE, "Ann owns the app.", false],
+    ["later, same text, replaces", "later" as const, DEF("one"), true],
+    ["later, same text, adds", "later" as const, DEF("one"), false],
+    ["later, other text, replaces", "later" as const, "Ann owns the app.", true],
+    ["later, other text, adds", "later" as const, "Ann owns the app.", false],
+  ])("keeps a note stored after the File entity was deleted: %s", async (name, facts, text, replace_source) => {
+    const root = tree(join(dir, `note after ${name}`), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    await g.entities.delete("file:a.py");
+    await g.insert.text(text, { source_id: "a.py", facts, replace_source });
+    const held = async () => [(await marks(g))["a.py"], await current(g, "OWNS")];
+    const before = await held();
+    expect(before[0]).toEqual(text === DEF("one") ? [false] : [true, null]);
+    for (const code of [DEF("one"), DEF("two")]) {
+      tree(root, { "a.py": code });
+      const result = await g.code.index(root);
+      expect([statuses(result), skips(result)]).toEqual([{}, [["a.py", "source_taken"]]]);
+      expect(await held()).toEqual(before);
+    }
+    rmSync(join(root, "a.py"));
+    expect(statuses(await g.code.index(root))).toEqual({});
+    expect(await held()).toEqual(before);
+  });
+
+  it.each(["edited", "gone"])("keeps facts added to an indexed file until its source is retired: %s", async (then) => {
+    const root = tree(join(dir, `note-shared-${then}`), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    await g.insert.text(DEF("one"), { source_id: "a.py", facts: OWNS_NOTE });
+    if (then === "edited") tree(root, { "a.py": DEF("two") });
+    else rmSync(join(root, "a.py"));
+    const result = await g.code.index(root);
+    expect([statuses(result), skips(result)]).toEqual([{}, [["a.py", "source_taken"]]]);
+    expect([(await marks(g))["a.py"], await current(g, "OWNS")]).toEqual([[false], ["person:ann -> service:app"]]);
+    await g.sources.retire("a.py");
+    tree(root, { "a.py": DEF("one") });
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "added" });
+    expect([(await marks(g))["a.py"], await current(g, "OWNS")]).toEqual([[true], []]);
+    tree(root, { "a.py": DEF("two") });
+    const edited = await g.code.index(root);
+    expect([edited.skipped, statuses(edited)]).toEqual([[], { "a.py": "updated" }]);
+  });
+
+  it("never marks a replacing note as an indexed file", async () => {
+    const root = tree(join(dir, "note-mark"), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.insert.text("Ann owns the app.", { source_id: "gone.py", facts: OWNS_NOTE, replace_source: true });
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "added", "b.py": "added" });
+    expect(await marks(g)).toEqual({ "a.py": [true], "b.py": [true], "gone.py": [null] });
+    expect(await current(g, "OWNS")).toEqual(["person:ann -> service:app"]);
+    await g.insert.text(DEF("one"), { source_id: "a.py", facts: OWNS_NOTE });
+    expect((await marks(g))["a.py"]).toEqual([false]);
+    await g.code.index(root);
+    expect((await marks(g))["a.py"]).toEqual([false]);
+  });
+
+  it("marks a graph an earlier release indexed on its next run", async () => {
+    const root = tree(join(dir, "backfill"), { "a.py": DEF("one"), "b.py": DEF("b"), "c.py": "x = 1\n" });
+    const g = open();
+    await g.code.index(root);
+    await g.insert.text(DEF("b"), { source_id: "b.py", facts: OWNS_NOTE });
+    for (const row of await versionRows(g))
+      await g.store.upsertNode(g.namespace, "SourceVersion", String(row.id), { ...row, code_index: null });
+    await g.entities.create("Ping", "Thing");
+    expect(statuses(await g.code.index(root))).toEqual({});
+    expect(await marks(g)).toEqual({ "a.py": [true], "b.py": [null], "c.py": [true] });
+    await g.entities.deleteMany(["file:a.py", "file:b.py", "file:c.py"]);
+    rmSync(join(root, "c.py"));
+    const result = await g.code.index(root);
+    expect(statuses(result)).toEqual({ "a.py": "updated", "c.py": "removed" });
+    expect(skips(result)).toEqual([["b.py", "source_taken"]]);
+  });
+
+  it("keeps a retired file retired after its File entity was deleted", async () => {
+    const root = tree(join(dir, "retired-deleted"), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    rmSync(join(root, "a.py"));
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "removed" });
+    expect((await marks(g))["a.py"]).toEqual([true]);
+    await g.entities.delete("file:a.py");
+    expect(statuses(await g.code.index(root))).toEqual({});
+    tree(root, { "a.py": DEF("one") });
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "added" });
+  });
+
+  it("retires the old path of a case-only rename after the File entity was deleted", async () => {
+    const root = tree(join(dir, "case-deleted"), { "Util.py": DEF("audit") });
+    const g = open();
+    await g.code.index(root);
+    await g.entities.delete("file:util.py");
+    renameSync(join(root, "Util.py"), join(root, "util.py"));
+    const renamed = await g.code.index(root);
+    expect([renamed.skipped, statuses(renamed)]).toEqual([[], { "Util.py": "removed", "util.py": "added" }]);
+    expect(statuses(await g.code.index(root))).toEqual({});
+  });
+
+  it("finds both paths that differ only in case after their File entities were deleted", async () => {
+    const root = tree(join(dir, "case-pair"), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    const row = (await versionRows(g)).find((r) => r.source_id === "a.py")!;
+    const upper = { ...row, id: "srcver:upper", source_id: "A.py" };
+    await g.store.upsertNode(g.namespace, "SourceVersion", "srcver:upper", upper);
+    await g.entities.delete("file:a.py");
+    const { indexed } = g.code as unknown as { indexed: () => Promise<Map<string, string>> };
+    expect([...(await indexed.call(g.code)).values()].sort()).toEqual(["A.py", "a.py", "b.py"]);
+  });
+
+  it("keeps a file languages leaves out after its File entity was deleted", async () => {
+    const root = tree(join(dir, "languages-deleted"), { "a.py": DEF("one"), "b.js": "export function b() {}\n" });
+    const g = open();
+    await g.code.index(root);
+    await g.entities.delete("file:a.py");
+    const narrowed = await g.code.index(root, { languages: ["javascript"] });
+    expect([statuses(narrowed), skips(narrowed)]).toEqual([{}, [["a.py", "not_selected"]]]);
+    expect((await g.sources.get("a.py"))!.retired_at).toBeNull();
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "updated" });
+  });
+
+  const stoppedPath = tempKuzu("sg-code-stopped-deleted-");
+  it("retires a file gone after a stopped edit whose File entity was deleted", async () => {
+    const root = tree(join(dir, "stopped-deleted"), { "a.py": DEF("one"), "b.py": DEF("b") });
+    {
+      await using graph = new SelfGraph(new KuzuStore(stoppedPath));
+      await graph.code.index(root);
+    }
+    tree(root, { "a.py": DEF("two") });
+    const spy = vi.spyOn(provenance, "linkVersion").mockRejectedValueOnce(new Error("interrupted index"));
+    const hold = vi.spyOn(KuzuStore.prototype, "holdWrites").mockImplementation(() => {});
+    try {
+      await using graph = new SelfGraph(new KuzuStore(stoppedPath));
+      await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
+    } finally {
+      spy.mockRestore();
+      hold.mockRestore();
+    }
+    rmSync(join(root, "a.py"));
+    await using graph = new SelfGraph(new KuzuStore(stoppedPath));
+    await graph.entities.delete("file:a.py");
+    const result = await graph.code.index(root);
+    expect([result.skipped, statuses(result)]).toEqual([[], { "a.py": "removed" }]);
+    expect(await current(graph, "CONTAINS")).toEqual(["file:b.py -> function:b.py:b"]);
+    expect(statuses(await graph.code.index(root))).toEqual({});
   });
 
   it("retires what an edited, renamed, or deleted file no longer contains", async () => {

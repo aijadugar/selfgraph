@@ -29,7 +29,7 @@ import {
   type UnusedResult,
 } from "../models.js";
 import * as ops from "../ops.js";
-import type { GraphPrimitives } from "../protocols.js";
+import type { GraphPrimitives, NodeRow, Props } from "../protocols.js";
 import { type Redactor, redactedWarning } from "../redact.js";
 import { type CodeImpactOptions, codeChangeImpact, codeImpact, neighbors } from "../retrieval.js";
 import { decodeEntity } from "../serde.js";
@@ -312,7 +312,7 @@ export async function heldSources(store: GraphPrimitives, ns: string, sourceIds:
 class SourceTaken extends Error {}
 
 /**
- * Find the sources that hold a current version code.index did not write, such as a note: one no File entity has as evidence.
+ * Find the sources that hold a current version another insert wrote to, such as a note: one whose mark says so, or one without a mark that no File entity has as evidence.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
@@ -329,11 +329,70 @@ async function takenSources(
   values: string[],
 ): Promise<string[]> {
   const versions = await currentVersions(store, ns, paths);
-  const rows = versions.size ? await ops.nodesWhere(store, ns, L_EVIDENCE, key, values) : [];
+  const held = await ops.nodesById(store, ns, L_SOURCE_VERSION, [...versions.values()].flat());
+  const marks = new Map([...held].map(([id, row]) => [id, row.code_index ?? null]));
+  const rows = [...marks.values()].includes(null) ? await ops.nodesWhere(store, ns, L_EVIDENCE, key, values) : [];
+  const stated = new Set(rows.filter((r) => String(r.target_id).startsWith("file:")).map((r) => r.source_version));
   const indexed = new Set(
-    rows.filter((row) => String(row.target_id).startsWith("file:")).map((row) => row.source_version),
+    [...marks].filter(([id, mark]) => mark || (mark === null && stated.has(id))).map(([id]) => id),
   );
-  return [...versions].filter(([, held]) => held.some((id) => !indexed.has(id))).map(([path]) => path);
+  return [...versions].filter(([, current]) => current.some((id) => !indexed.has(id))).map(([path]) => path);
+}
+
+/**
+ * Find the unchanged files that state an edge into a File entity a delete took it away with, whatever became of that file's source since.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param facts (readonly (readonly [FileModel, FileFacts])[]): each parsed file with the facts it states.
+ * @param stored (Map<string, Props>): the stored File entities by id.
+ * @param same (Set<string>): the paths of the files whose text and facts are unchanged.
+ * @return (Promise<Map<string, Set<string>>>): by path of a file to write again, the ids of the File entities its lost edges reach.
+ */
+async function lostEdges(
+  store: GraphPrimitives,
+  ns: string,
+  facts: readonly (readonly [FileModel, FileFacts])[],
+  stored: Map<string, Props>,
+  same: Set<string>,
+): Promise<Map<string, Set<string>>> {
+  const unwritten = new Set<string>();
+  for (const [{ id }] of facts) {
+    const props = stored.get(id);
+    if (props === undefined || !Object.hasOwn(decodeEntity(props).properties, "digest")) unwritten.add(id);
+  }
+  const stated = facts
+    .filter(([{ source }]) => unwritten.size && same.has(source.source_id))
+    .flatMap(([{ source }, fact]) =>
+      fact.relations
+        .filter((rel) => unwritten.has(String(rel.to_entity)))
+        .map((rel) => [source.source_id, String(rel.from_entity), String(rel.to_entity)] as const),
+    );
+  const held = new Map<string, Set<string>>();
+  for (const to_in of ops.batches([...new Set(stated.map(([, , to]) => to))])) {
+    const filter = { from_label: L_ENTITY, to_label: L_ENTITY, to_in, current_only: true };
+    for (const edge of await ops.allEdges(store, ns, filter)) {
+      held.set(edge.to_id, (held.get(edge.to_id) ?? new Set()).add(edge.from_id));
+    }
+  }
+  const lost = new Map<string, Set<string>>();
+  for (const [path, from, to] of stated) {
+    if (!held.get(to)?.has(from)) lost.set(path, (lost.get(path) ?? new Set()).add(to));
+  }
+  return lost;
+}
+
+/**
+ * Pick the versions without the mark of code.index that hold no settings of another insert.
+ *
+ * @param rows (Map<string, Props>): the version rows by id.
+ * @return (NodeRow[]): the id of each with its marked row.
+ */
+function unmarked(rows: Map<string, Props>): NodeRow[] {
+  const others = ["code_index", "replaced_by", "extraction_fingerprint", "applied_json", "facts_state"];
+  return [...rows]
+    .filter(([, row]) => others.every((key) => (row[key] ?? null) === null))
+    .map(([id, row]) => [id, { ...row, code_index: true }]);
 }
 
 /**
@@ -773,7 +832,7 @@ export class Code {
 
   /**
    * Read the path of every file entity an earlier run wrote, with those a stopped run left without their properties or
-   * did not write yet.
+   * did not write yet, and those deleted while their source is still current.
    *
    * @return (Map<string, string>): each path by file entity id.
    */
@@ -783,7 +842,7 @@ export class Code {
     );
     const open = await this.unfinished();
     const rows = await this.graph.read((store, ns) => ops.nodesWhere(store, ns, L_EVIDENCE, "source_id", open));
-    return new Map([
+    const paths = new Map([
       ...rows.flatMap((row): [string, string][] => {
         const stated = ops.evidenceValues(row).properties ?? {};
         const path = String(row.source_id);
@@ -793,6 +852,41 @@ export class Code {
         typeof properties.path === "string" && Object.hasOwn(properties, "digest") ? [[id, properties.path]] : [],
       ),
     ]);
+    const marked = await this.graph.read((store, ns) =>
+      ops.nodesWhere(store, ns, L_SOURCE_VERSION, "code_index", [true]),
+    );
+    const known = new Set(paths.values());
+    for (const path of [...new Set(marked.filter(ops.retirable).map((row) => String(row.source_id)))].sort(comparePy)) {
+      if (known.has(path)) continue;
+      const id = canonicalEntityId(`file:${path}`);
+      paths.set(paths.has(id) ? `source:${path}` : id, path);
+    }
+    return paths;
+  }
+
+  /**
+   * Mark versions an earlier release of code.index wrote as its own, leaving those another insert wrote to.
+   *
+   * @param versions (string[]): the current version ids of files whose stored facts are unchanged.
+   * @return (Promise<void>): nothing.
+   */
+  private async claim(versions: string[]): Promise<void> {
+    const found = unmarked(await this.graph.read((store, ns) => ops.nodesById(store, ns, L_SOURCE_VERSION, versions)));
+    if (!found.length) return;
+    await this.graph.write(async (tx, ns) => {
+      await ops.lockKeys(
+        tx,
+        ns,
+        found.map(([, row]) => sourceNodeId(String(row.source_id))),
+      );
+      const held = await ops.nodesById(
+        tx,
+        ns,
+        L_SOURCE_VERSION,
+        found.map(([id]) => id),
+      );
+      await tx.upsertNodes(ns, L_SOURCE_VERSION, unmarked(held));
+    });
   }
 
   /**
@@ -857,9 +951,14 @@ export class Code {
         })
         .map(([model]) => model.source.source_id),
     );
+    const lost = await this.graph.read((store, ns) => lostEdges(store, ns, facts, stored, same));
+    for (const path of lost.keys()) same.delete(path);
+    const returning = new Set([...lost.values()].flatMap((ids) => [...ids]));
+    await this.claim([...same].flatMap((path) => versions.get(path)!));
     const changed = facts.map(([model]) => model.source.source_id).filter((path) => !same.has(path));
     await this.graph.read((store, ns) => heldSources(store, ns, changed));
-    for (const [model, fact] of facts) {
+    const restored = facts.filter(([model]) => returning.has(model.id));
+    for (const [model, fact] of [...facts.filter(([model]) => !returning.has(model.id)), ...restored]) {
       const source = model.source;
       const path = source.source_id;
       const current = versions.get(path) ?? [];

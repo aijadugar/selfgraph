@@ -180,6 +180,21 @@ def test_a_moved_source_drops_the_mark_of_a_stopped_code_index():
     assert [bool(row.get("unfinished")) for row in rows] == [False, False]
 
 
+@pytest.mark.parametrize("held", [False, True], ids=["new source", "source that held the text"])
+def test_a_moved_source_is_no_longer_marked_as_an_indexed_file(held):
+    g = fresh_graph("sync-move-code", extractor=CountingExtractor())
+    text = "ann KNOWS bob"
+    if held:
+        run(g.insert.sync({"b.md": text}))
+        run(g.sources.retire("b.md"))
+    run(g.insert.sync({"a.md": text}))
+    for row in run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=10)):
+        run(g.store.upsert_node(g.namespace, _ops.L_SOURCE_VERSION, row["id"], {**row, "code_index": True}))
+    assert statuses(run(g.insert.sync({"b.md": text}, remove_missing=True))) == {"b.md": "moved"}
+    rows = run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=10))
+    assert {row["source_id"]: row["code_index"] for row in rows} == {"a.md": True, "b.md": False}
+
+
 def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
     g = fresh_graph("sync-orphan", extractor=CountingExtractor())
     first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea"}))

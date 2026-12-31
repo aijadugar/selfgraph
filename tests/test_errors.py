@@ -611,6 +611,20 @@ def test_every_code_is_documented_and_its_hint_is_the_first_paragraph_of_its_sec
     assert _warning_codes() <= WARNING_HINTS.keys()
 
 
+def test_inconsistent_snapshot_hint_and_export_docs_cover_both_cases():
+    hint = HINTS["inconsistent_snapshot"]
+    assert "inside a write on the same store" in hint
+    assert "wait for the write on the same store to finish" in hint
+    assert "Stop every writer first, then set `allow_inconsistent`" in hint
+    assert "Ask the user before you set `allow_inconsistent` while anything writes." in hint
+    exports = " ".join((ROOT / "docs" / "exports.md").read_text().split())
+    assert (
+        "When the export replaces an old file and the group cannot be kept, the old file has "
+        "such a list, or the folder gives new files one, only the owner can read it."
+    ) in exports
+    assert "When the group cannot be kept, the old file has such a list" not in exports
+
+
 def test_insert_warning_code_is_typed_as_the_documented_set_and_takes_a_custom_one():
     typed = get_type_hints(InsertWarning)["code"]
     assert set(get_args(typed)) == set(WARNING_HINTS)

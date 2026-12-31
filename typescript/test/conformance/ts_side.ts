@@ -4984,6 +4984,14 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const done = await g.sources.erase("crm");
   const past = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase_past` });
   const plain = { entities: [{ type: "Person", name: "Ann" }, ...people.slice(1)], relations: [works] };
+  const manual = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase_manual` });
+  await manual.insert.facts(plain, { source_id: "x" });
+  await manual.insert.facts({ entities: people.slice(1, 2) }, { source_id: "y" });
+  const rid = ids.relationId(works.from_entity, works.type, works.to_entity);
+  await manual.relations.update(rid, { evidence: [{ source_id: "y" }] });
+  await manual.sources.erase("y");
+  const manualCount = (await manual.relations.get(rid))!.source_count;
+  strictEqual(manualCount, 1);
   await past.insert.facts(plain, { source_id: "wiki" });
   for (const pin of ["1", "2"]) {
     const said = { ...people[0]!, properties: { pin, a: 1 } };
@@ -5115,6 +5123,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     plan: counts(plan),
     done: [...counts(done), done.deleted_relation_versions],
     left: (await g.sources.list()).items.map((s) => s.source_id),
+    manual_count: manualCount,
     shared: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.source_count,
     created: (await g.entities.get("company:bo"))!.source_count,
     past: [before, await recorded()],
@@ -7027,6 +7036,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.code_unused = await codeUnused(graph);
   out.code_at_commit = await codeAtCommit(graph);
   out.code_commits = await codeCommits(graph);
+  out.code_deleted_files = await codeDeletedFiles(graph);
   out.diagrams = await diagrams(graph);
   out.refused_inputs = await refusedInputs(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
@@ -8764,6 +8774,67 @@ async function codeCommits(graph: SelfGraph): Promise<unknown> {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+/**
+ * Index files, delete their File entities, and index again, with a note under one path and a graph without marks.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each run's statuses and skips, the relations, and who wrote each stored version.
+ */
+async function codeDeletedFiles(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_code_deleted` });
+  const files = {
+    "a.py": "def one():\n    pass\n",
+    "b.py": "from a import one\n\n\ndef run():\n    one()\n",
+    "c.py": "x = 1\n",
+    "d.py": "y = 1\n",
+  };
+  const runs: unknown[] = [];
+  const versions = async () => {
+    const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { limit: 100 });
+    return rows.sort((a, b) => comparePy(String(a.id), String(b.id)));
+  };
+  const root = mkdtempSync(join(tmpdir(), "sg-conf-deleted-"));
+  const index = async () => {
+    const result = await g.code.index(root);
+    runs.push([result.files.map((f) => [f.path, f.status]), result.skipped.map((s) => [s.path, s.reason])]);
+  };
+  try {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
+    await index();
+    for (const row of await versions())
+      await g.store.upsertNode(g.namespace, "SourceVersion", String(row.id), { ...row, code_index: null });
+    await g.insert.text("Ann", { source_id: "note", facts: { entities: [] }, replace_source: true });
+    await index();
+    await g.entities.deleteMany(["file:a.py", "file:c.py", "file:d.py"]);
+    await g.insert.text(files["d.py"], { source_id: "d.py", facts: { entities: [] } });
+    rmSync(join(root, "c.py"));
+    await index();
+    await index();
+    await g.entities.delete("file:a.py");
+    for (const name of ["a.py", "d.py"]) await g.sources.retire(name);
+    await index();
+    await g.insert.text(files["b.py"], { source_id: "b.py", facts: { entities: [] } });
+    writeFileSync(join(root, "b.py"), "z = 1\n");
+    await index();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const links = [];
+  for (const type of ["CONTAINS", "IMPORTS", "CALLS"]) links.push(...(await g.relations.list({ type })).items);
+  return toJsonable({
+    runs,
+    relations: links
+      .map((r) => [r.from_entity, r.type, r.to_entity])
+      .sort((a, b) => comparePy(a.join("|"), b.join("|"))),
+    marks: (await versions()).map((row) => [
+      row.id,
+      row.source_id,
+      row.code_index ?? null,
+      (row.replaced_by ?? null) === null,
+    ]),
+  });
 }
 
 /**

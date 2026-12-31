@@ -66,6 +66,7 @@ under Unreleased here.
 
 ### Fixed
 
+- `code.index` indexes a file again after its `File` entity was deleted, with the edges of the files that import it, and retires its source once the file is gone. Before, every later run skipped the file as `source_taken`, or left its facts current when the file was gone. A graph an earlier release indexed is covered after its next run; a file already skipped this way needs `sources.retire` once. A file whose own text another insert added facts to is now skipped as `source_taken` when it changes or is gone, where the run used to retire those facts (#2282).
 - `insert.sync`, and `insert.text` with `replace_source`, no longer report a source as unchanged while an edit that was stopped part way is still stored, also when it stops during the sync. Putting the earlier text or facts back, with `insert.facts` too, now removes the stopped edit's text from `search` and retires its relations. The source is extracted once more (#2238).
 - A text that only names the `<private>` tag in inline code keeps what comes after it. Before, everything after the tag was masked. The `redacted` warning also says how much of the text the private blocks hide (#2237).
 - Opposite preference stances in one insert rank by effective time. When the times differ, `InsertResult.preferences` now includes the older stance too (#2151).

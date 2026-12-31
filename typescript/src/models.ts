@@ -141,9 +141,9 @@ export interface Evidence {
   chunk_id: string | null;
   /** The text that states the fact. */
   quote: string | null;
-  /** Where the quote starts, in characters into the source text. */
+  /** Where the quote starts, in characters into the source text as stored, after any masking. */
   start_offset: number | null;
-  /** Where the quote ends, in characters into the source text. */
+  /** Where the quote ends, in characters into the source text as stored, after any masking. */
   end_offset: number | null;
   /** How sure the extractor was, from 0 to 1. */
   confidence: number | null;
@@ -1322,7 +1322,9 @@ export interface ContextEvidence {
   source_version: string | null;
   source_ids: string[];
   metadata?: JsonObject | null;
+  /** Where a passage starts, in characters into the source text as stored, after any masking. */
   start_offset?: number | null;
+  /** Where a passage ends, in characters into the source text as stored, after any masking. */
   end_offset?: number | null;
 }
 
@@ -1346,7 +1348,9 @@ export interface ContextRecord {
   source_version: string | null;
   source_ids: string[];
   metadata?: JsonObject | null;
+  /** Where a passage starts, in characters into the source text as stored, after any masking. */
   start_offset?: number | null;
+  /** Where a passage ends, in characters into the source text as stored, after any masking. */
   end_offset?: number | null;
   score?: number | null;
 }

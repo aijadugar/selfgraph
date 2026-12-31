@@ -336,9 +336,10 @@ HINTS: dict[ErrorCode, str] = {
         "Cypher."
     ),
     "inconsistent_snapshot": (
-        "This store cannot read every row from one committed state, so a write during the export could leave the "
-        "snapshot with an old row beside a new one. Stop every writer first, then set `allow_inconsistent` "
-        "(`--allow-inconsistent` in the CLI). Ask the user before you set it while anything writes."
+        "This store cannot read every row from one committed state, or the export ran inside a write on the same "
+        "store, so the snapshot could hold an old row beside a new one or miss that write. Stop every writer first, "
+        "then set `allow_inconsistent` (`--allow-inconsistent` in the CLI), or wait for the write on the same store "
+        "to finish before exporting. Ask the user before you set `allow_inconsistent` while anything writes."
     ),
     "graph_unavailable": (
         "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the "

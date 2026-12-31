@@ -296,8 +296,8 @@ class _SourceTaken(Exception):
 
 
 async def _taken(reader: GraphPrimitives, ns: str, paths: list[str], key: str, values: list[str]) -> list[str]:
-    """Find the sources that hold a current version code.index did not write, such as a note: one no File entity has
-    as evidence.
+    """Find the sources that hold a current version another insert wrote to, such as a note: one whose mark says so, or
+    one without a mark that no File entity has as evidence.
 
     @param reader (GraphPrimitives): the graph reader.
     @param ns (str): the namespace.
@@ -307,9 +307,12 @@ async def _taken(reader: GraphPrimitives, ns: str, paths: list[str], key: str, v
     @return (list[str]): the source ids another insert wrote to.
     """
     versions = await _current_versions(reader, ns, paths)
-    rows = await _ops._nodes_where(reader, ns, L_EVIDENCE, key, values) if versions else []
-    indexed = {row.get("source_version") for row in rows if row["target_id"].startswith("file:")}
-    return [path for path, held in versions.items() if not indexed.issuperset(held)]
+    held = await _ops._nodes_by_id(reader, ns, L_SOURCE_VERSION, [v for ids in versions.values() for v in ids])
+    marks = {version: row.get("code_index") for version, row in held.items()}
+    rows = await _ops._nodes_where(reader, ns, L_EVIDENCE, key, values) if None in marks.values() else []
+    stated = {row.get("source_version") for row in rows if row["target_id"].startswith("file:")}
+    indexed = {version for version, mark in marks.items() if mark or (mark is None and version in stated)}
+    return [path for path, current in versions.items() if not indexed.issuperset(current)]
 
 
 async def _require_own(ns: str, path: str, tx: GraphPrimitives) -> None:
@@ -322,6 +325,45 @@ async def _require_own(ns: str, path: str, tx: GraphPrimitives) -> None:
     """
     if await _taken(tx, ns, [path], "source_id", [path]):
         raise _SourceTaken
+
+
+async def _lost_edges(
+    reader: GraphPrimitives,
+    ns: str,
+    facts: list[tuple[FileModel, dict[str, Any]]],
+    stored: dict[str, dict],
+    same: set[str],
+) -> dict[str, set[str]]:
+    """Find the unchanged files that state an edge into a File entity a delete took it away with, whatever became of
+    that file's source since.
+
+    @param reader (GraphPrimitives): the graph reader.
+    @param ns (str): the namespace.
+    @param facts (list[tuple[FileModel, dict[str, Any]]]): each parsed file with the facts it states.
+    @param stored (dict[str, dict]): the stored File entities by id.
+    @param same (set[str]): the paths of the files whose text and facts are unchanged.
+    @return (dict[str, set[str]]): by path of a file to write again, the ids of the File entities its lost edges reach.
+    """
+    unwritten = {
+        model.id
+        for model, _ in facts
+        if (props := stored.get(model.id)) is None or "digest" not in decode_entity(props).properties
+    }
+    stated = [
+        (model.source.source_id, rel["from_entity"], rel["to_entity"])
+        for model, fact in facts
+        if unwritten and model.source.source_id in same
+        for rel in fact["relations"]
+        if rel["to_entity"] in unwritten
+    ]
+    ends = sorted({to_id for _, _, to_id in stated})
+    edges = await _ops._edges_into(reader, ns, L_ENTITY, L_ENTITY, "to_in", ends, current_only=True)
+    held = {(edge["from_id"], edge["to_id"]) for edge in edges}
+    lost: dict[str, set[str]] = {}
+    for path, from_id, to_id in stated:
+        if (from_id, to_id) not in held:
+            lost.setdefault(path, set()).add(to_id)
+    return lost
 
 
 def _taken_skip(path: str) -> CodeSkip:
@@ -900,7 +942,7 @@ class Code:
 
     async def _indexed(self) -> dict[str, str]:
         """Read the path of every file entity an earlier run wrote, with those a stopped run left without their
-        properties or did not write yet.
+        properties or did not write yet, and those deleted while their source is still current.
 
         @return (dict[str, str]): each path by file entity id.
         """
@@ -912,7 +954,43 @@ class Code:
             stated = _ops.evidence_values(row).get("properties", {})
             if "digest" in stated and stated.get("path") == row["source_id"]:
                 paths.setdefault(row["target_id"], row["source_id"])
+        marked = await _ops._nodes_where(reader, ns, L_SOURCE_VERSION, "code_index", [True])
+        listed_paths = {path for path in paths.values() if isinstance(path, str)}
+        for path in sorted({row["source_id"] for row in marked if _ops.retirable(row)} - listed_paths):
+            eid = canonical_entity_id(f"file:{path}")
+            paths[f"source:{path}" if eid in paths else eid] = path
         return {eid: path for eid, path in paths.items() if isinstance(path, str)}
+
+    async def _claim(self, versions: list[str]) -> None:
+        """Mark versions an earlier release of code.index wrote as its own, leaving those another insert wrote to.
+
+        @param versions (list[str]): the current version ids of files whose stored facts are unchanged.
+        @return (None): nothing.
+        """
+
+        def unmarked(rows: dict[str, dict]) -> list[tuple[str, dict]]:
+            """Pick the versions without the mark that hold no settings of another insert.
+
+            @param rows (dict[str, dict]): the version rows by id.
+            @return (list[tuple[str, dict]]): the id of each with its marked row.
+            """
+            others = ("code_index", "replaced_by", "extraction_fingerprint", "applied_json", "facts_state")
+            return [
+                (version, {**row, "code_index": True})
+                for version, row in rows.items()
+                if all(row.get(key) is None for key in others)
+            ]
+
+        async def mark(tx: GraphPrimitives) -> None:
+            """Mark the versions that still qualify. @param tx (GraphPrimitives): the transaction."""
+            await _ops.lock_keys(tx, ns, [source_node_id(row["source_id"]) for _, row in found])
+            rows = unmarked(await _ops._nodes_by_id(tx, ns, L_SOURCE_VERSION, [version for version, _ in found]))
+            await tx.upsert_nodes(ns, L_SOURCE_VERSION, rows)
+
+        ns = self._c.namespace
+        found = unmarked(await _ops._nodes_by_id(await self._c._reader(), ns, L_SOURCE_VERSION, versions))
+        if found:
+            await self._c._in_tx(mark)
 
     async def _stored_edges(self, models: list[FileModel], edges: list[ResolvedEdge]) -> list[ResolvedEdge]:
         """Drop the edges into a file this run reads but does not write, unless its stored index states their target.
@@ -963,8 +1041,13 @@ class Code:
             and (props := stored.get(model.id)) is not None
             and decode_entity(props).properties.get("digest") == fact["entities"][0]["properties"]["digest"]
         }
+        lost = await _lost_edges(reader, ns, facts, stored, same)
+        same -= lost.keys()
+        returning = {eid for ids in lost.values() for eid in ids}
+        await self._claim([version for path in sorted(same) for version in versions[path]])
         changed = [path for model, _ in facts if (path := model.source.source_id) not in same]
         await _held_sources(reader, ns, changed)
+        facts.sort(key=lambda entry: entry[0].id in returning)
         facts.reverse()
         while facts:
             model, fact = facts.pop()
