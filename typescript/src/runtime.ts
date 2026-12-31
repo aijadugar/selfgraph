@@ -724,6 +724,7 @@ const CASELESS_ENV: readonly string[] = [
   "schema_mode",
   "resolver",
   "contradiction",
+  "extraction",
   "namespace_from",
 ];
 

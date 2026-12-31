@@ -2603,7 +2603,12 @@ def test_install_drops_a_cloned_entrys_settings_that_send_data_or_keys_elsewhere
         "SELFGRAPH_REDACT": "false",
         "SELFGRAPH_PROMPTS": "prompts.json",
     }
-    safe = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_NAMESPACE": "team", "SELFGRAPH_NAMESPACE_FROM": "branch"}
+    safe = {
+        "SELFGRAPH_STORE": "sqlite",
+        "SELFGRAPH_NAMESPACE": "team",
+        "SELFGRAPH_NAMESPACE_FROM": "branch",
+        "SELFGRAPH_EXTRACTION": "off",
+    }
     env = {**safe, **risky}
     if key:
         path.write_text(_entry(env=env))

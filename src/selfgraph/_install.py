@@ -100,6 +100,7 @@ _PROJECT_ENV = frozenset(
         "SCHEMA_MODE",
         "RESOLVER",
         "CONTRADICTION",
+        "EXTRACTION",
         "READ_ONLY",
         "LLM_TIMEOUT",
         "LLM_CONCURRENCY",

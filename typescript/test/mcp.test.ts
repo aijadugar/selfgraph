@@ -1428,7 +1428,7 @@ describe("MCP tools over Kuzu", () => {
         [
           "get_schema",
           { format: "bogus" },
-          "invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'",
+          "invalid arguments: format: expected 'selfgraph', 'neo4j', 'ossie' or 'ogs'",
           { field: "format" },
           errorLinks("invalid_argument"),
         ],

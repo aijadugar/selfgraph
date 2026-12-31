@@ -411,7 +411,9 @@ function suite(spec: StoreSpec): void {
     expect((await g.entities.get("pullrequest:3"))?.name).toBe("Use [redacted]");
     expect(llm.users.length).toBeGreaterThan(0);
     expect(llm.users.some(leaks)).toBe(false);
-    const rows = (await g.exportSnapshot()).filter((row) => (row as { kind?: string }).kind !== "snapshot");
+    const rows = (await g.exportSnapshot({ allow_inconsistent: true })).filter(
+      (row) => (row as { kind?: string }).kind !== "snapshot",
+    );
     expect(leaks(JSON.stringify(rows))).toBe(false);
   });
 }

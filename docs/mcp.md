@@ -143,7 +143,7 @@ variables:
 | Who wrote the entry last | Variables kept |
 |--------------------------|----------------|
 | Install, as recorded in `~/.selfgraph/install-trust.json` | All but `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE` |
-| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_NAMESPACE_FROM`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_LLM_MAX_RETRIES`, `SELFGRAPH_LLM_REQUESTS_PER_MINUTE`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_KUZU_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
+| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_NAMESPACE_FROM`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_EXTRACTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_LLM_MAX_RETRIES`, `SELFGRAPH_LLM_REQUESTS_PER_MINUTE`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_KUZU_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
 
 Install prints a warning on stderr for each key it drops, such as `cwd`, `envFile`,
 `--tools`, or `--read-only`. When the trust file is not writable, a project install
@@ -679,7 +679,7 @@ default 50) and `[cursor]`.
 |------|-----------|
 | `check_readiness` | none ([readiness](trust.md#readiness)) |
 | `check_answerable` | `question`, `[terms]`, `[as_of]`, `[known_at]`, `[depth]` ([check_answerable](trust.md#check_answerable)) |
-| `get_schema` | `[format]` (`selfgraph`, `neo4j`, or `ossie`) |
+| `get_schema` | `[format]` (`selfgraph`, `neo4j`, `ossie`, or `ogs`) |
 | `draft_schema_from_tables` | `tables` (table metadata list), `[name]` (schema name); read-only, reads no rows and opens no connection |
 | `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[counts]`, `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
@@ -1031,10 +1031,11 @@ model access edges use the same [code conventions](code.md#table-mappings).
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.
   Sources outside it, including symbolic links that escape it and a git
-  directory or `.git/commondir` that points outside it, fail with
-  `invalid_argument` and `field="roots"`. The check applies to the original source;
-  checking the temporary checkout cannot establish containment. HTTP, HTTPS, SSH
-  and git network URLs remain exempt from local containment.
+  directory, `.git/commondir`, `objects` folder or `objects/info/alternates`
+  that points outside it, fail with `invalid_argument` and `field="roots"`. The
+  check applies to the original source; checking the temporary checkout cannot
+  establish containment. HTTP, HTTPS, SSH and git network URLs remain exempt
+  from local containment.
 - `paths` are resolved against the working directory after following links. A
   path that leads outside it, such as `..` or an absolute path elsewhere, fails
   with `invalid_argument`.
@@ -1171,7 +1172,7 @@ code.
 - Arguments that do not match a tool's schema fail as the result above, a
   `ValidationError` with code `invalid_argument` (`unknown_key` for an unknown
   argument), `field`, and one `path: message` line per problem
-  (`invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'`). Python and TypeScript give the
+  (`invalid arguments: format: expected 'selfgraph', 'neo4j', 'ossie' or 'ogs'`). Python and TypeScript give the
   same text and `field` for the same bad argument: a count below its minimum reads
   `invalid arguments: budget_tokens: must be >= 1`, and a number in a message has no
   `.0` when it is whole (`evidence confidence must be between 0 and 1, got 2`).

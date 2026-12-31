@@ -691,6 +691,8 @@ call. The call wins.
 nothing. `search` and `retrieve` still find and quote the passages. Use it to
 load many documents fast when you only need to find and quote text: without an
 LLM, the regex pass is most of the work of an insert and of the stored data.
+For the CLI and the MCP server, pass `--extraction off` or set
+`SELFGRAPH_EXTRACTION=off`.
 
 ```python
 graph = SelfGraph(store=store, extraction="off")
@@ -1030,6 +1032,53 @@ same text is unchanged and makes no LLM calls. Facts extracted with other
 settings, such as call `instructions`, or with a failed chunk, are stored with
 no fingerprint, and the next `insert.text` or `sync` of the text extracts it
 again.
+
+### Saving a text before its facts
+
+`insert.text` returns when the facts are written, and most of its time goes into
+them. With `facts="later"` it saves the text and its passages and returns, so
+`search` and `retrieve` find the text at once:
+
+```python
+for source_id, text in docs.items():
+    await graph.insert.text(text, source_id=source_id, facts="later")
+
+for source in await graph.insert.waiting():
+    print(source.source_id, source.state, source.since, source.error)
+```
+
+```typescript
+for (const [source_id, text] of docs) {
+  await graph.insert.text(text, { source_id, facts: "later" });
+}
+for (const source of await graph.insert.waiting()) {
+  console.log(source.source_id, source.state, source.since, source.error);
+}
+```
+
+- `insert.waiting` lists the sources that have no facts yet, in the order they
+  were saved. The list is stored with the texts, so a process that stops loses
+  nothing.
+- Inserting or syncing the same text again extracts it as usual and ends the
+  wait.
+- With `replace_source`, the facts of the old text are retired at once, together
+  with the text. The source has no facts until the new ones are written, but
+  the graph never states what the text no longer says.
+- Saving a text that already has its facts, or already waits, writes nothing
+  unless `force` is set or `metadata` or `event_time` differ. Facts given with the
+  text count, but a text inserted with empty `facts` or `extraction="off"` waits,
+  and so does a source that has only facts from `insert.facts`.
+- Saving a text again after `sources.retire`, or after another text replaced it,
+  makes it current again, and it waits for its facts.
+- The settings of the graph that extracts the text later apply, so the graph
+  that saves needs no LLM. `instructions`, `prompts`, `schema`, `schema_mode`,
+  `resolver`, `contradiction`, `extraction`, and `restate` cannot be combined
+  with `facts="later"`.
+
+An older version of SelfGraph can read and write a graph with waiting sources.
+It finds their texts, and extracts one when it inserts the same text. To go back
+to an older version, insert what waits first, or leave it: a source that waits is
+a stored text without facts. The feature adds no table, index, or label.
 
 ### References to entities not yet inserted
 

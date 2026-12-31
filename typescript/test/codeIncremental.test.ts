@@ -18,10 +18,17 @@ import type { GraphAccess } from "../src/access.js";
 import { watchCode } from "../src/cli.js";
 import * as files from "../src/code/files.js";
 import { available } from "../src/code/parse.js";
-import { type CodeFile, type CodeIndexResult, KuzuStore, SelfGraph } from "../src/index.js";
+import {
+  type CodeFile,
+  type CodeIndexResult,
+  type FactsInput,
+  KuzuStore,
+  type LLMClient,
+  SelfGraph,
+} from "../src/index.js";
 import { epochMicros } from "../src/internal/time.js";
 import { boundedCodeIndex, callTool, close, configure } from "../src/mcp.js";
-import { currentVersions } from "../src/ops.js";
+import { currentVersions, retiredEntities } from "../src/ops.js";
 import * as provenance from "../src/provenance.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
@@ -125,11 +132,13 @@ describe.skipIf(!available("python"))("incremental code index", () => {
               throw error;
             })
           : vi.spyOn(provenance, "linkVersion").mockRejectedValueOnce(error);
+      const hold = vi.spyOn(KuzuStore.prototype, "holdWrites").mockImplementation(() => {});
       try {
         await using graph = new SelfGraph(new KuzuStore(interrupted));
         await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
       } finally {
         spy.mockRestore();
+        hold.mockRestore();
       }
 
       rmSync(join(root, name));
@@ -151,6 +160,178 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     }
     const emptied = await graph.insert.sync({ "note.md": "" });
     expect(emptied.sources.map((s) => [s.source_id, s.status])).toEqual([["note.md", "removed"]]);
+  });
+
+  const one = "import os\n\n\ndef one():\n    return os.getcwd()\n\n\ndef keep():\n    return one()\n";
+  const two = "import sys\n\n\ndef two():\n    return sys.argv\n\n\ndef keep():\n    return two()\n";
+  type Text = string | null;
+  for (const [name, earlier, stopped, stop, then] of [
+    ["an edit stopped at the entity evidence, reverted", [one], two, "entity evidence", one],
+    ["an edit stopped at the entities, deleted", [one], two, "entities", null],
+    ["an edit stopped at the relations, deleted", [one], two, "relations", null],
+    ["an edit stopped at the relations, reverted", [one], two, "relations", one],
+    ["an edit stopped at the relations, emptied", [one], two, "relations", ""],
+    ["an edit stopped at the relation evidence, deleted", [one], two, "evidence", null],
+    ["an edit stopped at the relation evidence, edited again", [one], two, "evidence", `${two}\n`],
+    ["an earlier text stopped at the relations, deleted", [one, two], one, "relations", null],
+    ["a removal stopped at the relations, restored", [one], null, "relations", one],
+    ["a removal stopped at the version marks, restored", [one], null, "marks", one],
+    ["a removal stopped at the version marks, still gone", [one], null, "marks", null],
+  ] as ReadonlyArray<
+    readonly [string, string[], Text, "entity evidence" | "entities" | "evidence" | "relations" | "marks", Text]
+  >) {
+    const paths = [tempKuzu("sg-code-whole-"), tempKuzu("sg-code-stopped-")] as const;
+    it(`holds only what the sources state after ${name}`, async () => {
+      const root = tree(join(dir, name), { "b.py": "def other():\n    pass\n" });
+      const index = async (graph: SelfGraph, text: Text) => {
+        if (text === null) rmSync(join(root, "a.py"), { force: true });
+        else tree(root, { "a.py": text });
+        return statuses(await graph.code.index(root));
+      };
+      const held = async (graph: SelfGraph) => {
+        const { graph: access } = graph.code as unknown as { graph: GraphAccess };
+        const ids = ["callsite:a.py:one", "callsite:a.py:two"];
+        const { items } = await graph.relations.list({ limit: 100 });
+        return {
+          relations: items.map((r) => [r.from_entity, r.type, r.to_entity, r.source_count].join(" ")).sort(),
+          retired: await access.read((store, ns) => retiredEntities(store, ns, ids)),
+        };
+      };
+      const note = async (graph: SelfGraph) => {
+        const [from_entity, to_entity] = ["function:a.py:keep", "function:a.py:two"];
+        const entities = [from_entity, to_entity].map((id) => ({ id, type: "Function", name: id.split(":")[2]! }));
+        await graph.insert.facts(
+          { entities, relations: [{ from_entity, type: "CALLS", to_entity }] },
+          { source_id: "note.md" },
+        );
+      };
+      let whole: Awaited<ReturnType<typeof held>>;
+      {
+        await using graph = new SelfGraph(new KuzuStore(paths[0]));
+        for (const text of [...earlier, stopped]) await index(graph, text);
+        await note(graph);
+        await index(graph, then);
+        whole = await held(graph);
+      }
+      {
+        const store = new KuzuStore(paths[1]);
+        await using graph = new SelfGraph(store);
+        for (const text of earlier) await index(graph, text);
+        const error = new Error("interrupted index");
+        const nodes = store.upsertNodes.bind(store);
+        const edges = store.createEdges.bind(store);
+        store.upsertNodes = async (ns, label, rows, options) => {
+          if (stop === "marks" && label === "SourceVersion" && rows.some(([, props]) => props.replaced_by)) throw error;
+          await nodes(ns, label, rows, options);
+          const of = rows.map(([, props]) => String(props.target_id));
+          if (stop === "entity evidence" && label === "Evidence") throw error;
+          if (stop === "evidence" && label === "Evidence" && of.some((id) => id.startsWith("relation:"))) throw error;
+          if (stop === "entities" && rows.some(([id]) => id === "function:a.py:two")) throw error;
+        };
+        store.createEdges = async (ns, from, to, rows) => {
+          await edges(ns, from, to, rows);
+          if (stop === "relations" && from === "Entity") throw error;
+        };
+        await expect(index(graph, stopped)).rejects.toThrow("interrupted index");
+      }
+      await using graph = new SelfGraph(new KuzuStore(paths[1]));
+      await note(graph);
+      expect(await index(graph, then)).not.toEqual({});
+      expect(await held(graph)).toEqual(whole);
+      expect(await index(graph, then)).toEqual({});
+    });
+  }
+
+  for (const [stop, text] of [
+    ["upsertNodes", null],
+    ["createEdges", null],
+    ["upsertNodes", "Ann knows Bob."],
+    ["createEdges", "Ann knows Bob."],
+  ] as const) {
+    const path = tempKuzu("sg-add-stopped-");
+    it(`counts the source of an insert into a linked version on a retry: ${stop}, ${text}`, async () => {
+      const store = new KuzuStore(path);
+      await using g = new SelfGraph(store);
+      const [ann, bob] = ["Ann", "Bob"].map((name) => ({ type: "Person", name }));
+      const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "person:bob" };
+      const whole = { entities: [ann!, bob!], relations: [knows] };
+      const insert = (facts: FactsInput, source_id: string) =>
+        text === null ? g.insert.facts(facts, { source_id }) : g.insert.text(text, { source_id, facts });
+      await insert(whole, "crm");
+      await insert({ entities: [ann!] }, "wiki");
+      const real = store[stop].bind(store) as (...args: unknown[]) => Promise<void>;
+      const spy = vi.spyOn(store, stop).mockImplementation(async (...args: unknown[]) => {
+        if (args[1] === "Entity") throw new Error("stopped insert");
+        await real(...args);
+      });
+      await expect(insert(whole, "wiki")).rejects.toThrow("stopped insert");
+      spy.mockRestore();
+      await insert(whole, "wiki");
+      expect((await g.relations.list()).items.map((r) => r.source_count)).toEqual([2]);
+      expect((await g.entities.get("person:bob"))!.source_count).toBe(2);
+    });
+  }
+
+  it("does not take a note whose extraction failed for an indexed file", async () => {
+    const name = "University of Texas MD Anderson Cancer Center";
+    const entities = [
+      { type: "File", name: "setup.py" },
+      { type: "Tool", name: "Ruff" },
+    ];
+    const uses = { from_entity: "setup.py", type: "USES", to_entity: "Ruff" };
+    let reply: Record<string, unknown[]> = {
+      entities,
+      relations: [uses, { from_entity: "Ruff", type: "USES", to_entity: name }],
+    };
+    const llm: LLMClient = {
+      generate: async ({ output }) => {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        return { [field!]: reply[field!] ?? [] } as never;
+      },
+    };
+    const g = open({ llm });
+    const note = { "note.md": `setup.py uses Ruff, which ${name} uses.` };
+    const first = await g.insert.sync(note);
+    expect(first.warnings.map((w) => w.code)).toContain("extraction_partial_failure");
+    const held = (await g.relations.list()).items.map((r) => r.id);
+    const root = tree(join(dir, "note-failed"), { "b.py": "def other():\n    pass\n" });
+    expect(statuses(await g.code.index(root))).toEqual({ "b.py": "added" });
+    expect((await g.sources.get("note.md"))!.source_version).toBe(first.sources[0]!.source_version);
+    expect(held).not.toEqual([]);
+    expect((await g.relations.list()).items.map((r) => r.id)).toEqual(expect.arrayContaining(held));
+    const again = async () => (await g.insert.sync(note)).sources.map((s) => s.status);
+    expect(await again()).toEqual(["updated"]);
+    reply = { entities, relations: [uses] };
+    expect([await again(), await again()]).toEqual([["updated"], ["unchanged"]]);
+  });
+
+  it.each([
+    ["deleted", null, true],
+    ["earlier text", one, true],
+    ["new text", one + two, true],
+    ["deleted, unlinked", null, false],
+    ["earlier text, unlinked", one, false],
+    ["new text, unlinked", one + two, false],
+  ])("changes nothing when a damaged version refuses the index: %s", async (name, text, linked) => {
+    const g = open();
+    const root = tree(join(dir, `damaged ${name}`), { "a.py": one, "b.py": "def other():\n    pass\n" });
+    const damaged = (await g.code.index(root)).files.find((f) => f.path === "a.py")!.source_version!;
+    tree(root, { "a.py": two });
+    await g.code.index(root);
+    const stored = async () => {
+      const rows: unknown[] = [];
+      for (const label of ["Entity", "SourceVersion", "Evidence"])
+        rows.push(await g.store.matchNodes(g.namespace, label, { limit: 500 }));
+      return [rows, (await g.relations.list()).items.map((r) => r.id)];
+    };
+    const row = await g.store.getNode(g.namespace, "SourceVersion", damaged);
+    const id = linked ? damaged : "sv:unlinked";
+    await g.store.upsertNode(g.namespace, "SourceVersion", id, { ...row, id, replacements_json: "[" });
+    const before = await stored();
+    if (text === null) rmSync(join(root, "a.py"));
+    else tree(root, { "a.py": text });
+    await expect(g.code.index(root)).rejects.toThrow("replacements_json");
+    expect(await stored()).toEqual(before);
   });
 
   it.skipIf(!available("go"))("follows the methods in other files for a Go interface link", async () => {

@@ -1,3 +1,4 @@
+from contextlib import suppress
 from datetime import timedelta
 from itertools import count
 
@@ -14,7 +15,7 @@ from helpers import (
     store_calls,
 )
 
-from selfgraph import EntityInput, Extraction, ExtractionError, RelationInput, ValidationError, _ops, provenance
+from selfgraph import EntityInput, Extraction, ExtractionError, RelationInput, ValidationError, _ops, client, provenance
 from selfgraph._serde import from_iso
 
 
@@ -166,6 +167,17 @@ def test_a_missing_source_is_retired_only_with_remove_missing():
     assert statuses(back) == {"a.md": "unchanged", "b.md": "added"}
     assert back.sources[1].source_diff.added == [likes]
     assert run(g.relations.get(likes)).is_current
+
+
+def test_a_moved_source_drops_the_mark_of_a_stopped_code_index():
+    g = fresh_graph("sync-move-mark", extractor=CountingExtractor())
+    text = "ann KNOWS bob"
+    version = run(g.insert.sync({"a.md": text})).sources[0].source_version
+    row = run(g.store.get_node(g.namespace, _ops.L_SOURCE_VERSION, version))
+    run(g.store.upsert_node(g.namespace, _ops.L_SOURCE_VERSION, version, {**row, "unfinished": True}))
+    assert statuses(run(g.insert.sync({"b.md": text}, remove_missing=True))) == {"b.md": "moved"}
+    rows = run(g.store.match_nodes(g.namespace, _ops.L_SOURCE_VERSION, limit=10))
+    assert [bool(row.get("unfinished")) for row in rows] == [False, False]
 
 
 def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
@@ -1111,3 +1123,124 @@ def test_a_new_file_edited_after_a_cut_off_move_is_extracted(monkeypatch):
     assert [r.id for r in run(g.relations.list()).items] == [knows]
     assert run(g.relations.get(knows)).source_count == 1
     assert not run(g.relations.versions(likes))[0].is_current
+
+
+def _put(g, via, text):
+    if via == "sync":
+        return statuses(run(g.insert.sync({"a.md": text, "b.md": "bob LIKES tea"})))
+    if via == "text":
+        run(g.insert.text(text, source_id="a.md", replace_source=True))
+        return
+    a, rtype, b = text.split()
+    given = {
+        "entities": [{"type": "Thing", "name": a}, {"type": "Thing", "name": b}],
+        "relations": [{"from_entity": f"thing:{a}", "type": rtype, "to_entity": f"thing:{b}"}],
+    }
+    if via == "given":
+        run(g.insert.text(text, source_id="a.md", replace_source=True, facts=given))
+    else:
+        run(g.insert.facts(given, source_id="a.md", replace_source=True))
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("via", ["sync", "text", "given", "facts"])
+def test_2238_an_edit_cut_off_at_any_write_and_then_reverted_leaves_nothing(via, monkeypatch):
+    text, edit = "ann WORKS_AT acme", "ann WORKS_AT globex"
+
+    def written():
+        counter = CountingExtractor()
+        g = fresh_graph("sync-reverted", extractor=counter)
+        run(g.insert.sync({"b.md": "bob LIKES tea"}))
+        _put(g, via, text)
+        return g, counter
+
+    def state(g):
+        hits = run(g.search("ann works", kinds=["passage"])).hits
+        relations = run(g.relations.list()).items
+        return sorted(h.passage.text for h in hits), sorted((r.id, r.source_count) for r in relations)
+
+    g, _ = written()
+    clean = state(g)
+    with cut_store_write(g, monkeypatch) as writes:
+        _put(g, via, edit)
+    assert state(g) != clean and len(writes) > 4
+    for cut in range(len(writes)):
+        g, counter = written()
+        with cut_store_write(g, monkeypatch, cut), suppress(ConnectionError):
+            _put(g, via, edit)
+        if via == "sync" and state(g) != clean:
+            planned = statuses(run(g.insert.sync({"a.md": text}, dry_run=True)))
+            assert planned["a.md"] != "unchanged", f"cut at write {cut}: {writes[cut]}"
+        reverted = _put(g, via, text)
+        assert state(g) == clean, f"cut at write {cut}: {writes[cut]}"
+        assert via != "sync" or reverted["b.md"] == "unchanged"
+        calls = counter.calls
+        again = _put(g, via, text)
+        assert counter.calls == calls and (via != "sync" or set(again.values()) == {"unchanged"})
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_2238_an_edit_cut_off_while_the_sync_extracts_an_earlier_source_is_cleared(monkeypatch):
+    record = client.record_source
+
+    async def stop(*args, **kwargs):
+        await record(*args, **kwargs)
+        raise ConnectionError("connection lost")
+
+    class Interrupted(CountingExtractor):
+        async def extract(self, document):
+            if document.text == "ann KNOWS bob":
+                with monkeypatch.context() as patch, suppress(ConnectionError):
+                    patch.setattr(client, "record_source", stop)
+                    await g.insert.text("carl LIKES tea", source_id="z.md", replace_source=True)
+            return await super().extract(document)
+
+    g = fresh_graph("sync-stopped", extractor=Interrupted())
+    run(g.insert.sync({"z.md": "carl KNOWS dan"}))
+    again = run(g.insert.sync({"a.md": "ann KNOWS bob", "z.md": "carl KNOWS dan"}))
+    assert statuses(again) == {"a.md": "added", "z.md": "updated"}
+    hits = run(g.search("carl", kinds=["passage"])).hits
+    assert [h.passage.text for h in hits if h.passage.source_id == "z.md"] == ["carl KNOWS dan"]
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_2238_only_a_stopped_edit_counts_as_one_among_texts_added_to_a_source(monkeypatch):
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+    g = fresh_graph("sync-added", extractor=CountingExtractor(), schema=schema, contradiction="supersede")
+    for source_id, text in [("a.md", "ann WORKS_AT acme"), ("a.md", "ann KNOWS bob"), ("b.md", "ann WORKS_AT globex")]:
+        run(g.insert.text(text, source_id=source_id))
+
+    def current():
+        return sorted((r.type, r.to_entity) for r in run(g.relations.list()).items)
+
+    held = [("KNOWS", "thing:bob"), ("WORKS_AT", "thing:globex")]
+    assert current() == held
+    whole = "ann WORKS_AT acme\nann KNOWS bob"
+    run(g.insert.text(whole, source_id="a.md", replace_source=True))
+    assert current() == held
+    with monkeypatch.context() as patch, pytest.raises(ConnectionError):
+        patch.setattr(_ops, "replace_source", _lost)
+        run(g.insert.text("ann LIKES tea", source_id="a.md", replace_source=True))
+    assert ("LIKES", "thing:tea") in current()
+    run(g.insert.text(whole, source_id="a.md", replace_source=True))
+    assert ("LIKES", "thing:tea") not in current()
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept(monkeypatch):
+    g = fresh_graph("sync-later", extractor=CountingExtractor())
+    options = {"source_id": "a.md", "replace_source": True}
+    run(g.insert.text("ann KNOWS bob", **options))
+    with monkeypatch.context() as patch, pytest.raises(ConnectionError):
+        patch.setattr(_ops, "replace_source", _lost)
+        run(g.insert.text("ann LIKES tea", facts="later", **options))
+    run(g.insert.text("ann KNOWS bob", **options))
+    assert [h.passage.text for h in run(g.search("ann", kinds=["passage"])).hits] == ["ann KNOWS bob"]
+    run(g.insert.text("ann LIKES tea", facts="later", **options))
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.insert.text("ann LIKES tea", facts="later", **options))
+    assert writes == [] and [w.source_id for w in run(g.insert.waiting())] == ["a.md"]
+
+
+async def _lost(*args, **kwargs):
+    raise ConnectionError("connection lost")

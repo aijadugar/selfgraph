@@ -203,3 +203,17 @@ def test_1605_a_returned_fact_starts_again_when_its_stored_start_is_too_early():
             run(g.insert.text(f"text {i}", source_id=source, facts=facts, event_time=when, replace_source=True))
         seen[steps] = [r.to_entity for r in run(g.relations.list()).items]
     assert seen == cases
+
+
+def test_a_replacement_of_a_source_that_was_retired_and_came_back_returns_its_source_count():
+    g = fresh_graph("restated-came-back")
+    text = "Ann works at Acme."
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    facts = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}], "relations": [works]}
+    run(g.insert.text(text, source_id="crm", facts=facts))
+    run(g.sources.retire("crm"))
+    run(g.insert.text(text, source_id="crm", facts=facts))
+    led = {**facts, "relations": [{**works, "properties": {"role": "lead"}}]}
+    result = run(g.insert.text(text, source_id="crm", facts=led, replace_source=True))
+    assert [r.source_count for r in result.relations] == [1]
+    assert [r.source_count for r in run(g.relations.list()).items] == [1]

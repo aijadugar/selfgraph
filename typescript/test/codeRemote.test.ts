@@ -1,5 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -115,6 +125,64 @@ function suite(spec: StoreSpec): void {
         "local code repository must resolve inside the working directory",
       );
     }
+  });
+
+  it.each([null, "", "info", "pack", "ab", "ab/cd"])("rejects git objects outside the folder (%s)", (linked) => {
+    const scratch = realpathSync(tempDir("sg-remote-objects-"));
+    const work = join(scratch, "work");
+    const store = (repo: string) => join(repo, ".git", "objects");
+    const [outside, shared, dep] = [join(scratch, "outside"), join(work, "shared"), join(work, "dep")] as const;
+    for (const repo of [outside, shared, dep]) {
+      mkdirSync(repo, { recursive: true });
+      git(repo, "init");
+      mkdirSync(join(store(repo), "ab"));
+      writeFileSync(join(store(repo), "ab", "cd"), "object");
+    }
+    const source = pathToFileURL(dep).href;
+    const rejected = () =>
+      expect(() => codeRoots([source])).toThrow(
+        expect.objectContaining({
+          code: "invalid_argument",
+          field: "roots",
+          message: "local code repository must resolve inside the working directory",
+        }),
+      );
+    const symlink = (target: string, path: string) =>
+      symlinkSync(target, path, statSync(target).isDirectory() ? "dir" : "file");
+    vi.spyOn(process, "cwd").mockReturnValue(work);
+    if (linked !== null) {
+      const link = join(store(dep), linked);
+      renameSync(link, join(work, "kept"));
+      symlink(join(work, "kept"), link);
+      expect(codeRoots([source])).toEqual([source]);
+      rmSync(link);
+      symlink(join(store(outside), linked), link);
+      rejected();
+      return;
+    }
+    const borrowed = join(store(dep), "info", "alternates");
+    writeFileSync(borrowed, `# ${store(outside)}\n\n../../../shared/.git/objects\n${store(shared)}`);
+    expect(codeRoots([source])).toEqual([source]);
+    for (const entry of [store(outside), "../../../../outside/.git/objects", `"${store(outside)}"`, "missing"]) {
+      writeFileSync(borrowed, `# borrowed\n${store(shared)}\n${entry}\n`);
+      rejected();
+    }
+    writeFileSync(borrowed, `${store(shared)}\n`);
+    writeFileSync(join(store(shared), "info", "alternates"), `${store(outside)}\n`);
+    rejected();
+  });
+
+  it("never reads an alternates file linked from outside the folder", () => {
+    const scratch = realpathSync(tempDir("sg-remote-alternates-"));
+    const [dep, outside] = [join(scratch, "work", "dep"), join(scratch, "outside.txt")] as const;
+    mkdirSync(dep, { recursive: true });
+    git(dep, "init");
+    writeFileSync(outside, "# private");
+    symlinkSync(outside, join(dep, ".git", "objects", "info", "alternates"), "file");
+    vi.spyOn(process, "cwd").mockReturnValue(join(scratch, "work"));
+    const decoded = vi.spyOn(TextDecoder.prototype, "decode");
+    expect(() => codeRoots([pathToFileURL(dep).href])).toThrow("local code repository must resolve inside");
+    expect(decoded).not.toHaveBeenCalled();
   });
 
   it("ignores external git config and template hooks when fetching", async () => {

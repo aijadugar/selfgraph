@@ -43,7 +43,7 @@ from ._serde import (
     from_iso,
     preference_stance_of,
 )
-from .errors import StoreError, ValidationError
+from .errors import StoreError, ValidationError, inconsistent_snapshot
 from .ids import evidence_id, type_name
 from .models import Evidence, SnapshotEdge, SnapshotEnd, SnapshotHeader, SnapshotImport, SnapshotNode, SnapshotRow
 from .protocols import GraphPrimitives
@@ -180,6 +180,23 @@ def _local(props: dict) -> dict:
     @return (dict): the properties without ns.
     """
     return {key: value for key, value in props.items() if key != "ns"}
+
+
+async def export_rows(store: Any, ns: str, allow_inconsistent: bool) -> list[SnapshotRow]:
+    """Read a namespace's snapshot rows from one committed state of the store.
+
+    @param store (Any): the store.
+    @param ns (str): namespace.
+    @param allow_inconsistent (bool): read without holding or isolating writers, on any store.
+    @return (list[SnapshotRow]): the header row, node and edge rows, then the end row; raises StoreError with code
+        inconsistent_snapshot before reading when the store cannot give one state and allow_inconsistent is off.
+    """
+    if allow_inconsistent:
+        return await snapshot_rows(store, ns)
+    if getattr(store, "read_snapshot", None) is None or getattr(store, "isolates_processes", True) is False:
+        raise inconsistent_snapshot(type(store).__name__)
+    async with store.read_snapshot() as reader:
+        return await snapshot_rows(reader, ns)
 
 
 async def snapshot_rows(reader: GraphPrimitives, ns: str) -> list[SnapshotRow]:

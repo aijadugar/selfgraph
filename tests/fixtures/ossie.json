@@ -10,7 +10,8 @@
           {"name": "score", "type": "float"},
           {"name": "active", "type": "boolean"},
           {"name": "born", "type": "datetime"},
-          {"name": "email"}
+          {"name": "email"},
+          {"name": "meta", "type": "json", "description": "raw import"}
         ]
       },
       {"name": "Employee", "parent": "Person"},
@@ -34,6 +35,22 @@
       {"type": "HAS_EMAIL", "from": {"types": ["Person"]}, "to": {"types": ["String"]}}
     ]
   },
+  "json_names": {
+    "name": "notes",
+    "entities": [
+      {"name": "Json", "properties": [{"name": "body", "type": "json"}, {"name": "text"}]},
+      {"name": "Person", "properties": [{"name": "meta", "type": "json"}]}
+    ],
+    "relations": [{"type": "HAS_META", "from": {"types": ["Person"]}, "to": {"types": ["Json"]}}]
+  },
+  "two_json_types": {"concepts": [
+    {"name": "Person", "type": "EntityType", "relationships": [
+      {"name": "age", "roles": [{"concept": "Json"}], "multiplicity": "ManyToOne"},
+      {"name": "meta", "roles": [{"concept": "Json_"}], "multiplicity": "ManyToOne"}
+    ]},
+    {"name": "Json", "type": "ValueType", "extends": ["Integer"]},
+    {"name": "Json_", "type": "ValueType", "description": "A SelfGraph json property value.", "extends": ["String"]}
+  ]},
   "joins": {"concepts": [
       {"name": "Agent", "type": "EntityType", "relationships": [
         {"name": "owns", "roles": [{"concept": "Car"}], "multiplicity": "ManyToOne"},

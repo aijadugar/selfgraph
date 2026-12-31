@@ -126,13 +126,15 @@ def test_choice_settings_from_the_environment_ignore_letter_case(monkeypatch):
     for key, value in [("LEVEL", "MAX"), ("MAX_TIER", "Balanced"), ("SCHEMA_MODE", "Strict"), ("RESOLVER", "Fuzzy")]:
         monkeypatch.setenv(f"SELFGRAPH_{key}", value)
     monkeypatch.setenv("SELFGRAPH_CONTRADICTION", "WARN")
+    monkeypatch.setenv("SELFGRAPH_EXTRACTION", "OFF")
     s = settings_from_env()
-    assert (s.level, s.max_tier, s.schema_mode, s.resolver, s.contradiction) == (
+    assert (s.level, s.max_tier, s.schema_mode, s.resolver, s.contradiction, s.extraction) == (
         "max",
         "balanced",
         "strict",
         "fuzzy",
         "warn",
+        "off",
     )
     assert settings_from_env(level="MAX").level == "MAX"
     monkeypatch.setenv("SELFGRAPH_LEVEL", "HUGE")

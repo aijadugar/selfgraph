@@ -77,7 +77,7 @@ describe.skipIf(!parse.available("python") || sqlite === undefined)("code index 
       await g2.entities.create("n", "Note");
       await reindex();
       expect(spy).toHaveBeenCalledTimes(2);
-      const rows = await g1.exportSnapshot();
+      const rows = await g1.exportSnapshot({ allow_inconsistent: true });
       expect(rows.every((r) => !(r.kind === "node" && r.label === L_CODE_INDEX))).toBe(true);
       expect((await g1.dropNamespace()).nodes).toBe(rows.filter((r) => r.kind === "node").length);
       for (const [v, during] of [

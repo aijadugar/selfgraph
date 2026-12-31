@@ -102,7 +102,9 @@ describe.skipIf(!sqlite)("migration rollback", () => {
           const remaining = (await graph.entities.list()).items.map((entity) => entity.name);
           expect(remaining.sort()).toEqual(namespace === "a" ? ["Independent", "Owner"] : ["Independent"]);
           if (namespace === "a") {
-            const edges = (await graph.exportSnapshot()).filter((row) => row.kind === "edge");
+            const edges = (await graph.exportSnapshot({ allow_inconsistent: true })).filter(
+              (row) => row.kind === "edge",
+            );
             const owner = edges.find((row) => row.type === "HAS_PROFILE");
             expect(owner?.from_id).toBe("person:owner");
             const kept = edges.some((row) => row.from_id === owner?.to_id && row.to_id === "person:independent");

@@ -24,6 +24,7 @@ from ..errors import (
     StoreError,
     TransientError,
     ValidationError,
+    inconsistent_snapshot,
     mask_uri,
     missing_store,
     split_scheme,
@@ -597,6 +598,31 @@ class SQLiteStore(AutoCommitStore):
                 raise
             if began:
                 await self._settle(self._end, True)
+
+    @asynccontextmanager
+    async def read_snapshot(self):
+        """Read the file on a connection of its own, in one read transaction, so every read sees one committed state.
+
+        Writers go on meanwhile. An in-memory database has one connection, so it is copied first and the copy is read.
+
+        @return (AsyncIterator[SQLiteStore]): the store to read from; raises StoreError with code
+            inconsistent_snapshot inside a write on the same in-memory database.
+        """
+        self._require_open()
+        memory = self.path == ":memory:"
+        if memory and self._joins():
+            raise inconsistent_snapshot(type(self).__name__, in_write=True)
+        reader = SQLiteStore(self.path, read_only=True, busy_timeout=self.busy_timeout)
+        try:
+            if memory:
+                async with self._turn():
+                    await self._settle(self._sqlite, self._conn.backup, reader._conn)
+            else:
+                await reader._off(reader._execute, "BEGIN")
+                await reader._off(reader._fetch, "SELECT 1 FROM sqlite_master LIMIT 1")
+            yield reader
+        finally:
+            await reader.close()
 
     async def run_cypher(
         self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: object

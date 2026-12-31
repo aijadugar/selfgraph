@@ -105,7 +105,9 @@ export async function copyGraph(
     try {
       for (const ns of names) {
         if (signal) break;
-        const rows = withSourceEvidence(await inNamespace(source, ns, options, (g) => g.exportSnapshot()));
+        const rows = withSourceEvidence(
+          await inNamespace(source, ns, options, (g) => g.exportSnapshot({ allow_inconsistent: true })),
+        );
         const receipt = new ImportReceipt();
         written.set(ns, receipt);
         const counts = await migrationReceipt.run(receipt, () =>

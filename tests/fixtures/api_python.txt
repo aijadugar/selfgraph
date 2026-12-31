@@ -342,7 +342,7 @@ selfgraph.EntityUpdate: class(BaseModel)
   .id: str
   .name: str
   .type: str
-selfgraph.ErrorCode = Literal['invalid_argument', 'unknown_key', 'credential_in_project', 'invalid_setting', 'llm_required', 'embedder_required', 'schema_required', 'schema_violation', 'schema_outdated', 'immutable_identity', 'external_id_conflict', 'unknown_reference', 'relation_certified', 'relation_invalidated', 'preference_invalidated', 'merge_reverted', 'merge_order', 'unfinished_move', 'invalid_cursor', 'invalid_resolver_decision', 'unbound_variable', 'unsupported_plan', 'read_only_query', 'remote_code_disabled', 'profile_required', 'tool_not_served', 'cypher_query_limit', 'cypher_run_limit', 'scan_too_large', 'delete_limit', 'missing_package', 'outdated_package', 'not_found', 'already_exists', 'extraction_failed', 'llm_rate_limited', 'llm_auth_failed', 'llm_model_not_found', 'invalid_llm_output', 'invalid_prompt_template', 'query_failed', 'inexact_value', 'invalid_stored_data', 'graph_closed', 'store_closed', 'store_unreachable', 'store_locked', 'store_migration_required', 'store_not_started', 'store_auth_failed', 'plan_limit', 'unsupported_store_version', 'database_not_found', 'wrong_engine', 'read_only_store', 'unsupported_read', 'graph_unavailable', 'write_too_large', 'write_conflict', 'store_busy', 'connection_lost', 'internal_error']
+selfgraph.ErrorCode = Literal['invalid_argument', 'unknown_key', 'credential_in_project', 'invalid_setting', 'llm_required', 'embedder_required', 'schema_required', 'schema_violation', 'schema_outdated', 'immutable_identity', 'external_id_conflict', 'unknown_reference', 'relation_certified', 'relation_invalidated', 'preference_invalidated', 'merge_reverted', 'merge_order', 'unfinished_move', 'invalid_cursor', 'invalid_resolver_decision', 'unbound_variable', 'unsupported_plan', 'read_only_query', 'remote_code_disabled', 'profile_required', 'tool_not_served', 'cypher_query_limit', 'cypher_run_limit', 'scan_too_large', 'delete_limit', 'missing_package', 'outdated_package', 'not_found', 'already_exists', 'extraction_failed', 'llm_rate_limited', 'llm_auth_failed', 'llm_model_not_found', 'invalid_llm_output', 'invalid_prompt_template', 'query_failed', 'inexact_value', 'invalid_stored_data', 'graph_closed', 'store_closed', 'store_unreachable', 'store_locked', 'store_migration_required', 'store_not_started', 'store_auth_failed', 'plan_limit', 'unsupported_store_version', 'database_not_found', 'wrong_engine', 'read_only_store', 'unsupported_read', 'inconsistent_snapshot', 'graph_unavailable', 'write_too_large', 'write_conflict', 'store_busy', 'connection_lost', 'internal_error']
 selfgraph.Evidence: class(BaseModel)
   .alignment: Literal['exact', 'normalized'] | None = None
   .chunk_id: str | None = None
@@ -437,6 +437,7 @@ selfgraph.FalkorDBStore: class(AutoCommitStore, CypherPrimitives)
   .node_exists(self, ns: str, label: str, id: str) -> bool
   .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
   .transaction(self)
@@ -559,6 +560,7 @@ selfgraph.HydraDBCloudStore: class(AutoCommitStore, CypherPrimitives)
   .node_exists(self, ns: str, label: str, id: str) -> bool
   .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
   .transaction(self)
@@ -598,6 +600,7 @@ selfgraph.HydraDBStore: class(AutoCommitStore)
   .node_exists(self, ns: str, label: str, id: str) -> bool
   .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
   .transaction(self) -> AsyncIterator[HydraDBStore]
@@ -657,6 +660,7 @@ selfgraph.KuzuStore: class(AutoCommitStore)
   .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
   .get_current_edge(self, ns: str, id: str) -> dict | None
   .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .hold_writes(self) -> None
   .initialize(self) -> None
   .iter_edges(self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = 500) -> AsyncIterator[list[dict]]
   .iter_nodes(self, ns: str, label: str, *, page: int = 500) -> AsyncIterator[list[dict]]
@@ -667,12 +671,14 @@ selfgraph.KuzuStore: class(AutoCommitStore)
   .node_exists(self, ns: str, label: str, id: str) -> bool
   .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
   .transaction(self)
   .update_current_edge(self, ns: str, id: str, props: dict) -> None
   .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
   .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+  .upsert_typed_nodes(self, ns: str, label: str, by_type: Mapping[str, list[tuple[str, dict]]]) -> None
 selfgraph.LLMClient: class(Protocol)
   .__init__(self, *args, **kwargs)
   .generate(self, *, system: str, user: str, output: type[T]) -> T
@@ -721,6 +727,7 @@ selfgraph.LadybugStore: class(KuzuStore)
   .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
   .get_current_edge(self, ns: str, id: str) -> dict | None
   .get_node(self, ns: str, label: str, id: str) -> dict | None
+  .hold_writes(self) -> None
   .initialize(self) -> None
   .iter_edges(self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = 500) -> AsyncIterator[list[dict]]
   .iter_nodes(self, ns: str, label: str, *, page: int = 500) -> AsyncIterator[list[dict]]
@@ -731,12 +738,14 @@ selfgraph.LadybugStore: class(KuzuStore)
   .node_exists(self, ns: str, label: str, id: str) -> bool
   .nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> CypherResult
   .transaction(self)
   .update_current_edge(self, ns: str, id: str, props: dict) -> None
   .upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None
   .upsert_nodes(self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None) -> None
+  .upsert_typed_nodes(self, ns: str, label: str, by_type: Mapping[str, list[tuple[str, dict]]]) -> None
 selfgraph.Level = Literal['light', 'balanced', 'max']
 selfgraph.LintIssue: class(BaseModel)
   .code: Literal['orphan_entity', 'unsupported_fact', 'stale_decision_step', 'type_off_schema', 'missing_required_property', 'property_type_mismatch', 'property_rule_violation', 'undeclared_property', 'endpoint_type_violation', 'cardinality_violation', 'unresolved_placeholder', 'missing_trgm_index', 'similar_namespace']
@@ -894,6 +903,7 @@ selfgraph.PgHydraDBStore: class()
   .match_nodes(self, ns: str, label: str, *, equals: dict | None = None, any_of: dict | None = None, order_by: str = 'id', skip: int = 0, limit: int = 1000, id_gt: str | None = None) -> list[dict]
   .missing_name_indexes(self) -> list[str]
   .node_exists(self, ns: str, label: str, id: str) -> bool
+  .read_snapshot(self)
   .remove_node_label(self: PgHydraDBStore, *args: object, **kwargs: object) -> NoReturn
   .run_cypher(self, query: str, params: Mapping[str, Any] | None = None, **limits: object) -> NoReturn
   .seed_candidates(self, ns: str, terms: Iterable[str]) -> list[dict]
@@ -1255,6 +1265,7 @@ selfgraph.SQLiteStore: class(AutoCommitStore)
   .passage_index(self, ns: str, words: list[str]) -> PassageIndex | None
   .passage_orders(self, chunks: list[int]) -> dict[int, bytes]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
+  .read_snapshot(self)
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: object) -> CypherResult
   .transaction(self)
@@ -1269,11 +1280,13 @@ selfgraph.Schema: class(TopInputModel)
   .__init__(self, /, **data: object) -> None
   .entities: list[EntityType] = factory
   .from_neo4j_ontology(data: Mapping[str, Any]) -> Schema
+  .from_ogs(data: Mapping[str, Any]) -> SchemaImport
   .from_ossie(data: Mapping[str, Any]) -> SchemaImport
   .from_tables(tables: Sequence[Mapping[str, Any]], *, name: str | None = None) -> Schema
   .name: str | None = None
   .relations: list[RelationType] = factory
   .to_neo4j_ontology(self) -> dict[str, Any]
+  .to_ogs(self) -> dict[str, Any]
   .to_ossie(self) -> dict[str, Any]
   .version: str | None = None
 selfgraph.SchemaCounts: class(BaseModel)
@@ -1328,7 +1341,7 @@ selfgraph.SelfGraph: class()
   .drop_namespace(self, *, dry_run: bool = False, confirm: str | None = None) -> DropNamespaceResult
   .export_facts(self) -> ExportFacts
   .export_obsidian(self) -> dict[str, str]
-  .export_snapshot(self) -> list[SnapshotRow]
+  .export_snapshot(self, *, allow_inconsistent: bool = False) -> list[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd]
   .find_path(self, from_id: str, to_id: str, *, max_depth: int = 4, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None) -> PathResult
   .from_env(**overrides: Unpack[_ConnectionOptions]) -> SelfGraph
   .import_snapshot(self, rows: Sequence[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd | dict[str, Any]], *, replace: bool = False) -> SnapshotImport
@@ -1456,7 +1469,7 @@ selfgraph.SyncSelfGraph: class()
   .drop_namespace(self, *, dry_run: bool = False, confirm: str | None = None) -> DropNamespaceResult
   .export_facts(self) -> ExportFacts
   .export_obsidian(self) -> dict[str, str]
-  .export_snapshot(self) -> list[SnapshotRow]
+  .export_snapshot(self, *, allow_inconsistent: bool = False) -> list[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd]
   .find_path(self, from_id: str, to_id: str, *, max_depth: int = 4, direction: Literal['out', 'in', 'both'] = 'both', types: list[str] | None = None, as_of: date | str | None = None, known_at: date | str | None = None) -> PathResult
   .from_env(**overrides: Unpack[_ConnectionOptions]) -> SyncSelfGraph
   .from_graph(graph: SelfGraph) -> SyncSelfGraph
@@ -1541,6 +1554,12 @@ selfgraph.ValidationError: class(SelfGraphError)
   .to_dict(self) -> dict[str, Any]
 selfgraph.Verdict: class(BaseModel)
   .retired: list[int] = factory
+selfgraph.WaitingSource: class(BaseModel)
+  .error: str | None = None
+  .since: datetime
+  .source_id: str
+  .source_version: str
+  .state: Literal['waiting', 'failed']
 selfgraph.__version__: str
 selfgraph.build_embedder(model: EmbedderArg) -> Embedder
 selfgraph.build_llm_client(config: LLMConfig | str) -> LLMClient
@@ -1568,9 +1587,10 @@ selfgraph.insert.Insert: class()
   .extract(self, text: str, *, source_id: str | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, redact: bool | Sequence[str] | None = None) -> Extraction
   .facts(self, facts: Extraction | Mapping[str, Any], *, source_id: str | None = None, event_time: date | str | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, placeholders: bool = False, redact: bool | Sequence[str] | None = None, replace_source: bool = False, progress: Callable[[int, int], object] | None = None) -> InsertResult
   .sync(self, sources: Mapping[str, str | None], *, remove_missing: bool = False, folder: str | None = None, path: str | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, force: bool = False, redact: bool | Sequence[str] | None = None, dry_run: bool = False, event_time: Mapping[str, date | str] | None = None, metadata: Mapping[str, dict[str, JsonValue]] | None = None) -> SyncResult
-  .text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
+  .text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | Literal['later'] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
   .upsert_facts(self, facts: Extraction | Mapping[str, Any], *, source_id: str | None = None, event_time: date | str | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, placeholders: bool = False, redact: bool | Sequence[str] | None = None, replace_source: bool = False, progress: Callable[[int, int], object] | None = None) -> InsertResult
-  .upsert_text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
+  .upsert_text(self, text: str, *, source_id: str | None = None, event_time: date | str | None = None, metadata: dict[str, JsonValue] | None = None, instructions: ExtractionInstructions | Mapping[str, Any] | None = None, prompts: ExtractionPrompts | Mapping[str, Any] | None = None, schema: Schema | Mapping[str, Any] | None = None, schema_mode: Literal['off', 'warn', 'strict'] | None = None, resolver: EntityResolver | Literal['exact', 'default', 'fuzzy', 'llm'] | None = None, contradiction: Literal['off', 'warn', 'supersede', 'llm'] | None = None, extraction: Literal['off', 'regex', 'spacy', 'llm'] | None = None, replace_source: bool = False, chunking: Literal['tokens', 'markdown'] = 'tokens', chunk_size: int | None = None, chunk_overlap: int | None = None, facts: Extraction | Mapping[str, Any] | Literal['later'] | None = None, redact: bool | Sequence[str] | None = None, force: bool = False, restate: bool = True) -> InsertResult
+  .waiting(self) -> list[WaitingSource]
 selfgraph.mcp.server.TOOLS: list
 selfgraph.mcp.server.build_server(name: str = 'selfgraph')
 selfgraph.mcp.server.close() -> None

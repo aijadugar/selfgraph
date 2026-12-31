@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ._export import _OSSIE_TYPES, OSSIE_VERSION
+from ._export import _OSSIE_JSON, _OSSIE_TYPES, OSSIE_VERSION
 from ._neo4j_schema import _items, _object, _text
 from .errors import ValidationError
 from .ids import normalize_rel_type, type_name
@@ -12,7 +12,7 @@ from .ids import normalize_rel_type, type_name
 __all__ = ["from_ossie"]
 
 _OSSIE_VALUES = {
-    **{ossie: name for name, ossie in _OSSIE_TYPES.items() if name != "json"},
+    **{ossie: name for name, ossie in _OSSIE_TYPES.items()},
     "Date": "datetime",
     "Decimal": "float",
 }
@@ -61,10 +61,14 @@ def _lineage(name: str, extends: Mapping[str, list[str]]) -> set[str]:
     @param extends (Mapping[str, list[str]]): what each concept extends.
     @return (set[str]): the names.
     """
-    line = [name]
-    for current in line:
-        line.extend(base for base in extends.get(current, []) if base not in line)
-    return set(line)
+    line = {name}
+    queue = [name]
+    for current in queue:
+        for base in extends.get(current, []):
+            if base not in line:
+                line.add(base)
+                queue.append(base)
+    return line
 
 
 def _relations(links: dict[str, list[_Link]], lines: list[set[str]], warnings: list[str]) -> list[dict[str, Any]]:
@@ -138,6 +142,15 @@ def _value_type(name: str, values: dict[str, list[str]], warnings: list[str]) ->
     return "string"
 
 
+def _is_json_type(raw: Mapping[str, Any]) -> bool:
+    """Tell whether a value type is the one to_ossie declares for json properties, whatever its name.
+
+    @param raw (Mapping[str, Any]): the value type concept.
+    @return (bool): true when it holds exactly what the export writes.
+    """
+    return {key: value for key, value in raw.items() if key != "name"} == _OSSIE_JSON
+
+
 def _ossie_link(
     owner: str, name: str, target: str, relationship: Mapping[str, Any], lost: list[str]
 ) -> tuple[str, _Link]:
@@ -206,7 +219,10 @@ def from_ossie(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
         name: [_text(base, f"{name}.extends") for base in _items(raw, "extends", name)]
         for name, raw in concepts["ValueType"]
     }
+    json_types = {name for name, raw in concepts["ValueType"] if _is_json_type(raw)}
     for name, raw in concepts["ValueType"]:
+        if name in json_types:
+            continue
         warnings.append(f"value type {name}: read as {_value_type(name, values, warnings)}")
         _lost(f"value type {name}", (k for k in raw if k not in ("name", "concept", "type", "extends")), warnings)
     entities = []
@@ -242,7 +258,7 @@ def from_ossie(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 link.targets = [target] if target in entity_names else []
                 links.setdefault(rtype, []).append(link)
             elif target in values or target in _OSSIE_VALUES:
-                mapped = _value_type(target, values, [])
+                mapped = "json" if target in json_types else _value_type(target, values, [])
                 if roles and multiplicity is None:
                     warnings.append(f"{where}: may hold several values, so it is read as json")
                     mapped = "json"

@@ -1,5 +1,5 @@
 import { ValidationError } from "./errors.js";
-import { OSSIE_TYPES, OSSIE_VERSION } from "./export.js";
+import { OSSIE_JSON, OSSIE_TYPES, OSSIE_VERSION } from "./export.js";
 import { normalizeRelType } from "./ids.js";
 import { pyRepr, pyStr } from "./internal/py.js";
 import { asInput } from "./models.js";
@@ -24,9 +24,7 @@ interface Link {
 }
 
 const OSSIE_VALUES = new Map<string, string>([
-  ...Object.entries(OSSIE_TYPES)
-    .filter(([name]) => name !== "json")
-    .map(([name, ossie]) => [ossie, name] as const),
+  ...Object.entries(OSSIE_TYPES).map(([name, ossie]) => [ossie, name] as const),
   ["Date", "datetime"],
   ["Decimal", "float"],
 ]);
@@ -52,7 +50,7 @@ function others(data: Obj, known: readonly string[]): string[] {
  * @param names (string[]): what is lost, repeats allowed.
  * @param warnings (string[]): the running warnings, extended in place.
  */
-function addLost(where: string, names: string[], warnings: string[]): void {
+export function addLost(where: string, names: string[], warnings: string[]): void {
   if (names.length) warnings.push(`${where}: left out ${[...new Set(names)].join(", ")}`);
 }
 
@@ -80,7 +78,7 @@ function described(raw: Obj, where: string): string | null {
  * @param bases (Map<string, string[]>): what each concept extends.
  * @return (Set<string>): the names.
  */
-function lineage(name: string, bases: Map<string, string[]>): Set<string> {
+export function lineage(name: string, bases: Map<string, string[]>): Set<string> {
   const line = new Set([name]);
   for (const current of line) for (const base of bases.get(current) ?? []) line.add(base);
   return line;
@@ -168,6 +166,23 @@ function verbalizedAs(relationship: Obj, pattern: string): boolean {
 }
 
 /**
+ * Tell whether a value type is the one toOssie declares for json properties, whatever its name.
+ *
+ * @param raw (Obj): the value type concept.
+ * @return (boolean): true when it holds exactly what the export writes.
+ */
+function isJsonType(raw: Obj): boolean {
+  const bases = raw.extends;
+  return (
+    others(raw, ["name", ...Object.keys(OSSIE_JSON)]).length === 0 &&
+    raw.description === OSSIE_JSON.description &&
+    Array.isArray(bases) &&
+    bases.length === 1 &&
+    bases[0] === OSSIE_JSON.extends[0]
+  );
+}
+
+/**
  * Read an Ossie relationship between two entity types.
  *
  * @param owner (string): the concept that declares it.
@@ -206,6 +221,7 @@ function ossieLink(owner: string, name: string, target: string, relationship: Ob
  * @param target (string): the value type.
  * @param relationship (Obj): the relationship.
  * @param values (Map<string, string[]>): what each declared value type extends.
+ * @param jsonTypes (Set<string>): the value types that stand for json.
  * @param lost (string[]): what the relationship loses, extended in place.
  * @param warnings (string[]): the running warnings, extended in place.
  * @return (Obj): the property.
@@ -216,11 +232,12 @@ function ossieProperty(
   target: string,
   relationship: Obj,
   values: Map<string, string[]>,
+  jsonTypes: Set<string>,
   lost: string[],
   warnings: string[],
 ): Obj {
   const role = items(relationship, "roles", `${owner}.${name}`)[0] as Obj | undefined;
-  let type = valueType(target, values, []);
+  let type = jsonTypes.has(target) ? "json" : valueType(target, values, []);
   if (role && relationship.multiplicity == null) {
     warnings.push(`${owner}.${name}: may hold several values, so it is read as json`);
     type = "json";
@@ -272,7 +289,9 @@ export function fromOssie(document: unknown): SchemaImport {
   const entityConcepts = concepts.filter(([, raw]) => raw.type === "EntityType");
   const values = new Map(valueConcepts.map(([name, raw]) => [name, extended(name, raw)]));
   const entityNames = new Set(entityConcepts.map(([name]) => name));
+  const jsonTypes = new Set(valueConcepts.filter(([, raw]) => isJsonType(raw)).map(([name]) => name));
   for (const [name, raw] of valueConcepts) {
+    if (jsonTypes.has(name)) continue;
     const type = valueType(name, values, warnings);
     warnings.push(`value type ${name}: read as ${type}`);
     addLost(`value type ${name}`, others(raw, VALUE_KEYS), warnings);
@@ -305,7 +324,7 @@ export function fromOssie(document: unknown): SchemaImport {
       group.push({ ...link, targets: [target].filter((concept) => entityNames.has(concept)) });
       links.set(rtype, group);
     } else if (values.has(target) || OSSIE_VALUES.has(target)) {
-      properties.push(ossieProperty(owner, name, target, relationship, values, lost, warnings));
+      properties.push(ossieProperty(owner, name, target, relationship, values, jsonTypes, lost, warnings));
     } else {
       warnings.push(`${where}: left out, as concept ${target} is not declared`);
       return [];

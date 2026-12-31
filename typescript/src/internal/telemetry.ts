@@ -77,6 +77,7 @@ export const OPERATIONS = new Set([
   "insert.facts",
   "insert.sync",
   "insert.text",
+  "insert.waiting",
   "maintenance.decay",
   "maintenance.dedupe_relations",
   "maintenance.duplicate_entities",

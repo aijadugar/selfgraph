@@ -35,7 +35,7 @@ function leaks(value: unknown): boolean {
 
 /** Export a graph's stored rows without the snapshot header and end row. @param g (SelfGraph): the graph. @return (Promise<unknown[]>): the rows. */
 async function stored(g: SelfGraph): Promise<unknown[]> {
-  return (await g.exportSnapshot()).slice(1, -1);
+  return (await g.exportSnapshot({ allow_inconsistent: true })).slice(1, -1);
 }
 
 /** An LLM that records every prompt and reads Ann WORKS_AT Acme. @return (LLMClient & { users: string[] }): the client. */
@@ -97,6 +97,29 @@ it("masks a secret after long text in linear time", () => {
       expect(performance.now() - started, part).toBeLessThan(5000);
       expect(masked.endsWith(" [redacted]"), part).toBe(true);
     }
+  }
+});
+
+it("masks twice as long a run of secret starts in about twice the time", () => {
+  const cost = (text: string): number => {
+    const started = process.cpuUsage();
+    expect(redactor(true)!.mask(`${text} GOCSPX-FAKEfakeFAKEfake0000`)[0].endsWith(" [redacted]")).toBe(true);
+    return process.cpuUsage(started).user / 1000;
+  };
+  for (const [part, end] of [
+    ["key:", ""],
+    ["x_key=", ""],
+    ["x_key=1", "("],
+    ["eyJ-", ""],
+    ["eyJ-", ".eyJ-"],
+    ["sk-12345678901234567890key=abc123:", ""],
+  ] as const) {
+    const best = (size: number) => {
+      const text = part.repeat(size / part.length) + end;
+      return Math.min(cost(text), cost(text));
+    };
+    const short = best(20_000);
+    expect(best(40_000), part).toBeLessThan(3 * short + 50);
   }
 });
 

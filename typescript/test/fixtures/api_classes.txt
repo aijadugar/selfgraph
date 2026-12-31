@@ -143,6 +143,7 @@ src/index.ts Insert: class
   .llmFacts: (text: string, sourceId: string) => Promise<[ParsedExtraction, InsertWarning[], HeldFact[]] | null>
   .extract: (text: string, options?: InsertExtractOptions) => Promise<ParsedExtraction>
   .text: (text: string, options?: InsertTextOptions) => Promise<InsertResult>
+  .waiting: () => Promise<WaitingSource[]>
   .sync: (sources: Record<string, string | null>, options?: SyncOptions) => Promise<SyncResult>
   .facts: (facts: FactsInput, options?: InsertFactsOptions) => Promise<InsertResult>
 src/index.ts KuzuStore: class extends AutoCommitStore
@@ -155,6 +156,7 @@ src/index.ts KuzuStore: class extends AutoCommitStore
   .releaseRead: () => void
   .runCypher: (query: string, params?: Record<string, JsonValue> | null | undefined, limits?: CypherLimits) => Promise<CypherResult>
   .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .holdWrites: () => void
   .initialize: () => Promise<void>
   .entitiesMatching: (ns: string, keys: Iterable<string>) => Promise<Props[]>
   .close: () => Promise<void>
@@ -162,6 +164,7 @@ src/index.ts KuzuStore: class extends AutoCommitStore
   .nodeExists: (ns: string, label: string, id: string) => Promise<boolean>
   .nodesExist: (ns: string, label: string, ids: readonly string[]) => Promise<Set<string>>
   .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions) => Promise<void>
+  .upsertTypedNodes: (ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>) => Promise<void>
   .removeNodeLabel: () => Promise<void>
   .matchNodes: (ns: string, label: string, options?: MatchNodesOptions) => Promise<Props[]>
   .iterNodes: (ns: string, label: string, page?: number) => AsyncGenerator<Props[], any, any>
@@ -239,6 +242,7 @@ src/index.ts PgHydraDBStore: class
   .countNodesByNs: () => Promise<Map<string, number>>
   .countEdgesByNs: () => Promise<Map<string, number>>
   .runCypher: () => Promise<CypherResult>
+  .readSnapshot: <T>(_fn: (reader: GraphPrimitives) => Promise<T>) => Promise<T>
   .transaction: <T>(_fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
   .lockNode: (ns: string, label: string, id: string) => Promise<void>
   .upsertNode: (ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions | undefined) => Promise<void>
@@ -289,6 +293,7 @@ src/index.ts SQLiteStore: class extends AutoCommitStore
   .path: string
   .busyTimeout: number
   .transaction: <T>(fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
+  .readSnapshot: <T>(fn: (reader: GraphPrimitives) => Promise<T>) => Promise<T>
   .initialize: () => Promise<void>
   .passageIndex: (ns: string, words: readonly string[]) => Promise<PassageIndex | null>
   .passageHolders: (ns: string, names: readonly string[][], most: number) => Promise<Set<number>[]>
@@ -359,7 +364,7 @@ src/index.ts SelfGraph: class
   .suggestSchema: { (options: SuggestSchemaCountsOptions): Promise<SchemaSuggestion>; (options?: SuggestSchemaOptions | undefined): Promise<ParsedSchema>; (options: SuggestSchemaOptions | SuggestSchemaCountsOptions): Promise<ParsedSchema | SchemaSuggestion>; }
   .namespaces: () => Promise<NamespaceInfo[]>
   .exportFacts: () => Promise<ExportFacts>
-  .exportSnapshot: () => Promise<SnapshotRow[]>
+  .exportSnapshot: (options?: ExportSnapshotOptions) => Promise<SnapshotRow[]>
   .importSnapshot: (rows: readonly (Record<string, unknown> | SnapshotRow)[], options?: ImportSnapshotOptions) => Promise<SnapshotImport>
   .dropNamespace: (options?: DropNamespaceOptions) => Promise<DropNamespaceResult>
   .exportObsidian: () => Promise<Record<string, string>>

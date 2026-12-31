@@ -756,7 +756,7 @@ and the MCP `get_schema` tool takes `format: "ossie"`.
 | SelfGraph | Ossie |
 |-----------|-------|
 | Entity type | An `EntityType` entry of `concepts`, with its `name` and `extends: [parent]`. |
-| Property | A `ManyToOne` relationship to the built-in value type (`json` becomes `String`). |
+| Property | A `ManyToOne` relationship to the built-in value type. For `json`, to a `ValueType` entry named `Json` that extends `String`; the name gets a `_` when an entity type is called `Json`. |
 | `minimum`, `maximum` | `requires` expressions on that relationship, such as `Integer >= 1`. |
 | Relation type | A relationship under each `from` type, one per `to` type (`Any` when none), named by the type, plus the `to` type when there are several. |
 | `from.max_count: 1` | `ManyToOne`, or `OneToOne` when `to.max_count` is 1 too. |
@@ -785,7 +785,7 @@ writes the warnings to stderr. The file must be JSON, so convert a YAML document
 | Ossie | SelfGraph |
 |-------|-----------|
 | `EntityType` concept | Entity type. The first declared concept in `extends` is its `parent`. |
-| `ValueType` concept | No type of its own. A property that uses it gets the type of the built-in value type it extends. |
+| `ValueType` concept | No type of its own. A property that uses it gets the type of the built-in value type it extends, or `json` for the value type that export writes for `json`. |
 | Relationship to a value type | Property. `Date` and `DateTime` become `datetime`, `Decimal` becomes `float`. Without a `multiplicity` it may hold several values, so it becomes `json`. |
 | Relationship with no other role | `boolean` property. |
 | Relationship to an entity type | Relation type with the normalized name. `ManyToOne` sets `from.max_count` to 1, and `OneToOne` sets both sides. |
@@ -797,7 +797,54 @@ one is dropped. Import reads the `concepts` and `name` keys of the published
 spec, and the `ontology` and `concept` keys that `to_ossie` in 0.4.0 writes.
 
 A round trip keeps what export writes. Relation types come back in upper snake case and
-may change order, and a `json` property comes back as `string`.
+may change order.
+
+## OGS export and import
+
+`schema.to_ogs()` writes an Ontology Graph Specification document (3.1.0). The CLI is
+`selfgraph --schema FILE schema export --to ogs`, and the MCP `get_schema` tool takes `format: "ogs"`.
+
+| SelfGraph | OGS |
+|-----------|-----|
+| `name`, `version` | `name`, `version` (`"1"` when unset), `id` as kebab-case of the name. |
+| Entity type | A node keyed by name. A parent writes `labels.identifier` and the ancestor names as `implied` labels. |
+| Property | `STRING`, `INTEGER`, `FLOAT`, `BOOLEAN`, `ZONED DATETIME`, or `ANY`. `required` is `must_exist`, `enum` is `one_of`, and `pattern` is written with `^` and `$`. |
+| Source-only mapping | `reference`. |
+| Relation type | One relationship per from/to pair. Counts stay when the other end has one type. |
+
+Export logs synonyms, definitions, other mappings, `minimum`, `maximum`, `certified`, and `closed`.
+`pattern` is left out when `one_of` is set. A name over 256 or a description over 8192 is written
+unchanged and logged.
+
+`Schema.from_ogs(document)` (TypeScript `fromOgs(document)`) is the inverse. It takes the parsed
+document and returns the schema with a `warnings` list that names each thing it could not keep:
+
+```python
+import json
+
+from selfgraph import Schema
+
+schema, warnings = Schema.from_ogs(json.load(open("people.ogs.json")))
+```
+
+The CLI is `selfgraph schema import --from ogs FILE`. It prints the schema and writes the warnings
+to stderr. The file must be JSON.
+
+| OGS | SelfGraph |
+|-----|-----------|
+| Identifying label, else node id | Entity name. The parent is the implied label that covers the others. |
+| `must_exist`, `key`, EXISTS/KEY | `required`. Uniqueness is warned. |
+| Label on a relationship end | The entity types that have that label as an identifier, an implied label, or an optional label, in declared order. Counts on that end are dropped and named in a warning when an optional match is among them. An end given by `node` stays that node, and its counts are dropped the same way when it also gives a label that the node does not always have. A label that no node declares matches itself. |
+| Property that a parent also has | The type of the parent's property. A type that differs is named in a warning. |
+| Pattern | Read as a search. `^` and `$` are anchors; a missing anchor becomes a leading or trailing `.*`. A pattern the subset cannot say is left out with a warning. `\$` at the end is no anchor. |
+| `count: n` | `min_count` and `max_count` n. A joined count is kept only when it is no stricter than the document. |
+| Shared alias | Kept on the first type. The later type is named in a warning. |
+| `LIST`, `VECTOR`, `POINT`, `DATE`, `UUID`, older widths | Nearest type, with a warning. |
+
+A round trip keeps what export writes, including a blank version and a blank `one_of` value.
+
+Types, properties and relationships keep the order of the document. In TypeScript, keys that are whole
+numbers, such as `"2"`, come first, as JavaScript orders them.
 
 ## TypeScript
 

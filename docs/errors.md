@@ -446,6 +446,8 @@ The store waits up to that timeout (5 seconds by default, set with
 `busy_timeout` / `busyTimeout`, `--sqlite-busy-timeout`, or
 `SELFGRAPH_SQLITE_BUSY_TIMEOUT`) for the other writer and the SDK does not
 retry on top of that wait.
+A write inside a write on another store waits up to 5 seconds for that store and
+then raises it too.
 On FalkorDB the message names the graph, and on HydraDB the database, whose
 write lease another writer holds. The store waits up to 5 seconds per try and
 the SDK retries, as [Concurrency](backends.md#concurrency) describes. On HydraDB
@@ -543,6 +545,14 @@ This store is read-only, so it refuses every write. A Postgres store reads table
 #### `unsupported_read`
 
 This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.
+
+#### `inconsistent_snapshot`
+
+This store cannot read every row from one committed state, so a write during the export could leave the snapshot with an old row beside a new one. Stop every writer first, then set `allow_inconsistent` (`--allow-inconsistent` in the CLI). Ask the user before you set it while anything writes.
+
+`export_snapshot` raises it before it reads anything, with `field`
+`allow_inconsistent`. [Snapshot backup and restore](exports.md#snapshot-backup-and-restore)
+lists the stores that need the option.
 
 #### `graph_unavailable`
 

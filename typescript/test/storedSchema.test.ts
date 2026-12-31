@@ -145,7 +145,7 @@ it("reads store no schema", async () => {
 it("import snapshot restores the stored schema only into a graph without one", async () => {
   await using source = await open(uniqueNs("stored_schema"), SCHEMA);
   await source.entities.create("Ann", "Person");
-  const rows = await source.exportSnapshot();
+  const rows = await source.exportSnapshot({ allow_inconsistent: true });
   const nodes = rows.filter((row) => row.kind === "node").length;
   expect(rows.flatMap((row) => (row.kind === "node" && row.label === "GraphSchema" ? [row.label] : []))).toEqual([
     "GraphSchema",

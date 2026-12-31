@@ -191,6 +191,63 @@ def test_mcp_rejects_local_source_whose_commondir_points_outside(tmp_path, monke
         assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
 
 
+@pytest.mark.usefixtures("no_git")
+@pytest.mark.parametrize("linked", [None, "objects", "objects/info", "objects/pack", "objects/ab", "objects/ab/cd"])
+def test_mcp_rejects_local_source_whose_objects_are_outside(tmp_path, monkeypatch, linked):
+    work, outside = tmp_path / "work", tmp_path / "outside"
+    stores = {}
+    for repo in (outside, work / "shared", work / "dep"):
+        repo.mkdir(parents=True)
+        git(repo, "init")
+        stores[repo.name] = repo / ".git" / "objects"
+        (stores[repo.name] / "ab").mkdir()
+        (stores[repo.name] / "ab" / "cd").write_text("object")
+    dep = work / "dep"
+    monkeypatch.chdir(work)
+
+    def rejected():
+        with pytest.raises(ValidationError, match="local code repository must resolve inside") as caught:
+            code_roots([dep.as_uri()])
+        assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
+
+    if linked:
+        link = dep / ".git" / linked
+        kept = work / "kept"
+        link.rename(kept)
+        link.symlink_to(kept, target_is_directory=kept.is_dir())
+        assert code_roots([dep.as_uri()]) == [dep.as_uri()]
+        link.unlink()
+        target = outside / ".git" / linked
+        link.symlink_to(target, target_is_directory=target.is_dir())
+        rejected()
+        return
+    borrowed = stores["dep"] / "info" / "alternates"
+    borrowed.write_bytes(f"# {stores['outside']}\n\n../../../shared/.git/objects\n{stores['shared']}".encode())
+    assert code_roots([dep.as_uri()]) == [dep.as_uri()]
+    for entry in (stores["outside"], "../../../../outside/.git/objects", f'"{stores["outside"]}"', "missing"):
+        borrowed.write_bytes(f"# borrowed\n{stores['shared']}\n{entry}\n".encode())
+        rejected()
+    borrowed.write_bytes(f"{stores['shared']}\n".encode())
+    (stores["shared"] / "info" / "alternates").write_bytes(f"{stores['outside']}\n".encode())
+    rejected()
+
+
+@pytest.mark.usefixtures("no_git")
+def test_mcp_never_reads_an_alternates_file_linked_from_outside(tmp_path, monkeypatch):
+    dep, outside = tmp_path / "work" / "dep", tmp_path / "outside.txt"
+    dep.mkdir(parents=True)
+    git(dep, "init")
+    outside.write_bytes(b"# private")
+    (dep / ".git" / "objects" / "info" / "alternates").symlink_to(outside)
+    read = []
+    kept = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: read.append(path) or kept(path))
+    monkeypatch.chdir(tmp_path / "work")
+    with pytest.raises(ValidationError, match="local code repository must resolve inside"):
+        code_roots([dep.as_uri()])
+    assert read == []
+
+
 def test_remote_git_ignores_external_config_and_template_hooks(repository, tmp_path):
     root, _ = repository
     outside = tmp_path / "outside.git"

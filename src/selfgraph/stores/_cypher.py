@@ -27,6 +27,7 @@ from ..errors import (
     connection_lost,
     connection_reason,
     escape_controls,
+    inconsistent_snapshot,
     mask_uri,
     redact_uri,
     require_encoded_userinfo,
@@ -339,7 +340,8 @@ def query_error(
     return StoreError(f"{engine} query failed: {escape_controls(str(syntax_detail(exc) or exc))}")
 
 
-_IN_WRITE: ContextVar[bool] = ContextVar("selfgraph_in_write", default=False)
+_NESTED_WAIT = 5.0
+_IN_WRITE: ContextVar[tuple[list[object], ...]] = ContextVar("selfgraph_in_write", default=())
 
 
 WRITE_COUNTERS = (
@@ -553,13 +555,22 @@ class QueueLock:
     async def __aenter__(self) -> None:
         """Wait for the holder ahead in the queue to release, from any thread or event loop.
 
-        @return (None): nothing.
+        A task that holds another store's lock waits a limited time, so two writes that need each other's store end.
+
+        @return (None): nothing; raises TransientError with code write_conflict when that time runs out.
         """
         previous, mine = self._join()
         _PENDING.set((*_PENDING.get(), mine))
         try:
             if not previous.done():
-                await asyncio.shield(asyncio.wrap_future(previous))
+                wait = _NESTED_WAIT if any(_IN_WRITE.get()) else None
+                done, _ = await asyncio.wait({asyncio.wrap_future(previous)}, timeout=wait)
+                if not done:
+                    raise TransientError(
+                        f"another write held this store for {_NESTED_WAIT:g} seconds while this write held another "
+                        "store; retry the write",
+                        code="write_conflict",
+                    )
         except BaseException:
             _PENDING.set(_PENDING.get()[:-1])
             previous.add_done_callback(lambda _done, _mine=mine: _mine.set_result(None))
@@ -609,18 +620,66 @@ class AutoCommitStore(CypherRunner):
     async def transaction(self):
         """Run one write at a time on this store, since an auto-commit backend cannot isolate a read-modify-write.
 
+        A write inside another one on the same store joins it.
+
         @return (AsyncIterator[AutoCommitStore]): this store, held until the write finishes.
         """
-        if _IN_WRITE.get():
+        async with self._turn():
             yield self
+
+    def _scope(self) -> object:
+        """What a running write must hold for this store's writes to join it: its lock, or its server graph.
+
+        @return (object): the lock, or a value every store object on the same server graph shares.
+        """
+        return self.__dict__.setdefault("_write_lock", QueueLock())
+
+    def _joins(self) -> bool:
+        """Whether the running write already keeps this store's other writers out.
+
+        @return (bool): True inside a write on this store or its server graph.
+        """
+        scope = self._scope()
+        return any(scope in hold for hold in _IN_WRITE.get())
+
+    @asynccontextmanager
+    async def _turn(self):
+        """Wait for this store's turn to write and keep other writers out, unless the running write already does.
+
+        @return (AsyncIterator[None]): held until exit.
+        """
+        if self._joins():
+            yield
             return
         async with self.__dict__.setdefault("_write_lock", QueueLock()):
-            token = _IN_WRITE.set(True)
+            hold = [self._scope()]
+            token = _IN_WRITE.set((*_IN_WRITE.get(), hold))
             try:
                 async with self._hold_writers():
-                    yield self
+                    yield
             finally:
+                hold.clear()
                 _IN_WRITE.reset(token)
+
+    @asynccontextmanager
+    async def read_snapshot(self):
+        """Hold every SelfGraph writer on this database while reading, so every read sees one committed state.
+
+        @return (AsyncIterator[AutoCommitStore]): this store, its writers held until exit; raises StoreError with code
+            inconsistent_snapshot inside a write on it, whose rows are not all written yet, and TransientError with
+            code write_conflict at the end when another writer took over the lease meanwhile.
+        """
+        if self._joins():
+            raise inconsistent_snapshot(type(self).__name__, in_write=True)
+        async with self._turn():
+            yield self
+            self._require_lease()
+
+    def _require_lease(self) -> None:
+        """Fail when the write lease this store holds has expired or passed on; a store without one passes.
+
+        @return (None): nothing.
+        """
 
     @asynccontextmanager
     async def _hold_writers(self):

@@ -1156,6 +1156,24 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+   *
+   * @return (unknown): a value every store object on the same server graph shares.
+   */
+  override writeScope(): unknown {
+    return `hydradb ${JSON.stringify([this.uri.getSecretValue(), this.database])}`;
+  }
+
+  /** Fail when the write lease this store holds has expired or passed to another writer. */
+  override requireLease(): void {
+    const expired = this.leaseUntil !== null && performance.now() >= this.leaseUntil;
+    if (!this.leaseLost && !expired) return;
+    throw new TransientError(`HydraDB database ${this.database} write lease was taken over by another writer`, {
+      code: "write_conflict",
+    });
+  }
+
+  /**
    * Run one statement now, bypassing the write queue.
    *
    * @param query (string): the Cypher statement.
@@ -1169,12 +1187,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     timeout: number | null = null,
   ): Promise<CypherResult> {
     this.requireOpen();
-    const expired = this.leaseUntil !== null && performance.now() >= this.leaseUntil;
-    if ((this.leaseLost || expired) && query !== LEASE_WRITE && WRITES.test(query)) {
-      throw new TransientError(`HydraDB database ${this.database} write lease was taken over by another writer`, {
-        code: "write_conflict",
-      });
-    }
+    if (query !== LEASE_WRITE && WRITES.test(query)) this.requireLease();
     const boltParams = toBoltParams(params);
     return this.answer(
       () =>

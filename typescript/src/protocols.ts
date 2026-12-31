@@ -215,6 +215,13 @@ export interface GraphPrimitives {
    * Keep the running transaction's writes until it ends and commit them together, for a store that commits each statement on its own. Reads until then see the graph as it was, so only a write that reads nothing it wrote may ask for this.
    */
   holdWrites?(): void;
+  /**
+   * Run reads that all see one committed state, with writers held or isolated until they end. exportSnapshot refuses a store without it.
+   *
+   * @param fn ((reader: GraphPrimitives) => Promise<T>): the reads, on the store to read from.
+   * @return (T): their result.
+   */
+  readSnapshot?<T>(fn: (reader: GraphPrimitives) => Promise<T>): Promise<T>;
   removeNodeLabel(ns: string, label: string, id: string, dropLabel: string): Promise<void>;
   matchNodes(ns: string, label: string, options?: MatchNodesOptions): Promise<Props[]>;
   countNodesInNs(ns: string, label: string): Promise<number>;

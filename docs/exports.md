@@ -89,6 +89,31 @@ await other_graph.import_snapshot(rows)  # TypeScript: await otherGraph.importSn
 `known_at`, and passage search the way the original did. Use it for backups and
 for moving a namespace to another store.
 
+Every row comes from one committed state, also while other clients write:
+
+| Store | During the export |
+|-------|-------------------|
+| SQLite | Reads in one transaction on a connection of its own, and writers go on. |
+| Kuzu, LadybugDB, HydraDB, FalkorDB | Holds the [write lock](backends.md#concurrency), so writers wait until the rows are read. A writer in another process that waits too long raises `write_conflict`, as it does for any long write. |
+| Neo4j, Memgraph, a custom store without `read_snapshot` | Raises [`inconsistent_snapshot`](errors.md#inconsistent_snapshot). |
+
+`allow_inconsistent=True` (`ExportSnapshotOptions` `{ allow_inconsistent: true }` in
+TypeScript, `--allow-inconsistent` in the CLI) exports from any store and holds no writer.
+Stop the writers first, or a write during the export can leave an old row beside a
+new one. Raw Cypher sent by another process, or by a client other than SelfGraph,
+does not take the write lock. `migrate` reads this way, so stop the writers of the
+store it copies from.
+
+An export inside a write on the same store, as in a hook, also raises
+`inconsistent_snapshot`, since that write is not complete. On a SQLite file it gives
+the state from before the write.
+
+`selfgraph export snapshot FILE` writes a new file beside `FILE` and moves it over
+once complete, so it needs write access to the folder. The new file keeps the old
+one's owner, group, and permissions, but not its access control list or other hard links.
+When the group cannot be kept, the old file has such a list, or the folder gives new files
+one, only the owner can read it.
+
 - The first row is a header, `{"kind": "snapshot", "version": 1, "namespace": ...}`.
   Then come a `node` row per stored node, with its `label` and stored `props`,
   and an `edge` row per stored edge version, with its `type`, `from_label`,

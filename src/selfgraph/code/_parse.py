@@ -16,7 +16,7 @@ from ._go import read_types
 from ._languages import DATA, LANGUAGES, tables
 from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Reference, Request, Route, SourceFile, Span
 from ._possible import read_emitters, read_pointers
-from ._resolve import clean_type, shape_type
+from ._resolve import _ARROW, _ELEMS, _NULLS, _close, _split_top, clean_type, shape_type
 
 if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query
@@ -27,6 +27,17 @@ _EXITS = frozenset({"return_statement", "raise_statement", "throw_statement", "c
 _BLOCKS = ("block", "statement_block")
 _SPREADS = ("spread_element", "list_splat", "dictionary_splat", "keyword_argument")
 _LIMITS = DATA["excerpts"]
+_WRAPPING = ("typescript", "tsx", "javascript")
+_WRAP_DEPTH = 64
+_WRAPPERS = (
+    "parenthesized_expression",
+    "non_null_expression",
+    "as_expression",
+    "satisfies_expression",
+    "type_assertion",
+)
+_LINKS = ("identifier", "this", "super", "member_expression", "subscript_expression", "call_expression")
+_CALLED_FIELD = {"call_expression": "function", "new_expression": "constructor"}
 _METHOD_OWNERS = frozenset(DATA["method_owners"])
 _EXPORTS = re.compile(r"(?:module\.)?exports(?=$|[.\[])")
 _NAME_TYPES = ("identifier", "simple_identifier", "type_identifier", "word", "object_reference")
@@ -687,6 +698,87 @@ def _callee(spec: dict[str, Any] | None, node: Node, text: _Text, read: Callable
         left = parent.child_by_field_name("left") if parent.type == "assignment" else node
         name += "=" if left is not None and left.id == node.id and receiver is not None else ""
     return name
+
+
+def _asserted_type(written: str) -> str:
+    """The type an assertion names, by its outer name when it is generic: Box for Box<Item>.
+
+    @param written (str): the type as written.
+    @return (str): the descriptor (see clean_type), or "" when the text names no single type.
+    """
+    parts = [part for part in _split_top(written, "|") if part not in _NULLS]
+    kept = parts[0] if len(parts) == 1 else written
+    start = kept.find("<")
+    if start < 0 or _ELEMS.match(kept) or _close(kept.replace("=>", _ARROW), start) != len(kept) - 1:
+        return clean_type(written)
+    return clean_type(kept[:start])
+
+
+def _plain_callee(target: Node | None, text: _Text) -> str:
+    """The callee without the parentheses, "!", and type assertions around it and around what it is called on.
+
+    A receiver that is asserted to be of a type gives "|<type>|<members after it>|<callee without wrappers>". The last
+    part is "" when the assertion replaces another one, so the declared type says nothing about the value.
+
+    @param target (Node | None): the callee expression of a TypeScript or JavaScript call.
+    @param text (_Text): the file text.
+    @return (str): the callee, or "" when nothing wraps it or a call it is chained on asserts its own receiver's type.
+    """
+    cuts: list[tuple[int, int]] = []
+    asserted: tuple[str, int] | None = None
+    member, plain, chained, recast, node = -1, True, False, False, target
+    for _ in range(_WRAP_DEPTH):
+        if node is None:
+            break
+        if node.type in _WRAPPERS:
+            parts = [c for c in node.named_children if c.type != "comment"]
+            if not parts or (node.type == "parenthesized_expression" and not (len(parts) == 1 and _links(parts[0]))):
+                break
+            core = parts[-1] if node.type == "type_assertion" else parts[0]
+            if len(parts) == 2 and node.type != "satisfies_expression" and member >= 0:
+                named = _asserted_type(text.node(parts[0])[1:-1] if core is parts[1] else text.node(parts[1]))
+                if recast:
+                    plain = False
+                elif named not in ("type:any", "type:unknown"):
+                    if chained and named:
+                        return ""
+                    recast = True
+                    asserted = (named, member) if named else None
+            cuts += [(node.start_byte, core.start_byte), (core.end_byte, node.end_byte)]
+            if not _links(core):
+                plain = False
+                break
+            node = core
+        elif node.type in ("member_expression", "subscript_expression"):
+            node = node.child_by_field_name("object")
+            member = node.end_byte if node is not None else -1
+        elif node.type in ("call_expression", "new_expression"):
+            node, chained = node.child_by_field_name(_CALLED_FIELD[node.type]), True
+        else:
+            break
+    if target is None or not cuts:
+        return ""
+
+    def left(at: int) -> str:
+        pieces = []
+        for start, end in sorted(cuts):
+            pieces.append(text.data[at : max(at, start)])
+            at = max(at, end)
+        return _clean((b"".join(pieces) + text.data[at : target.end_byte]).decode("utf-8"), _LIMITS["callee"])
+
+    whole = left(target.start_byte) if plain else ""
+    return f"|{asserted[0]}|{left(asserted[1])}|{whole}" if asserted is not None else whole
+
+
+def _links(node: Node) -> bool:
+    """Whether an expression can be read as part of a callee once the parentheses around it are gone.
+
+    @param node (Node): the expression.
+    @return (bool): True for a name, a member, a call, or another wrapper; False for new without arguments.
+    """
+    if node.type == "new_expression":
+        return node.child_by_field_name("arguments") is not None
+    return node.type in _WRAPPERS or node.type in _LINKS
 
 
 def _arity(t: dict[str, Any], node: Node) -> int:
@@ -1787,6 +1879,10 @@ def parse_file(source: SourceFile) -> FileModel:
     def called(node: Node) -> str:
         return _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
 
+    def plain(node: Node) -> str:
+        wrapped = source.language in _WRAPPING and node.type in _CALLED_FIELD
+        return _plain_callee(node.child_by_field_name(_CALLED_FIELD[node.type]), text) if wrapped else ""
+
     def module(raw: str, rel: bool, node: Node) -> bool:
         spec = _specifier(raw)
         if spec:
@@ -1878,6 +1974,7 @@ def parse_file(source: SourceFile) -> FileModel:
                     excerpt=text.node(node)[: _LIMITS["call"]],
                     args=_arity(t, node),
                     label=labels.of(t["calls"][node.type], node),
+                    plain=plain(node),
                 )
             )
         if "import" in kinds:
@@ -1888,7 +1985,7 @@ def parse_file(source: SourceFile) -> FileModel:
                 raws = [raw for name_node in _import_nodes(rule, node) for raw in _listed(name_node, text)]
             for raw in raws:
                 module(raw, bool(relative and relative.search(raw.strip())), node)
-    _resolution(source.language, t, root, text, model, called)
+    _resolution(source.language, t, root, text, model, lambda node: plain(node) or called(node))
     if source.language == "go":
         model.go = read_types(root, specs, source.path, text.node)
     possible = _queries(source.language, "possible")

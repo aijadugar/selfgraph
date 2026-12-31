@@ -109,6 +109,28 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("lists passage sources on stderr with --context-only", () => {
+    const store = [...kuzu, "--namespace", "billing"];
+    const files = {
+      "billing.md": "The billing service moved to Postgres in May.",
+      "infra.md": "The billing service runs on Kubernetes in June.",
+    };
+    const notes = join(tempDir("sg-context-"), "notes");
+    mkdirSync(notes);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(notes, name), text);
+    expect(cli([...store, "sync", notes]).code).toBe(0);
+    const query = [...store, "retrieve", "billing service", "--context-only"];
+    const { out, err } = cli(query);
+    const lines = String(out).trimEnd().split("\n");
+    expect(lines).toHaveLength(Object.keys(files).length);
+    for (const [name, text] of Object.entries(files)) {
+      const number = lines.indexOf(`SOURCE | ${text}`) + 1;
+      expect(number).toBeGreaterThan(0);
+      expect(err).toContain(`  #${number} 'notes/${name}'\n`);
+    }
+    expect(cli(["--quiet", ...query])).toEqual({ code: 0, out, err: "" });
+  });
+
   it("names the namespace and the store in the retrieve note", () => {
     const path = join(dir, "empty-note.kuzu");
     const shown = cli(["--store", "kuzu", "--uri", path, "--namespace", "notes", "retrieve", "acme", "--context-only"]);
@@ -1607,7 +1629,11 @@ describe("CLI help, aliases, and completion", () => {
     const help = cli(["--help"]).out as string;
     expect(help).toContain("examples:");
     expect(Math.max(...help.split("\n").map((line) => line.length))).toBeLessThanOrEqual(80);
-    expect(cli(["sync", "--help"]).out).not.toContain("(default: [])");
+    const sync = cli(["sync", "--help"]).out as string;
+    expect(sync).not.toContain("(default: [])");
+    expect(sync).toContain(
+      "sync notes --extraction off\n\n--extraction off, or SELFGRAPH_EXTRACTION=off, stores the text and extracts\nnothing\n",
+    );
   });
 
   it("suggests a command, takes the flag aliases, and refuses a write with query --read-only", () => {
@@ -1760,14 +1786,24 @@ describe("CLI settings", () => {
   });
 
   it("ignores letter case in choice settings from the environment", () => {
-    const env = { SELFGRAPH_LEVEL: "MAX", SELFGRAPH_SCHEMA_MODE: "Strict", SELFGRAPH_RESOLVER: "Fuzzy" };
-    const s = settingsFromEnv({}, { ...env, SELFGRAPH_MAX_TIER: "Balanced", SELFGRAPH_CONTRADICTION: "WARN" });
-    expect([s.level, s.max_tier, s.schema_mode, s.resolver, s.contradiction]).toEqual([
+    const s = settingsFromEnv(
+      {},
+      {
+        SELFGRAPH_LEVEL: "MAX",
+        SELFGRAPH_MAX_TIER: "Balanced",
+        SELFGRAPH_SCHEMA_MODE: "Strict",
+        SELFGRAPH_RESOLVER: "Fuzzy",
+        SELFGRAPH_CONTRADICTION: "WARN",
+        SELFGRAPH_EXTRACTION: "OFF",
+      },
+    );
+    expect([s.level, s.max_tier, s.schema_mode, s.resolver, s.contradiction, s.extraction]).toEqual([
       "max",
       "balanced",
       "strict",
       "fuzzy",
       "warn",
+      "off",
     ]);
     expect(settingsFromEnv({ level: "MAX" as never }, {}).level).toBe("MAX");
     vi.stubEnv("SELFGRAPH_LEVEL", "HUGE");

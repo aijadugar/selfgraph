@@ -825,15 +825,19 @@ await graph.sources.erase("crm-export-2024");
   this source was its only mention: erase removes only what the source wrote,
   so the entity stays with `source_count` 0. Merging a created entity into
   another keeps the survivor the same way. Every merge record that moved this
-  source's evidence, or that keeps a value only it stated of a preference, is
-  deleted too, so a later `unmerge` of it raises `NotFoundError` instead of
-  bringing back what the source wrote; the merge stays in place. An entity or relation that stays loses the property values
+  source's evidence, or that keeps a value only it stated of a preference or
+  decision, is deleted too, so a later `unmerge` of it raises `NotFoundError`
+  instead of bringing back what the source wrote; the merge stays in place. An entity or relation that stays loses the property values
   and aliases only this source stated, in every version and in the entity's
   earlier property sets: a property goes back to the newest value another
   source states for it, or is dropped when none does, and a value written
   later by hand or by another source stays. The same goes for a preference's
-  `strength`, `about_entity`, and properties. Each evidence record keeps the
-  values its source stated, which is how erase tells them apart. Then it deletes
+  `strength`, `about_entity`, and properties, and a decision's `summary`,
+  `rationale`, and `outcome_entity`. Each evidence record keeps the
+  values its source stated, which is how erase tells them apart. A value a source
+  changed counts as its own only until then. Erase also cleans the relation
+  versions a tombstone keeps after a delete or a prune. Tombstones and changed
+  values stored by an earlier release stay as they are. Then it deletes
   the source's evidence, passages, versions, and the source itself, so `as_of`
   and `search` no longer see them. The
   `SourceEraseResult` carries the `DeleteResult` counts, `erased` (the ids of

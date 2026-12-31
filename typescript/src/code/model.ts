@@ -44,6 +44,7 @@ export interface CallSite {
   id: string;
   args: number;
   label?: string;
+  plain?: string;
 }
 
 export interface Binding {

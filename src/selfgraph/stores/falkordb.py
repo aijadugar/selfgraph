@@ -185,7 +185,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         @param timeout (float | None): seconds it may run, or None for the server default.
         @return (CypherResult): the rows.
         """
-        check_lease(_HELD.get(), self, f"FalkorDB graph {self._graph_name}")
+        self._require_lease()
         self._require_open()
         self._ensure_connected()
         run = self._graph.ro_query if self._read_only else self._graph.query
@@ -217,6 +217,20 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             raise
         except Exception as exc:  # noqa: BLE001
             raise _failure(exc, where) from exc
+
+    def _scope(self) -> object:
+        """What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+
+        @return (object): a value every store object on the same server graph shares.
+        """
+        return ("falkordb", self._host, self._port, self._graph_name)
+
+    def _require_lease(self) -> None:
+        """Fail when the write lease this store holds has expired or passed to another writer.
+
+        @return (None): nothing; raises TransientError with code write_conflict.
+        """
+        check_lease(_HELD.get(), self, f"FalkorDB graph {self._graph_name}")
 
     @asynccontextmanager
     async def _hold_writers(self) -> AsyncIterator[None]:

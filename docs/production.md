@@ -117,6 +117,7 @@ under the same name. A flag wins over its variable.
 | `SELFGRAPH_SCHEMA_MODE` | `--schema-mode` | `warn` |
 | `SELFGRAPH_RESOLVER` | `--resolver` | by level |
 | `SELFGRAPH_CONTRADICTION` | `--contradiction` | by level |
+| `SELFGRAPH_EXTRACTION` | `--extraction` | by level |
 | `SELFGRAPH_LEVEL` | `--level` | `balanced` |
 | `SELFGRAPH_MAX_TIER` | `--max-tier` | `max` |
 | `SELFGRAPH_READ_ONLY` | `mcp --read-only` | off |

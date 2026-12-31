@@ -36,8 +36,10 @@ built with `insert.facts` returns relation and entity lines but no passages.
 Before answering, an agent can ask whether the graph holds the answer at all with
 [`check_answerable`](trust.md#check_answerable).
 
-From the CLI, run `selfgraph retrieve QUERY` (`--context-only` prints just the
-context). The MCP tool is `retrieve`. To walk from an entity you already know
+From the CLI, run `selfgraph retrieve QUERY`. With `--context-only`, stdout holds
+just the context. Unless you pass `--quiet`, stderr lists each passage's source ID
+by citation number or, without numbering, by passage position starting at 1.
+The MCP tool is `retrieve`. To walk from an entity you already know
 instead of a query, see [Navigating the graph](#navigating-the-graph).
 
 An empty namespace returns `reason="empty_graph"`, and `similar` names any

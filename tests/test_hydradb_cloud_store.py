@@ -15,6 +15,13 @@ from selfgraph.stores import hydradb_cloud
 KEY = "sk-test-secret"
 
 
+class _SilentHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+
 @pytest.fixture
 def api():
     opened = []
@@ -22,10 +29,7 @@ def api():
     def start(answer):
         sent = []
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            log_message = print
-
+        class Handler(_SilentHandler):
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 sent.append({**json.loads(raw), "to": (self.path, self.headers["Authorization"]), "size": len(raw)})
@@ -39,27 +43,30 @@ def api():
                     self.wfile.write(body)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
         store = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
-        opened.append((server, store))
+        opened.append((server, thread, store))
         return sent, server, store
 
     yield start
-    for server, store in opened:
+    for server, thread, store in opened:
         run(store.close())
         server.shutdown()
         server.server_close()
+        thread.join()
 
 
 def rows(*found):
     return 200, {"success": True, "data": list(found)}
 
 
-def test_a_node_read_projects_its_properties_and_keeps_its_own_id(api):
+def test_a_node_read_projects_its_properties_and_keeps_its_own_id(api, capsys):
     sent, _, store = api(lambda: rows({"n": {"id": "person:ann", "name": "Ann", "_keys": ["ann"]}}))
     assert run(store.get_node("default", "Entity", "person:ann")) == {"id": "person:ann", "name": "Ann"}
     assert sent[0]["to"] == ("/byog/query", f"Bearer {KEY}")
     assert (sent[0]["database"], sent[0]["collection"]) == ("acme", "selfgraph")
+    assert capsys.readouterr() == ("", "")
 
 
 def test_doctor_reads_and_creates_no_index(api):
@@ -122,14 +129,38 @@ def test_a_write_waits_for_the_lease_and_frees_it(api, monkeypatch):
     assert raised.value.code == "write_conflict"
 
 
-def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch):
+def test_a_write_through_a_second_client_of_the_graph_joins_the_running_one(api):
+    sent, server, store = api(lambda: rows({"holder": "me"}))
+    second = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
+
+    async def write():
+        async with store.transaction(), second.transaction():
+            await second.upsert_node("default", "Entity", "x", {"id": "x"})
+        await second.close()
+
+    run(write())
+    assert len([r for r in sent if r["query"].startswith("MERGE (l:_SgLease")]) == 1
+
+
+def test_a_snapshot_read_that_lost_its_lease_fails(api, monkeypatch):
+    monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
+    taken = [True]
+    _, _, store = api(lambda: rows({"holder": "me"}) if taken and taken.pop() else rows())
+
+    async def read():
+        async with store.read_snapshot():
+            await asyncio.sleep(0.4)
+
+    with pytest.raises(TransientError) as raised:
+        run(read())
+    assert raised.value.code == "write_conflict"
+
+
+def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch, capsys):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 600)
     seen, paused = [], threading.Event()
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        log_message = print
-
+    class Handler(_SilentHandler):
         def do_POST(self):
             sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             query, holder = sent["query"], sent["params"]["holder"]
@@ -157,7 +188,8 @@ def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch):
         paused.set()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
     threading.Thread(target=answer_the_paused_renewal, daemon=True).start()
     store = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
 
@@ -174,17 +206,16 @@ def test_a_write_drains_its_last_renewal_before_it_frees_the_lease(monkeypatch):
         run(store.close())
         server.shutdown()
         server.server_close()
+        thread.join()
     assert seen == ["take", "renew_start", "renew_end", "free"]
+    assert capsys.readouterr() == ("", "")
 
 
-def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monkeypatch):
+def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monkeypatch, capsys):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 600)
-    seen = []
+    seen, stop, exited = [], threading.Event(), threading.Event()
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        log_message = print
-
+    class Handler(_SilentHandler):
         def do_POST(self):
             sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             query, holder = sent["query"], sent["params"]["holder"]
@@ -193,7 +224,10 @@ def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monk
                 data = [{"holder": holder}]
             elif "RETURN l.holder" in query:
                 seen.append("renew_start")
-                time.sleep(5)
+                if stop.wait(5):
+                    self.close_connection = True
+                    exited.set()
+                    return
                 data = [{"holder": holder}]
             else:
                 seen.append("free")
@@ -205,7 +239,8 @@ def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monk
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
     store = HydraDBCloudStore("acme", api_key=KEY, uri=f"http://127.0.0.1:{server.server_port}")
 
     async def write():
@@ -217,10 +252,15 @@ def test_a_write_frees_its_lease_when_the_renewal_reply_lags_past_the_drain(monk
     try:
         run(write())
     finally:
+        stop.set()
+        if "renew_start" in seen:
+            exited.wait(5)
         run(store.close())
         server.shutdown()
         server.server_close()
+        thread.join()
     assert seen == ["take", "renew_start", "free"]
+    assert capsys.readouterr() == ("", "")
 
 
 def test_opening_a_ready_collection_takes_one_request(api):
@@ -261,15 +301,12 @@ def test_a_server_message_that_echoes_the_key_hides_it(api):
     assert KEY not in f"{raised.value!s}{raised.value!r}{raised.value.to_dict()}"
 
 
-def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch):
+def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, capsys):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
     lease = {"holder": "", "until": 0.0}
     failing, written = set(), []
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        log_message = print
-
+    class Handler(_SilentHandler):
         def do_POST(self):
             sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             who, query, params = self.headers["Authorization"], sent["query"], sent["params"]
@@ -297,7 +334,8 @@ def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch):
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
     uri = f"http://127.0.0.1:{server.server_port}"
     a = HydraDBCloudStore("acme", api_key="key-a", uri=uri)
     b = HydraDBCloudStore("acme", api_key="key-b", uri=uri)
@@ -330,3 +368,5 @@ def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch):
         run(b.close())
         server.shutdown()
         server.server_close()
+        thread.join()
+    assert capsys.readouterr() == ("", "")

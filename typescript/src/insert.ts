@@ -1,19 +1,20 @@
 import { statSync } from "node:fs";
 
 import type { GraphAccess } from "./access.js";
-import { type Chunking, chunkSizes, requireChunking } from "./chunking.js";
+import { CHUNKINGS, type Chunking, chunkSizes, requireChunking } from "./chunking.js";
 import { heldSources, retiredNotes } from "./code/index.js";
 import { judgeContradictions } from "./contradiction.js";
 import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "./errors.js";
 import { NERExtractor, NoExtractor } from "./extraction/basic.js";
 import { FALLBACK_TYPE, LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
+import { loadsStored } from "./internal/json.js";
 import { log } from "./internal/log.js";
 import { comparePy, deepEqual, isPlainObject, pyJsonDumps, pyRepr, pyStr, pyStrip, utf8 } from "./internal/py.js";
 import { countMethods } from "./internal/telemetry.js";
-import { epochMicros, now } from "./internal/time.js";
+import { epochMicros, fromIso, now } from "./internal/time.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
-import { L_ENTITY, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
+import { L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
 import { summarizeError } from "./llm/index.js";
 import { type ExtractionTasks, taskCap } from "./llm/tasks.js";
 import {
@@ -43,6 +44,7 @@ import {
   type SyncedSource,
   type SyncResult,
   type SyncStatus,
+  type WaitingSource,
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Extractor, GraphPrimitives, LLMClient, Props } from "./protocols.js";
@@ -127,8 +129,8 @@ export interface InsertTextOptions {
   chunk_size?: number | null | undefined;
   /** The tokens consecutive chunks share, null for min(64, chunk_size / 4) rounded down. */
   chunk_overlap?: number | null | undefined;
-  /** Entities, relations, preferences, and decisions to store with the text instead of extracting them; evidence without a source_id cites source_id. Facts whose extraction_fingerprint matches this call's extraction settings are stored as an extraction of the text, so a later insert.text or sync of the same text finds it unchanged. */
-  facts?: FactsInput | null | undefined;
+  /** Entities, relations, preferences, and decisions to store with the text instead of extracting them; evidence without a source_id cites source_id. Facts whose extraction_fingerprint matches this call's extraction settings are stored as an extraction of the text, so a later insert.text or sync of the same text finds it unchanged. "later" saves the text, which search and retrieve then find, and leaves its facts to a later insert of the same text. */
+  facts?: FactsInput | "later" | null | undefined;
   /** Mask private blocks and secrets in the text and evidence quotes: true for the shared patterns, false for none, or extra regular expressions. Defaults to the graph's setting. */
   redact?: Redact | null | undefined;
   /** Extract the text again even when source_id already holds it with the same event_time, metadata, and extraction settings. */
@@ -426,6 +428,7 @@ type StoredBefore = Map<string, [DecisionTrace | null, boolean]>;
  * @param exportedAt (Date | null): when the facts were exported, or null.
  * @param addsOnly (boolean): the graph's inserts may not change a stored decision.
  * @param before (StoredBefore): each decision of this insert as stored before it, and whether only its sources reversed it; added to, so a repeated id is judged by what was stored.
+ * @param refused (Set<string>): receives the id of a decision written by hand, which keeps every value.
  * @return ([ParsedDecisionTraceInput & { status: Status }, InsertWarning[]]): the decision to write, and its warnings.
  */
 async function overStored(
@@ -440,11 +443,15 @@ async function overStored(
   exportedAt: Date | null,
   addsOnly: boolean,
   before: StoredBefore,
+  refused: Set<string>,
 ): Promise<[ParsedDecisionTraceInput & { status: Status }, InsertWarning[]]> {
   const stored = await ops.getTrace(tx, ns, tid);
   if (sourceId !== null && stored !== null && epochMicros(stored.created_at) !== epochMicros(createdAt)) {
     const kept = await ops.keepHandWritten(tx, ns, sourceId, dec, stored);
-    if (kept !== null) return kept;
+    if (kept !== null) {
+      refused.add(tid);
+      return kept;
+    }
   }
   const revived = stored !== null && (await ops.reversedBySource(tx, ns, stored));
   if (!before.has(tid)) before.set(tid, [stored, revived]);
@@ -511,6 +518,41 @@ function decisionKey(tid: string, dec: { outcome_entity?: unknown; alternative_e
 function beforeMerges(resolution: Resolution | null): Map<string, JsonObject> {
   const rewrites = (resolution?.merges ?? []).flatMap((rec) => rec.rewrites.filter((rw) => rw.kind === "decision"));
   return new Map(rewrites.map((rw) => [decisionKey(rw.id, rw.rewritten), rw.original]));
+}
+
+/**
+ * The id a decision is stored under.
+ *
+ * @param dec (JsonObject): the decision, with resolved ids.
+ * @return (string): its own id, or the one its actor and title give.
+ */
+const tidOf = (dec: JsonObject): string =>
+  (dec.id as string | null) || ids.decisionId((dec.actor_entity as string | null) ?? null, dec.title as string);
+
+/**
+ * The merges that gave the preferences and decisions of an insert the entity ids they name. A rewrite of a decision that took nothing from the insert is dropped when the decision had the same id before the merge, so an unmerge does not write what the insert did not.
+ *
+ * @param resolution (Resolution | null): the planned resolution, or null without a resolver.
+ * @param refused (ReadonlySet<string>): the ids of the decisions that kept every stored value.
+ * @return (Map<string, Record<string, string[]>>): by preference or decision id, the merge ids behind each field.
+ */
+function mergedRefs(
+  resolution: Resolution | null,
+  refused: ReadonlySet<string>,
+): Map<string, Record<string, string[]>> {
+  const through = new Map<string, Record<string, string[]>>();
+  for (const rec of resolution?.merges ?? []) {
+    rec.rewrites = rec.rewrites.filter((rw) => !refused.has(rw.id) || tidOf(rw.original) !== rw.id);
+    for (const rw of rec.rewrites) {
+      if (refused.has(rw.id)) continue;
+      for (const key of ops.REF_FIELDS) {
+        const [was, now] = [rw.original[key] ?? null, rw.rewritten[key] ?? null];
+        if (was === now) continue;
+        through.set(rw.id, { ...through.get(rw.id), [key]: [ids.entityMergeId(String(now), String(was))] });
+      }
+    }
+  }
+  return through;
 }
 
 /**
@@ -585,6 +627,10 @@ export interface Provenance {
   held_facts?: HeldFact[];
   sizes?: [number, number] | null;
   progress?: ((done: number, total: number) => unknown) | null;
+  /** Given by code.index: whether an earlier run stopped while writing this source; without it, a replacing insert reads that from the stored versions. A replacing version is marked unfinished while written, and its evidence goes out before the facts, so the next write finds what a stopped one left, retires what the source no longer states, and counts again. */
+  stopped?: boolean;
+  /** The text is saved without its facts, which a later build writes. */
+  waits?: boolean;
 }
 
 /**
@@ -653,7 +699,16 @@ async function finishSourceReplacement(
   let written = args.entities;
   let relations =
     args.conflicts === "supersede" && retired.length
-      ? await ops.restoreStated(tx, ns, args.source_id, retired, args.relations, args.caps, args.created_at)
+      ? await ops.restoreStated(
+          tx,
+          ns,
+          args.source_id,
+          retired,
+          args.relations,
+          args.caps,
+          args.created_at,
+          new Map(marks),
+        )
       : args.relations;
   if (args.completes && !withheld && !(args.incomplete && args.held === null)) {
     const inserted = new Set(args.entities.map((e) => e.id));
@@ -683,16 +738,15 @@ async function finishSourceReplacement(
 }
 
 /**
- * Read what an insert has to know about the source it replaces: whether the graph never held it, so there is nothing to replace, and which facts it states again after dropping them.
+ * Read what an insert has to know about the source it replaces: whether the graph never held it, so there is nothing to replace, which facts it states again after dropping them, and whether to mark its version unfinished while written. What a stopped code.index left is counted again.
  *
  * @param tx (GraphPrimitives): the active write runner.
  * @param ns (string): the namespace.
  * @param source (Provenance): the source and provenance fields.
  * @param facts (ParsedExtraction): the resolved facts.
  * @param resolution (Resolution | null): the resolution the insert planned.
- * @param prior (ReadonlySet<string>): the ids the source's current versions support.
- * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown> }): the contradiction check, which reads what the insert writes.
- * @return (Promise<[boolean, Set<string>]>): true for a source first stated by this insert, and what ops.returnedTargets lists.
+ * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction }): the contradiction check, which reads what the insert writes, and the facts as given.
+ * @return (Promise<[Set<string>, boolean, Set<string>, boolean]>): the ids the source's current versions support, true for a source first stated by this insert, what ops.returnedTargets lists, and whether to mark the version.
  */
 async function sourceState(
   tx: GraphPrimitives,
@@ -700,15 +754,45 @@ async function sourceState(
   source: Provenance,
   facts: ParsedExtraction,
   resolution: Resolution | null,
-  prior: ReadonlySet<string>,
-  check: { judged: boolean; caps: ReadonlyMap<string, unknown> },
-): Promise<[boolean, Set<string>]> {
+  check: { judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction },
+): Promise<[Set<string>, boolean, Set<string>, boolean]> {
   const replaced = source.replace_source ? source.source_id : null;
+  const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
+  const stopped =
+    source.stopped ?? (replaced === null ? undefined : (await ops.stoppedSources(tx, ns, [replaced])).size > 0);
+  if (stopped) await ops.recountSources(tx, ns, [...prior].sort(comparePy));
+  const tracked = stopped !== undefined && !source.waits;
   const plain = source.restated && source.fingerprint == null && !check.judged && !check.caps.size && !prior.size;
   if (plain && !(resolution && changedFacts(resolution))) {
-    if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings)) return [true, new Set()];
+    if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings)) return [prior, true, new Set(), tracked];
   }
-  return [false, await ops.returnedTargets(tx, ns, replaced, prior, facts)];
+  const returned = await ops.returnedTargets(tx, ns, replaced, stopped ? new Set() : prior, facts);
+  const id = source.source_id;
+  if (!source.replace_source && id !== null) {
+    const version = await insertVersion(tx, ns, id, source.parsed_text, source.sizes ?? null, check.given, false);
+    for (const resaved of await ops.resavedTargets(tx, ns, id, version, facts)) returned.add(resaved);
+  }
+  return [prior, false, returned, tracked];
+}
+
+/**
+ * Revive the version of a text that was saved again without replace_source after it was replaced.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param source (object): the source of the insert.
+ * @param version (string | null): the recorded version, or null without a source.
+ * @param createdAt (Date): the timestamp of the insert.
+ */
+async function reviveResaved(
+  runner: GraphPrimitives,
+  ns: string,
+  source: { source_id: string | null; replace_source?: boolean; default_event_time?: Date | null },
+  version: string | null,
+  createdAt: Date,
+): Promise<void> {
+  if (source.replace_source || source.source_id === null || version === null) return;
+  await ops.reviveVersion(runner, ns, source.source_id, version, source.default_event_time ?? createdAt, createdAt);
 }
 
 export class Insert {
@@ -874,9 +958,8 @@ export class Insert {
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, start, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
-      const replaced = source.replace_source ? source.source_id : null;
-      const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
-      const [fresh, returned] = await sourceState(tx, ns, source, resolved, resolution, prior, { judged, caps });
+      const check = { judged, caps, given: facts };
+      const [prior, fresh, returned, tracked] = await sourceState(tx, ns, source, resolved, resolution, check);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -899,6 +982,7 @@ export class Insert {
       }
       let sourceVersion: string | null = null;
       let baseEvidence: Evidence[] = [];
+      let recorded: Props | null = null;
       const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
 
       const { source_id: id, parsed_text: body, sizes = null, replace_source: replace } = source;
@@ -907,13 +991,14 @@ export class Insert {
       const restates = source.restated === true && before !== null;
       const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
       if (source.source_id !== null) {
-        [sourceVersion, baseEvidence] = await recordSource(tx, ns, {
+        [sourceVersion, baseEvidence, recorded] = await recordSource(tx, ns, {
           ...source,
           source_id: source.source_id,
           version,
           created_at: createdAt,
           event_time: source.default_event_time,
           incomplete,
+          unfinished: tracked,
         });
       }
 
@@ -936,14 +1021,13 @@ export class Insert {
         stating,
         createdAt,
         new Set(activeSchema?.entities.map((t) => t.name) ?? []),
-        resolution?.entity_via
-          ? new Map([...resolution.entity_via].map(([eid, s]) => [eid, stating.map(() => s)]))
-          : null,
-        null,
+        perRecord(resolution?.entity_via, stating.length),
+        perRecord(resolution?.entity_stated, stating.length),
         false,
         await candidateMarks(tx, ns, source.source_id, resolution),
         source.source_id !== null,
         facts.exported_at,
+        tracked,
       );
       report(0);
       if (missing?.length) {
@@ -959,12 +1043,13 @@ export class Insert {
         caps,
         warnings: found,
         returned,
+        evidence_first: tracked,
         ...(via ? { via } : {}),
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
       report(1);
 
-      const values = ops.statedFacts(resolved.preferences);
+      const values = ops.statedFacts(resolved.preferences, resolved.decisions);
       const byHand = await ops.handFacts(tx, ns, [...values.keys()], baseEvidence);
       const written = await ops.upsertPreferences(
         tx,
@@ -983,6 +1068,8 @@ export class Insert {
       const decisions = [];
       const originals = beforeMerges(resolution);
       const earlier: StoredBefore = new Map();
+      const taken: typeof values = new Map();
+      const refused = new Set<string>();
       for (const given of resolved.decisions) {
         const tid = given.id || ids.decisionId(given.actor_entity, given.title);
         await tx.lockNode(ns, L_TRACE, tid);
@@ -998,7 +1085,9 @@ export class Insert {
           facts.exported_at,
           this.graph.adds_only,
           earlier,
+          refused,
         );
+        taken.set(tid, { ...taken.get(tid), ...ops.takenValues(given, dec) });
         found.push(...notes);
         decisions.push(
           await ops.upsertTrace(tx, ns, {
@@ -1020,8 +1109,14 @@ export class Insert {
       report(3);
       const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
       await ops.writeHandFacts(tx, ns, byHand, stated);
-      const since = new Map(preferences.map((p) => [p.id, p.created_at]));
-      const given = new Map([...values].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id))]));
+      const since = new Map([
+        ...preferences.map((p) => [p.id, p.created_at] as const),
+        ...decisions.map((d) => [d.id, d.updated_at] as const),
+      ]);
+      const through = mergedRefs(resolution, refused);
+      const given = new Map(
+        [...values, ...taken].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id), through.get(id))]),
+      );
       await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt, given);
 
       const merges =
@@ -1031,8 +1126,8 @@ export class Insert {
       let diff: SourceDiff | null = null;
       let withheld = false;
       const completes =
-        !incomplete &&
-        Boolean(before?.incomplete) &&
+        !(incomplete || source.waits) &&
+        ops.failedInPart(before) &&
         (source.replace_source === true || (sourceVersion !== null && had.includes(sourceVersion)));
       if ((source.replace_source || completes) && source.source_id !== null && sourceVersion !== null) {
         let notes: InsertWarning[];
@@ -1063,13 +1158,16 @@ export class Insert {
         if (source.replace_source) diff = restatedDiff;
         found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
+      await reviveResaved(tx, ns, source, sourceVersion, createdAt);
+      await ops.refreshRevivedCounts(tx, ns, before, relations);
       const left = conflicts === "off" ? "off" : "warn";
       const bridges = resolution?.bridges ?? [];
       const bridged = await mergeBridges(tx, ns, bridges, activeSchema, source.source_id, left, caps);
       if (source.source_id !== null && sourceVersion !== null) {
+        const { source_id: linked, fingerprint = null, waits } = source;
         const fields = versionFields(source.metadata, source.default_event_time);
-        const partial = incomplete || withheld;
-        await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, partial, fields);
+        const partly = incomplete || withheld;
+        await linkVersion(tx, ns, linked, sourceVersion, fingerprint, partly, fields, waits, recorded);
       }
       log(
         `inserted ${entities.length} entities, ${relations.length} relations, ${preferences.length} preferences, ${decisions.length} decisions (source=${pyStr(source.source_id)})`,
@@ -1214,6 +1312,39 @@ export class Insert {
   }
 
   /**
+   * Pick the sources that hold what a stopped insert left, which only another write clears.
+   *
+   * @param sourceIds (string[]): the source ids.
+   * @return (Promise<Set<string>>): the ids of those sources.
+   */
+  private stopped(sourceIds: string[]): Promise<Set<string>> {
+    return this.graph.read((store, ns) => ops.stoppedSources(store, ns, sourceIds));
+  }
+
+  /**
+   * Read the only current version of each of many sources, without the sources a stopped insert left part way.
+   *
+   * @param sourceIds (string[]): the source ids.
+   * @return (Promise<Map<string, Props>>): the version node of each source that has exactly one, by source id.
+   */
+  private async wholeVersions(sourceIds: string[]): Promise<Map<string, Props>> {
+    const single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, sourceIds));
+    for (const id of await this.stopped([...single.keys()])) single.delete(id);
+    return single;
+  }
+
+  /**
+   * Tell whether a source holds nothing a stopped insert left.
+   *
+   * @param sourceId (string): the source id.
+   * @param known (boolean): wholeVersions listed it, and nothing was written since.
+   * @return (Promise<boolean>): true when it does not have to be written again.
+   */
+  private async isWhole(sourceId: string, known: boolean): Promise<boolean> {
+    return known || !(await this.stopped([sourceId])).size;
+  }
+
+  /**
    * Read a source's current versions and one stored version of it.
    *
    * @param sourceId (string): the source id.
@@ -1225,6 +1356,23 @@ export class Insert {
       await ops.currentVersions(store, ns, sourceId),
       await store.getNode(ns, L_SOURCE_VERSION, version),
     ]);
+  }
+
+  /**
+   * Tell whether a stored source version has its facts or already waits for them, so saving it again adds nothing.
+   *
+   * @param stored (Props | null): the stored version, or null when absent.
+   * @param sizes ([number, number] | null): the chunk size and overlap, or null for the defaults.
+   * @return (boolean): true for a waiting or failed version, and for a complete one with extracted facts, or with facts given with the text, which leave evidence and no fingerprint.
+   */
+  private async saved(stored: Props | null, sizes: [number, number] | null): Promise<boolean> {
+    if (stored === null || stored.incomplete) return ops.waits(stored);
+    const done = (stored.extraction_fingerprint as string | null | undefined) ?? null;
+    if (done !== null) return !CHUNKINGS.some((chunking) => done === fingerprint(null, "off", chunking, sizes));
+    const equals = { source_id: stored.source_id, source_version: stored.id };
+    return this.graph.read(
+      async (store, ns) => (await store.matchNodes(ns, L_EVIDENCE, { equals, limit: 1 })).length > 0,
+    );
   }
 
   /**
@@ -1297,6 +1445,17 @@ export class Insert {
         { field: "restate" },
       );
     }
+    const later = typeof options.facts === "string";
+    if (later) {
+      const { instructions, prompts, schema, schema_mode, resolver, contradiction, extraction } = options;
+      const perCall = [instructions, prompts, schema, schema_mode, resolver, contradiction, extraction];
+      if (options.facts !== "later" || !restate || perCall.some((option) => option != null)) {
+        throw new ValidationError(
+          'facts takes the facts to store or "later", which uses the settings of the graph that builds them and no instructions, prompts, schema, schema_mode, resolver, contradiction, extraction, or restate',
+          { field: "facts" },
+        );
+      }
+    }
     requireJsonMapping("metadata", options.metadata);
     if (options.resolver != null) this.resolverFor(options.resolver);
     if (options.extraction != null) this.extractionFor(options.extraction);
@@ -1317,7 +1476,7 @@ export class Insert {
     requireSchemaForMode(options.schema_mode ?? this.graph.schemaMode, activeSchema ?? this.graph.schema);
     const callInstructions = asInput(ExtractionInstructions, options.instructions, "instructions");
     const callPrompts = asInput(ExtractionPrompts, options.prompts, "prompts");
-    if (options.facts != null) {
+    if (options.facts != null && options.facts !== "later") {
       if (callInstructions != null || callPrompts != null) {
         throw new ValidationError(
           "instructions and prompts guide extraction, which facts skip; pass one or the other",
@@ -1386,8 +1545,24 @@ export class Insert {
       const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = deepEqual(versionFields(options.metadata ?? null, eventTime), appliedFields(stored));
-      if (held && same && fresh(stored, settings))
+      const whole = held && same && (later ? await this.saved(stored, sizes) : fresh(stored, settings));
+      if (whole && (await this.isWhole(sourceId, !replaceSource)))
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
+    }
+    if (later) {
+      const source: Provenance = {
+        source_id: sourceId,
+        parsed_text: text,
+        media_type: "text/plain",
+        metadata: options.metadata ?? null,
+        default_event_time: eventTime,
+        warnings: redactedWarning(secrets, hidden),
+        replace_source: replaceSource,
+        chunking,
+        sizes,
+        waits: true,
+      };
+      return this.apply(parseOrThrow(Extraction, {}, "facts"), source, null, null, null, null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
     const [extracted, found, held] = masked(await this.runExtractor(extractor, document), rules);
@@ -1432,6 +1607,22 @@ export class Insert {
       true,
       tier,
     );
+  }
+
+  /**
+   * List the sources insert.text saved with facts "later" whose facts still wait or failed, oldest save first.
+   *
+   * @returns Each source with its version, state, save time, and the error of a failed one.
+   */
+  async waiting(): Promise<WaitingSource[]> {
+    const rows = await this.graph.read((store, ns) => ops.waitingVersions(store, ns));
+    return rows.map((row) => ({
+      source_id: row.source_id as string,
+      source_version: row.id as string,
+      state: row.facts_state as WaitingSource["state"],
+      since: fromIso(row.facts_since as string)!,
+      error: loadsStored<{ error?: string }>(row, "facts_json", {}).error ?? null,
+    }));
   }
 
   /**
@@ -1563,7 +1754,9 @@ export class Insert {
           if (pyStrip(page)) digests.set(id, ids.textDigest(rules === null ? page : rules.mask(page)[0], sizes));
         }
         const listed = [...digests.keys()];
-        if (!force) single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, listed));
+        if (!force) {
+          single = await this.wholeVersions(listed);
+        }
       }
       const text = ids.normalizeSourceText(sources[sourceId]!);
       if (!pyStrip(text)) {
@@ -1585,7 +1778,8 @@ export class Insert {
       const [current, stored]: [string[], Props | null] =
         only?.id === version ? [[version], only] : await this.storedVersion(sourceId, version);
       const same = current.length === 1 && current[0] === version;
-      if (old === null && same && !force && unchanged(sourceId, stored)) {
+      const kept = old === null && same && !force && unchanged(sourceId, stored);
+      if (kept && (await this.isWhole(sourceId, stored === only))) {
         entry(sourceId, "unchanged", version);
         continue;
       }
@@ -1815,6 +2009,18 @@ export class Insert {
       placeholders,
     );
   }
+}
+
+/**
+ * Give every evidence record of an insert the value its entity has.
+ *
+ * @param byEntity (ReadonlyMap<string, T> | undefined): the values by entity id.
+ * @param records (number): how many evidence records each entity gets.
+ * @return (Map<string, T[]> | null): each entity's value once per record, or null without values.
+ */
+function perRecord<T>(byEntity: ReadonlyMap<string, T> | undefined, records: number): Map<string, T[]> | null {
+  if (byEntity === undefined) return null;
+  return new Map([...byEntity].map(([eid, value]) => [eid, new Array<T>(records).fill(value)]));
 }
 
 /**

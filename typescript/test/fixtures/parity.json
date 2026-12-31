@@ -15231,12 +15231,12 @@
         "name": "meta",
         "roles": [
          {
-          "concept": "String"
+          "concept": "Json"
          }
         ],
         "multiplicity": "ManyToOne",
         "verbalizes": [
-         "{Company} has meta {String}"
+         "{Company} has meta {Json}"
         ]
        },
        {
@@ -15280,6 +15280,14 @@
          "{Division} part of {Company}"
         ]
        }
+      ]
+     },
+     {
+      "name": "Json",
+      "type": "ValueType",
+      "description": "A SelfGraph json property value.",
+      "extends": [
+       "String"
       ]
      }
     ]

@@ -544,10 +544,10 @@ const copied = await migrate(new SQLiteStore("old.sqlite"), new Neo4jStore("bolt
 ```
 
 The [snapshot](exports.md#snapshot-backup-and-restore) route copies one
-namespace at a time and also works between any two stores. HydraDB, FalkorDB,
-Kuzu, and LadybugDB do not roll a failed batch back, so an import into one of
-them that fails leaves what it wrote, and HydraDB refuses a row larger than
-2 MiB minus 64 KiB:
+namespace at a time and also works between any two stores. An export from Neo4j or
+Memgraph needs `--allow-inconsistent`. HydraDB, FalkorDB, Kuzu, and LadybugDB do
+not roll a failed batch back, so an import into one of them that fails leaves what
+it wrote, and HydraDB refuses a row larger than 2 MiB minus 64 KiB:
 
 ```bash
 selfgraph --store sqlite --uri old.sqlite --namespace team export snapshot team.jsonl
@@ -851,7 +851,7 @@ before writing anything.
 | A supersede write cut off by a crash | Rolls back as one unit. | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
 | A `sources.retire` or `replace_source` cut off before restore | Rolls back as one unit. | Rolls back as one unit. | Retires the source's relations before restoring displaced `max_count` relations and marks old source versions replaced last, so retrying sees what this source already retired and finishes the restore. |
 | An `entities.merge`, `entities.retype`, or `maintenance.rename_type` cut off part way | Rolls back as one unit. | Rolls back as one unit. | Writes every relation, preference, and decision at its new id before it deletes the old one, and deletes the absorbed or retyped entity last, so a cut off call loses nothing. Run the same call again to finish it: a merge record or new entity that a cut off call already wrote is read as that call, not as a conflict. Until it finishes, a merge or retype that would move either of its entities elsewhere raises `ValidationError` with code [`unfinished_move`](errors.md#unfinished_move), which names the call to run again. |
-| Writers in one process | Serialized per subject node. | One write at a time per file, across every store object on it. | One write at a time per store object. Kuzu and LadybugDB share one queue across every store object on the same path, FalkorDB one lease per graph, and HydraDB one lease per database ([details](#writers-in-separate-processes-on-the-auto-commit-stores)). |
+| Writers in one process | Serialized per subject node. | One write at a time per file, across every store object on it. | One write at a time per store object. Kuzu and LadybugDB share one queue across every store object on the same path, FalkorDB one lease per graph, and HydraDB one lease per database ([details](#writers-in-separate-processes-on-the-auto-commit-stores)). A write inside a write on another store, as a hook may do, waits up to 5 seconds for that store and then raises `write_conflict`. |
 | Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | One write at a time per file. A write holds the file's write lock from its first read to its commit, so `max_count` and merges hold. A writer that waits too long for the lock raises [`write_conflict`](errors.md#write_conflict), as [SQLite](#sqlite) describes. | One writer at a time ([details](#writers-in-separate-processes-on-the-auto-commit-stores)). |
 
 Within one process, one concurrent `create` of an id wins and the rest raise
@@ -906,7 +906,7 @@ one missing. `match_nodes` returns nodes in `id` order and `match_edges` edges i
 a custom store works only through `SelfGraph(store)`. The rest are optional, and
 SelfGraph uses them when present:
 `nodes_exist`, `lock_nodes`, `lock_keys`, `upsert_new_nodes`, `upsert_typed_nodes`,
-`delete_edges_from`,
+`hold_writes`, `read_snapshot`, `delete_edges_from`,
 `iter_nodes`, `iter_edges`, `edge_versions`, `children_of`, `entities_matching`,
 `seed_candidates`, `read_plan`, `missing_name_indexes`, `check_node_writes`,
 `check_edge_writes`, `close`, and the flags `parallel_reads`,
@@ -1151,6 +1151,16 @@ It must preserve ordinary upsert behavior, including key and label repair.
 
 `upsert_typed_nodes(ns, label, by_type)` (`upsertTypedNodes`) takes the rows of
 several entity types in one call, for a store that keeps no second label.
+
+`hold_writes()` (`holdWrites`) lets a store that commits each statement on its own
+commit a whole write at once. It is called inside `transaction()`, before the first
+write. From then on the store keeps the writes, with deletions and updates in their
+order, and commits them together when the transaction ends, or drops them when it
+fails. A group that holds more than 64 MB is committed in parts as it goes, so if it
+fails later, the parts committed before stay. A raw Cypher statement still runs at
+once. Reads until then return the graph as it was before those writes. An edge
+written before its endpoints in the same group may be kept, where a group that holds
+nothing drops it. `KuzuStore` and `LadybugStore` implement it.
 
 Transaction writers may implement `lock_nodes` (`lockNodes`) to acquire locks in
 the supplied order, and `lock_and_get_node` (`lockAndGetNode`) to return properties

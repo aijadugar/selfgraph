@@ -586,6 +586,30 @@ class Schema(TopInputModel):
         fields, warnings = from_ossie(data)
         return SchemaImport(cast(Schema, as_input(cls, fields, "schema")), warnings)
 
+    def to_ogs(self) -> dict[str, Any]:
+        """Render this schema as an Ontology Graph Specification document (3.1.0); see _ogs.to_ogs for the mapping.
+
+        @return (dict[str, Any]): the OGS document.
+        """
+        from ._ogs import to_ogs
+
+        return to_ogs(self)
+
+    @classmethod
+    def from_ogs(cls, data: Mapping[str, Any]) -> "SchemaImport":
+        """Build a schema from an Ontology Graph Specification document (1.x, 2.x, or 3.x), the inverse of to_ogs.
+
+        Nodes become entity types named by their identifying label, and relationships of one type become one
+        relation type. A count is kept only when it is no stricter than the document.
+
+        @param data (Mapping[str, Any]): the parsed OGS document.
+        @return (SchemaImport): the schema, and a warning for each thing it could not keep.
+        """
+        from ._ogs import from_ogs
+
+        fields, warnings = from_ogs(data)
+        return SchemaImport(cast(Schema, as_input(cls, fields, "schema")), warnings)
+
 
 class SchemaImport(NamedTuple):
     schema: Schema

@@ -17,13 +17,13 @@ const TYPE = /^\\?[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::|\\)[A-Za-z_$][A-Za-z0-9_$]
 const WRAPPERS = new RegExp(
   `^(?:typing\\.)?(?:Optional|Final|ClassVar|Box|Rc|Arc|RefCell|Option|Promise)${WS}*[[<]([\\s\\S]*)[\\]>]$`,
 );
-const ELEMS = new RegExp(
+export const ELEMS = new RegExp(
   "^(?:typing\\.)?(?:list|List|Sequence|Iterable|Iterator|set|Set|frozenset|Array|ReadonlyArray|Vec|" +
     `ArrayList|IEnumerable|IList|MutableList|Collection)${WS}*[[<]([\\s\\S]*)[\\]>]$`,
 );
 const SPACES = new RegExp(`${WS}+`, "g");
 const TRAILING = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
-const NULLS = new Set(["None", "null", "undefined", "nil"]);
+export const NULLS = new Set(["None", "null", "undefined", "nil"]);
 const SLOT = /^\{\w+\}$/;
 const GO_ALIAS = /^(?:type\s+)?[^\s=[]+\s*(?:\[[^\]]*\]\s*)?=/;
 const NEW = new RegExp(`^new${WS}`);
@@ -37,7 +37,7 @@ const CALLABLE = new RegExp(
 );
 const REFERENCE = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$.]*)${WS}*(?:<([\\s\\S]*)>)?$`);
 const NEW_TYPE = new RegExp(`^(?:abstract${WS}+)?new${WS}+`);
-const ARROW = "\x01\x02";
+export const ARROW = "\x01\x02";
 const LIFETIME = new RegExp(`^'\\w+${WS}+`);
 const LEAD_PATH = new RegExp(`^\\w+${WS}*::`);
 const UNBOUNDED = 1 << 30;
@@ -72,7 +72,7 @@ type Entry = ["sym", Sym] | ["import", Binding] | ["var", Binding] | ["using", B
  * @param sep (string): the separator.
  * @return (string[]): the stripped parts.
  */
-function splitTop(text: string, sep: string): string[] {
+export function splitTop(text: string, sep: string): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
@@ -149,7 +149,7 @@ export function cleanType(text: string): string {
  * @param start (number): the index of the opening bracket.
  * @return (number): the index of the closing bracket, or -1.
  */
-function closeOf(text: string, start: number): number {
+export function closeOf(text: string, start: number): number {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
     depth += "[<({".includes(text[i]!) ? 1 : "]>)}".includes(text[i]!) ? -1 : 0;
@@ -470,7 +470,7 @@ export class File {
       (a, b) => a.decl.span.start - b.decl.span.start || b.decl.span.end - a.decl.span.end,
     );
     this.starts = this.order.map((s) => s.decl.span.start);
-    this.arities = new Map(model.calls.map((c) => [`${c.span.start}\0${c.callee}`, c.args]));
+    this.arities = new Map(model.calls.map((c) => [`${c.span.start}\0${c.plain || c.callee}`, c.args]));
     const whole = cpLen(source.text.replace(TRAILING, ""));
     const spans = new Map<string, [number, number]>([["0", [0, cpLen(source.text) + 1]]]);
     for (const [a, b] of model.scopes) if (a > 0 || b < whole) spans.set(`${a}:${b}`, [a, b]);
@@ -2519,6 +2519,29 @@ export class Resolver {
   }
 
   /**
+   * Resolve a member of a receiver that a type assertion gives a type, such as (value as Box).render.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where the call is.
+   * @param callee (string): the asserted type, the members after it, and the callee without wrappers, each after "|".
+   * @param depth (number): the type-flow depth so far.
+   * @param args (number): the argument count of the call, -1 when it is not known.
+   * @return ([Sym, string] | null): the member of the asserted type, or when that type is not in the roots, what the
+   *   callee without wrappers reaches.
+   */
+  asserted(f: File, offset: number, callee: string, depth: number, args: number): [Sym, string] | null {
+    const [, named, members, ...rest] = callee.split("|");
+    const plain = rest.join("|");
+    let receiver = this.evaluate(f, offset, named!, depth + 1);
+    if (receiver === null) return plain ? this.resolveCall(f, offset, plain, depth + 1, args) : null;
+    const segs = this.segments(f, members!);
+    for (const seg of segs.slice(0, -1)) {
+      receiver = receiver !== null && receiver[0] === "obj" ? this.field(receiver[1], seg, depth + 1) : null;
+    }
+    return segs.length ? this.final(f, receiver, segs[segs.length - 1]!, "member", args) : null;
+  }
+
+  /**
    * Find the extension function a call on a value reaches: the one the file sees under the name whose receiver type is
    * the value's class or one of its bases, or names the value's declared type outside the roots, or when nothing is
    * known of the value's type and no type declares a member of the name, the only one.
@@ -2650,6 +2673,7 @@ export class Resolver {
       this.deep = true;
       return null;
     }
+    if (callee.startsWith("|")) return this.asserted(f, offset, callee, depth, args);
     if (callee.includes(")")) return this.chain(f, offset, callee, depth, args);
     const mark = f.r.absolute;
     if (mark && callee.startsWith(mark)) {
@@ -2919,7 +2943,8 @@ export class Resolver {
       }
       out.push(...(heritage.get(f.sid) ?? []));
       for (const call of model.calls) {
-        const segs = mappings.size ? this.segments(f, call.callee) : [];
+        const callee = call.plain || call.callee;
+        const segs = mappings.size ? this.segments(f, callee) : [];
         if (segs.length >= 2 && call.caller !== null && FUNC_KINDS.has(model.declarations[call.caller]!.kind)) {
           const manager = segs.length >= 3 && ["objects", "query"].includes(segs.at(-2)!) ? segs.at(-2)! : "";
           const receiver = this.receiver(f, call.span.start, manager ? segs.slice(0, -2) : segs.slice(0, -1), 0);
@@ -2968,8 +2993,8 @@ export class Resolver {
               });
           }
         }
-        let found = this.resolveCall(f, call.span.start, call.callee, 0, call.args);
-        if (found === null && NEW.test(call.excerpt)) found = this.type(f, call.span.start, call.callee);
+        let found = this.resolveCall(f, call.span.start, callee, 0, call.args);
+        if (found === null && NEW.test(call.excerpt)) found = this.type(f, call.span.start, callee);
         if (found === null || found[0].kind === "namespace" || (found[0].kind === "type" && f.r.traits)) continue;
         const [target, how] = found;
         out.push({

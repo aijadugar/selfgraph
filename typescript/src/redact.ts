@@ -9,7 +9,15 @@ export type Redact = boolean | readonly string[];
 const NAME = String.raw`\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])["']?[ \t]*`;
 const QUOTED = String.raw`"[^"\r\n]+"|'[^'\r\n]+'`;
 const VALUE = String.raw`[^ \t\r\n"'${"`"},;&()]`;
-export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
+type Row = readonly [string, string, string];
+const JWT: Row = ["", String.raw`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"];
+const EQUALS: Row = [
+  `${NAME}=[ \\t]*`,
+  `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
+  "[redacted]",
+];
+const COLON: Row = [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"];
+export const PATTERNS: ReadonlyArray<Row> = [
   ["", String.raw`<private>[\s\S]*?(?:</private>|(?![\s\S]))`, "[private]"],
   [
     "",
@@ -33,7 +41,7 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`\bhf_[A-Za-z0-9]{30,}`, "[redacted]"],
   ["", String.raw`\bnpm_[A-Za-z0-9]{36,}`, "[redacted]"],
   ["", String.raw`\bpypi-[A-Za-z0-9_-]{50,}`, "[redacted]"],
-  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
+  JWT,
   ["", String.raw`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`, "[redacted]"],
   ["", String.raw`\bya29\.[A-Za-z0-9_-]{20,}`, "[redacted]"],
   ["", String.raw`\bdo[opr]_v1_[a-f0-9]{64}`, "[redacted]"],
@@ -68,18 +76,14 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
     "[redacted]",
   ],
   ["[?&;]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
-  [
-    `${NAME}=[ \\t]*`,
-    `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
-    "[redacted]",
-  ],
-  [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"],
+  EQUALS,
+  COLON,
 ];
 
 /**
  * Join each run of prefix patterns under one word boundary, so a scan tests the boundary once per position.
  *
- * @return (Array<readonly [string, string, string]>): the shared patterns to compile, in the same order of preference.
+ * @return (Array<readonly [string, string, string]>): the shared patterns to compile in one scan, in the same order of preference.
  */
 function branches(): Array<readonly [string, string, string]> {
   const out: Array<readonly [string, string, string]> = [];
@@ -89,6 +93,7 @@ function branches(): Array<readonly [string, string, string]> {
     run = [];
   };
   for (const row of PATTERNS) {
+    if (row === JWT || row === EQUALS || row === COLON) continue;
     if (!row[0] && row[1].startsWith(String.raw`\b`)) {
       run.push(row[1].slice(2));
     } else {
@@ -101,6 +106,22 @@ function branches(): Array<readonly [string, string, string]> {
 }
 
 const BRANCHES = branches();
+const RUNS = (
+  [
+    [JWT, String.raw`\beyJ`, "[A-Za-z0-9_-]*"],
+    [EQUALS, EQUALS[0], `(?![=>\\[])${VALUE}*`],
+    [COLON, COLON[0], `${VALUE}*`],
+  ] as const
+).map(([[before, secret], start, run]) => ({
+  start: new RegExp(start, "iy"),
+  run: new RegExp(run, "iy"),
+  rule: new RegExp(`(${before})(${secret})`, "iy"),
+}));
+const STARTS = [String.raw`\beyJ`, EQUALS[0], COLON[0]].join("|");
+const SHARED = new RegExp(
+  `${BRANCHES.map(([before, secret]) => `(${before})(${secret})`).join("|")}|(?=${STARTS})`,
+  "gi",
+);
 
 /**
  * Find the first non-empty match of a pattern at or after a position.
@@ -121,11 +142,53 @@ function nextMatch(pattern: RegExp, text: string, from: number): RegExpExecArray
 }
 
 /**
+ * Match a sticky pattern at one position.
+ *
+ * @param pattern (RegExp): the compiled pattern, with the y flag.
+ * @param text (string): the text.
+ * @param at (number): the position.
+ * @return (RegExpExecArray | null): the match, or null when there is none there.
+ */
+function matchAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+/**
+ * Find the first match of the shared patterns at or after a position, reading each run of characters once.
+ *
+ * The scan stops where a run rule may start, and only then reads that run. So no match is found and then dropped for
+ * an earlier one. A rule that fails in a run also fails at every later start in it, so those starts are skipped.
+ *
+ * @param text (string): the text.
+ * @param failed (number[]): for each run rule, the end of the last run it failed in, updated in place.
+ * @param from (number): the position to search from.
+ * @return ([number, RegExpExecArray] | null): 0 for a joined pattern or the place of a run rule from 1, and the match.
+ */
+function nextShared(text: string, failed: number[], from: number): [number, RegExpExecArray] | null {
+  for (let pos = from; ; ) {
+    SHARED.lastIndex = pos;
+    const found = SHARED.exec(text);
+    if (!found) return null;
+    if (found[0]) return [0, found];
+    for (const [index, { start, run, rule }] of RUNS.entries()) {
+      const begin = matchAt(start, text, found.index);
+      if (!begin || found.index + begin[0].length < failed[index]!) continue;
+      const match = matchAt(rule, text, found.index);
+      if (match) return [index + 1, match];
+      const ruledOut = matchAt(run, text, found.index + begin[0].length);
+      if (ruledOut) failed[index] = ruledOut.index + ruledOut[0].length;
+    }
+    pos = found.index + 1;
+  }
+}
+
+/**
  * Build the mask for one match and count it as a secret or a private block.
  *
  * @param text (string): the text the match is in.
  * @param match (RegExpExecArray): the match.
- * @param index (number): 0 for the shared patterns, or the extra pattern's place after them.
+ * @param index (number): 0 for the joined patterns, then the place of a run rule or an extra pattern.
  * @param counts (number[]): the secrets and private blocks masked so far, updated in place.
  * @return (string): the text that replaces the match.
  */
@@ -139,7 +202,8 @@ function replacement(text: string, match: RegExpExecArray, index: number, counts
     }
   }
   counts[0]! += 1;
-  return "[redacted]";
+  const kept = index > 0 && index <= RUNS.length ? match[1]!.length : 0;
+  return `${text.slice(match.index, match.index + kept)}[redacted]`;
 }
 
 const TAG = /<\/?private>/gi;
@@ -246,16 +310,15 @@ function withoutMentions(text: string): string {
 }
 
 export class Redactor {
-  private readonly patterns: RegExp[];
+  private readonly extra: RegExp[];
 
   /**
-   * Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
+   * Compile each extra pattern on its own, so its groups stay local.
    *
    * @param extra (readonly string[]): extra regular expressions whose matches are masked as secrets.
    */
   constructor(extra: readonly string[] = []) {
-    const shared = new RegExp(BRANCHES.map(([before, secret]) => `(${before})(${secret})`).join("|"), "gi");
-    this.patterns = [shared, ...extra.map((p) => new RegExp(`(?:${p})`, "gi"))];
+    this.extra = extra.map((p) => new RegExp(`(?:${p})`, "gi"));
   }
 
   /**
@@ -265,23 +328,25 @@ export class Redactor {
    * @return (Generator<[number, RegExpExecArray]>): the place of the pattern and the match, in text order.
    */
   private *matches(text: string): Generator<[number, RegExpExecArray]> {
-    const texts = this.patterns.map((_, i) => (i ? text : withoutMentions(text)));
-    const found = this.patterns.map((pattern, i) => nextMatch(pattern, texts[i]!, 0));
+    const given = withoutMentions(text);
+    const failed = RUNS.map(() => 0);
+    let shared = nextShared(given, failed, 0);
+    const extra = this.extra.map((pattern) => nextMatch(pattern, text, 0));
     let pos = 0;
     for (;;) {
-      let best = -1;
-      for (const [index, pattern] of this.patterns.entries()) {
-        let match = found[index] ?? null;
+      if (shared && shared[1].index < pos) shared = nextShared(given, failed, pos);
+      let best = shared;
+      for (const [index, pattern] of this.extra.entries()) {
+        let match = extra[index] ?? null;
         if (match && match.index < pos) {
-          match = nextMatch(pattern, texts[index]!, pos);
-          found[index] = match;
+          match = nextMatch(pattern, text, pos);
+          extra[index] = match;
         }
-        if (match && (best < 0 || match.index < found[best]!.index)) best = index;
+        if (match && (!best || match.index < best[1].index)) best = [RUNS.length + 1 + index, match];
       }
-      if (best < 0) return;
-      const match = found[best]!;
-      yield [best, match];
-      pos = match.index + match[0].length;
+      if (!best) return;
+      yield best;
+      pos = best[1].index + best[1][0].length;
     }
   }
 

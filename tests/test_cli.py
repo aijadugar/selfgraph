@@ -46,6 +46,30 @@ def test_namespaces_prints_the_store_namespaces_and_the_active_one(capsys):
     assert {"namespace": g.namespace, "entities": 2, "relations": 1, **counts, "passages": 0} in out["namespaces"]
 
 
+def test_context_only_lists_passage_sources_on_stderr(capsys, tmp_path):
+    store = ["--store", "sqlite", "--uri", str(tmp_path / "notes.sqlite")]
+    files = {
+        "billing.md": "The billing service moved to Postgres in May.",
+        "infra.md": "The billing service runs on Kubernetes in June.",
+    }
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    for name, text in files.items():
+        (notes / name).write_text(text, encoding="utf-8")
+    assert main([*store, "sync", str(notes)]) == 0
+    capsys.readouterr()
+    query = [*store, "retrieve", "billing service", "--context-only"]
+    assert main(query) == 0
+    out, err = capsys.readouterr()
+    lines = out.splitlines()
+    assert len(lines) == len(files)
+    for name, text in files.items():
+        number = lines.index(f"SOURCE | {text}") + 1
+        assert f"  #{number} 'notes/{name}'\n" in err
+    assert main(["--quiet", *query]) == 0
+    assert capsys.readouterr() == (out, "")
+
+
 def test_retrieve_note_names_the_namespace_and_the_store(capsys, tmp_path):
     path = str(tmp_path / "empty.sqlite")
     assert main(["--store", "sqlite", "--uri", path, "--namespace", "notes", "retrieve", "acme", "--context-only"]) == 0
@@ -1591,6 +1615,13 @@ def test_every_help_page_says_what_the_command_and_each_argument_is():
     assert "examples:" in shown["selfgraph"] and "examples:" in shown["selfgraph retrieve"]
     assert "else the one stored in the namespace" in shown["selfgraph schema"]
     assert "(default prompt)" in shown["selfgraph retrieve"] and "(default graph.html)" in shown["selfgraph view"]
+
+
+def test_sync_help_shows_how_to_turn_extraction_off():
+    assert (
+        "sync notes --extraction off\n\n"
+        "--extraction off, or SELFGRAPH_EXTRACTION=off, stores the text and extracts\nnothing"
+    ) in _subcommands(build_parser()).choices["sync"].epilog
 
 
 def test_cli_errors_name_the_command_typed_and_suggest_a_command(capsys, tmp_path):

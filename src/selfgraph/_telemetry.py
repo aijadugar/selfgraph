@@ -73,6 +73,7 @@ OPERATIONS = frozenset(
         "find_path",
         "import_snapshot",
         "insert.extract",
+        "insert.waiting",
         "insert.facts",
         "insert.sync",
         "insert.text",

@@ -373,6 +373,8 @@ type src/index.ts Evidence
   .alignment: "exact" | "normalized" | null
 type src/index.ts EvidenceRecord extends Evidence
   .is_current: boolean
+type src/index.ts ExportSnapshotOptions
+  .allow_inconsistent?: boolean | undefined
 type src/index.ts Extractor
   .extract: (document: ParsedDocument) => Promise<Extraction>
   .tier?: string | undefined
@@ -445,6 +447,7 @@ type src/index.ts GraphPrimitives
   .upsertNewNodes?: ((ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions | undefined) => Promise<void>) | undefined
   .upsertTypedNodes?: ((ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>) => Promise<void>) | undefined
   .holdWrites?: (() => void) | undefined
+  .readSnapshot?: (<T>(fn: (reader: GraphPrimitives) => Promise<T>) => Promise<T>) | undefined
   .removeNodeLabel: (ns: string, label: string, id: string, dropLabel: string) => Promise<void>
   .matchNodes: (ns: string, label: string, options?: MatchNodesOptions | undefined) => Promise<Props[]>
   .countNodesInNs: (ns: string, label: string) => Promise<number>
@@ -600,7 +603,7 @@ type src/index.ts InsertTextOptions
   .chunking?: Chunking | undefined
   .chunk_size?: number | null | undefined
   .chunk_overlap?: number | null | undefined
-  .facts?: FactsInput | null | undefined
+  .facts?: FactsInput | "later" | null | undefined
   .redact?: Redact | null | undefined
   .force?: boolean | undefined
   .restate?: boolean | undefined
@@ -1268,6 +1271,12 @@ type src/index.ts UnusedResult
   .truncated: boolean
 type src/index.ts UpsertNodeOptions
   .extra_label?: string | null | undefined
+type src/index.ts WaitingSource
+  .source_id: string
+  .source_version: string
+  .state: "failed" | "waiting"
+  .since: Date
+  .error: string | null
 type src/mcp.ts HttpOptions extends MaintenanceOptions
   .host?: string | undefined
   .port?: string | number | undefined
@@ -1301,8 +1310,11 @@ type unexported AutoCommit
   .isolatesProcesses: boolean
   .lockNode: (ns: string, label: string, id: string) => Promise<void>
   .holdWriters: <T>(fn: () => Promise<T>) => Promise<T>
+  .requireLease: () => void
+  .readSnapshot: <T>(this: GraphPrimitives, fn: (reader: GraphPrimitives) => Promise<T>) => Promise<T>
   .transaction: <T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>) => Promise<T>
   .writeQueueKey: () => object
+  .writeScope: () => unknown
 type unexported BoltDriverConfig extends Omit<Config, "connectionTimeout" | "connectionAcquisitionTimeout">
   .connectionTimeout?: number | undefined
   .connectionAcquisitionTimeout?: number | undefined
@@ -1386,6 +1398,7 @@ type unexported PassageRow
 type unexported PropertyVersion
   .properties: JsonObject
   .until: string
+  .by_hand?: string[] | undefined
 type unexported Provenance
   .source_id: string | null
   .parsed_text: string | null
@@ -1402,6 +1415,8 @@ type unexported Provenance
   .held_facts?: HeldFact[] | undefined
   .sizes?: [number, number] | null | undefined
   .progress?: ((done: number, total: number) => unknown) | null | undefined
+  .stopped?: boolean | undefined
+  .waits?: boolean | undefined
 type unexported RelationCap
   .canonical: string
   .types: readonly string[]

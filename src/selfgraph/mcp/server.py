@@ -570,15 +570,18 @@ async def _graph_handle() -> SelfGraph:
     return graph
 
 
-async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph") -> dict[str, Any] | None:
+async def get_schema(format: Literal["selfgraph", "neo4j", "ossie", "ogs"] = "selfgraph") -> dict[str, Any] | None:
     """Return the schema inserts are checked against (entity and relation types), or null when none is set.
     format "neo4j" renders it as a Neo4j graph schema (node_types, relationship_types, patterns, constraints);
-    "ossie" as an Apache Ossie ontology (concepts and relationships)."""
+    "ossie" as an Apache Ossie ontology (concepts and relationships);
+    "ogs" as an Ontology Graph Specification document (nodes and relationships)."""
     g = await _graph_handle()
     if format == "neo4j" and g.schema is not None:
         return g.schema.to_neo4j_ontology()
     if format == "ossie" and g.schema is not None:
         return g.schema.to_ossie()
+    if format == "ogs" and g.schema is not None:
+        return g.schema.to_ogs()
     return to_jsonable(g.schema)
 
 

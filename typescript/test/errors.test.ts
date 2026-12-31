@@ -15,6 +15,7 @@ import {
   escapeControls,
   graphUnavailable,
   HINTS,
+  inconsistentSnapshot,
   internalError,
   readOnlyStore,
   SelfGraphError,
@@ -638,6 +639,7 @@ describe("error codes", () => {
       wrong_engine: () => mapError(hydradb, "", "unsupported protocol version"),
       read_only_store: () => raise(readOnlyStore("upsertNode")),
       unsupported_read: () => raise(unsupportedRead("count every row")),
+      inconsistent_snapshot: () => raise(inconsistentSnapshot("Neo4jStore")),
       graph_unavailable: () => raise(graphUnavailable("work", "cannot be read by this login")),
       write_too_large: () => hydradb.upsertNode("n", "Entity", "x", { id: "x", blob: "x".repeat(3_000_000) }),
       write_conflict: () => mapError(hydradb, "", "transaction conflict"),
@@ -998,14 +1000,18 @@ it("stops a FalkorDB write once its lease is not renewed", async () => {
       lease: new Lazy(async () => ({ sendCommand })),
     });
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const wait = async () => {
+      for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(3_000);
+    };
     try {
       const write = store.transaction(async (tx) => {
         await tx.runCypher("CREATE (:First)");
-        for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(3_000);
+        await wait();
         await tx.runCypher("CREATE (:Late)");
       });
       if (renewal === 1) {
         await write;
+        await store.readSnapshot(wait);
         expect(sent).toEqual(["CREATE (:First)", "CREATE (:Late)"]);
         continue;
       }
@@ -1013,6 +1019,7 @@ it("stops a FalkorDB write once its lease is not renewed", async () => {
         code: "write_conflict",
         message: "lost the write lease on FalkorDB graph selfgraph, so another writer may hold it; retry the write",
       });
+      await expect(store.readSnapshot(wait)).rejects.toMatchObject({ code: "write_conflict" });
     } finally {
       vi.useRealTimers();
     }

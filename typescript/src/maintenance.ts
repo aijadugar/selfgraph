@@ -1095,7 +1095,7 @@ async function retype(
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, links);
   await moveTraces(runner, ns, tids, swap, rids);
   await moveEvidence(runner, ns, new Map([...pids, ...dids]));
-  await ops.renameStatedRefs(runner, ns, pids.values(), moved);
+  await ops.renameStatedRefs(runner, ns, [...pids.values(), ...dids.values()], moved);
   const merges = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", eids);
   await runner.upsertNodes(
     ns,

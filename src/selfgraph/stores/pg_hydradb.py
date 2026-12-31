@@ -833,6 +833,15 @@ class PgHydraDBStore:
         raise unsupported_read("run Cypher")
 
     @asynccontextmanager
+    async def read_snapshot(self):
+        """Refuse a snapshot export, which lists every row.
+
+        @return (AsyncIterator[PgHydraDBStore]): never yields; raises StoreError with code unsupported_read.
+        """
+        raise unsupported_read("export a snapshot")
+        yield self
+
+    @asynccontextmanager
     async def transaction(self):
         """Refuse a write transaction, since the tables belong to the application.
 

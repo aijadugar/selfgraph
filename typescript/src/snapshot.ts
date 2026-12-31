@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { StoreError, ValidationError } from "./errors.js";
+import { inconsistentSnapshot, StoreError, ValidationError } from "./errors.js";
 import { evidenceId } from "./ids.js";
 import { loadsStored } from "./internal/json.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
@@ -176,6 +176,24 @@ export interface SnapshotImport {
 function local(props: Props): Props {
   const { ns: _ns, ...rest } = props;
   return rest;
+}
+
+/**
+ * Read a namespace's snapshot rows from one committed state of the store.
+ *
+ * @param store (GraphPrimitives): the store.
+ * @param ns (string): the namespace.
+ * @param allowInconsistent (boolean): read without holding or isolating writers, on any store.
+ * @return (SnapshotRow[]): the header row, node and edge rows, then the end row; throws StoreError with code inconsistent_snapshot before reading when the store cannot give one state and allowInconsistent is off.
+ */
+export async function exportRows(
+  store: GraphPrimitives,
+  ns: string,
+  allowInconsistent: boolean,
+): Promise<SnapshotRow[]> {
+  if (allowInconsistent) return snapshotRows(store, ns);
+  if (!store.readSnapshot || store.isolatesProcesses === false) throw inconsistentSnapshot(store.constructor.name);
+  return store.readSnapshot((reader) => snapshotRows(reader, ns));
 }
 
 /**

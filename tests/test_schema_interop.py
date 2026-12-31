@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -397,6 +398,25 @@ def test_ossie_import_is_the_inverse_of_the_export(name):
     assert Schema.from_ossie(schema.to_ossie()) == (schema, [])
 
 
+def test_ossie_round_trip_keeps_json_next_to_an_entity_type_called_json():
+    schema = Schema.model_validate(OSSIE["json_names"])
+    assert Schema.from_ossie(schema.to_ossie()) == (schema, [])
+
+
+def test_ossie_import_finds_the_exported_json_type_by_its_contents_not_its_name():
+    schema, warnings = Schema.from_ossie(OSSIE["two_json_types"])
+    assert [prop.type for prop in schema.entities[0].properties] == ["integer", "json"]
+    assert warnings == ["value type Json: read as integer"]
+
+
+def test_editing_an_exported_json_type_leaves_later_exports_and_imports_alone():
+    schema = Schema.model_validate(OSSIE["json_names"])
+    edited, saved = schema.to_ossie(), json.dumps(schema.to_ossie())
+    edited["concepts"][-1]["extends"][0] = "Integer"
+    assert json.dumps(schema.to_ossie()) == saved
+    assert Schema.from_ossie(json.loads(saved)) == (schema, [])
+
+
 def test_ossie_import_drops_a_joined_max_count_stricter_than_the_document():
     schema, warnings = Schema.from_ossie(OSSIE["joins"])
     assert schema.relations == Schema.model_validate({"relations": OSSIE["joined"]["relations"]}).relations
@@ -441,3 +461,314 @@ def test_cli_and_mcp_convert_schemas(capsys, tmp_path):
     with mcp_session("si", schema=ours) as srv:
         assert run(srv.get_schema(format="neo4j")) == CANONICAL
         assert run(srv.get_schema())["entities"][0]["name"] == "Person"
+
+
+OGS = json.loads((Path(__file__).parent / "fixtures" / "ogs.json").read_text())
+OGS_URL = "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json"
+
+
+def _ogs(**fields):
+    return {"schema": OGS_URL, "version": "1", "id": "selfgraph", "nodes": {}, "relationships": {}, **fields}
+
+
+def test_ogs_round_trip_is_the_inverse_of_the_export():
+    schema = Schema.model_validate(OGS["round_trip"])
+    assert Schema.from_ogs(schema.to_ogs()) == (schema, [])
+
+
+def test_ogs_import_reads_a_foreign_document_and_lists_what_it_drops():
+    imported, warnings = Schema.from_ogs(OGS["document"])
+    assert imported == Schema.model_validate(OGS["schema"])
+    assert warnings == OGS["warnings"]
+
+
+@pytest.mark.parametrize("case", OGS["cases"], ids=lambda case: case["name"])
+def test_ogs_import_reads_what_the_document_says(case):
+    imported, warnings = Schema.from_ogs(case["document"])
+    assert imported == Schema.model_validate(case["schema"])
+    assert warnings == case["warnings"]
+
+
+def test_ogs_export_writes_every_ancestor_and_each_pair_of_types():
+    schema = Schema.model_validate(
+        {
+            "entities": [{"name": "A"}, {"name": "B", "parent": "A"}, {"name": "C", "parent": "B"}],
+            "relations": [{"type": "works at", "from": {"types": ["A"], "max_count": 1}, "to": {"types": ["B", "C"]}}],
+        }
+    )
+    document = schema.to_ogs()
+    assert document["version"] == "1"
+    assert document["nodes"]["C"] == {"labels": {"identifier": "C", "implied": ["B", "A"]}}
+    assert document["relationships"] == {
+        "WORKS_AT__A__B": {"type": "WORKS_AT", "from": {"node": "A"}, "to": {"node": "B"}},
+        "WORKS_AT__A__C": {"type": "WORKS_AT", "from": {"node": "A"}, "to": {"node": "C"}},
+    }
+
+
+def test_ogs_import_joins_relationships_of_one_type():
+    joined, warnings = Schema.from_ogs(OGS["joins"])
+    assert joined.relations == Schema.model_validate({"relations": OGS["joined"]["relations"]}).relations
+    assert warnings == OGS["joined"]["warnings"]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        OGS["v1"],
+        {**OGS["v1"], "schema": "https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json"},
+        {**OGS["v1"], "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json"},
+    ],
+)
+def test_ogs_import_reads_versions_1_2_and_3(document):
+    imported, warnings = Schema.from_ogs(document)
+    expected = (
+        OGS["v1_schema"]
+        if "/1." in document["schema"] or document["schema"].endswith("/1")
+        else {
+            **OGS["v1_schema"],
+            "entities": [{"name": "Person", "properties": [{"name": "n"}]}],
+        }
+    )
+    assert imported == Schema.model_validate(expected)
+    assert "document: left out id" in warnings
+
+
+def test_ogs_export_logs_each_field_it_leaves_out(caplog):
+    schema = Schema.model_validate(
+        {
+            "entities": [
+                {
+                    "name": "Person",
+                    "synonyms": ["human"],
+                    "definitions": [{"name": "Person", "expression": "a human"}],
+                    "mappings": [{"source": "https://example.test/person"}, {"table": "people"}],
+                    "certified": True,
+                    "closed": True,
+                    "properties": [{"name": "age", "type": "integer", "minimum": 0, "maximum": 120}],
+                }
+            ]
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        schema.to_ogs()
+    text = " ".join(record.getMessage() for record in caplog.records)
+    for name in ("synonyms", "definitions", "mappings", "certified flag", "closed flag", "age minimum", "age maximum"):
+        assert name in text
+
+
+def test_ogs_export_logs_a_name_or_description_over_the_limit(caplog):
+    schema = Schema.model_validate({"name": "n" * 257, "entities": [{"name": "Person", "description": "d" * 8193}]})
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        schema.to_ogs()
+    text = " ".join(record.getMessage() for record in caplog.records)
+    assert "name is longer than 256 characters" in text
+    assert "Person description is longer than 8192 characters" in text
+
+
+def test_ogs_export_logs_a_pattern_left_out_when_one_of_is_set(caplog):
+    schema = Schema.model_validate(
+        {"entities": [{"name": "Person", "properties": [{"name": "code", "enum": ["AB"], "pattern": "[A-Z]{2}"}]}]}
+    )
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        document = schema.to_ogs()
+    assert "pattern" not in document["nodes"]["Person"]["properties"]["code"]
+    assert any("code pattern" in record.getMessage() for record in caplog.records)
+
+
+def test_ogs_import_reads_keys_and_types_with_prototype_names():
+    schema, warnings = Schema.from_ogs(
+        _ogs(nodes={"p": {"label": "Person", "properties": {"constructor": {"type": "constructor"}}}})
+    )
+    assert schema.entities[0].properties[0].name == "constructor"
+    assert schema.entities[0].properties[0].type == "json"
+    assert any("type constructor is read as json" in warning for warning in warnings)
+
+
+def test_ogs_import_drops_counts_on_an_optional_label():
+    schema, warnings = Schema.from_ogs(
+        _ogs(
+            nodes={"p": {"labels": {"identifier": "Person", "optional": ["Vip"]}}},
+            relationships={"r": {"type": "HAS", "from": {"label": "Vip", "min_count": 1}, "to": {}}},
+        )
+    )
+    assert schema.relations[0].from_.types == ["Person"]
+    assert schema.relations[0].from_.min_count is None
+    assert "relationships.r.from: left out min_count, as some nodes may not have label Vip" in warnings
+
+
+@pytest.mark.parametrize(
+    ("pattern", "whole"),
+    [("abc", ".*abc.*"), ("^abc", "abc.*"), ("abc$", ".*abc"), ("^abc$", "abc"), (r"abc\$", r".*abc\$.*")],
+)
+def test_ogs_import_reads_a_pattern_as_a_search(pattern, whole):
+    schema, warnings = Schema.from_ogs(
+        _ogs(nodes={"p": {"label": "Person", "properties": {"code": {"type": "STRING", "pattern": pattern}}}})
+    )
+    assert schema.entities[0].properties[0].pattern == whole
+    assert not any("pattern" in warning for warning in warnings)
+
+
+def test_ogs_import_accepts_every_document_the_export_writes():
+    schema = Schema.model_validate(
+        {"version": "  ", "entities": [{"name": "P", "properties": [{"name": "e", "enum": [""]}]}]}
+    )
+    imported, warnings = Schema.from_ogs(schema.to_ogs())
+    assert imported.version == "  "
+    assert imported.entities[0].properties[0].enum == [""]
+    assert warnings == []
+
+
+def test_ogs_import_keeps_the_first_alias_and_warns_about_the_other():
+    schema, warnings = Schema.from_ogs(
+        _ogs(
+            nodes={"a": {"label": "A", "aliases": ["Bee"]}, "b": {"label": "B", "aliases": ["Bee"]}},
+            relationships={
+                "r1": {"type": "R1", "from": {}, "to": {}, "aliases": ["Same"]},
+                "r2": {"type": "R2", "from": {}, "to": {}, "aliases": ["Same"]},
+            },
+        )
+    )
+    assert schema.entities[0].aliases == ["Bee"] and schema.entities[1].aliases == []
+    assert schema.relations[0].aliases == ["Same"] and schema.relations[1].aliases == []
+    assert "nodes.b: left out alias Bee, as A already has it" in warnings
+    assert "relationships.r2: left out alias Same, as R1 already has it" in warnings
+
+
+def test_ogs_export_keeps_a_property_named_dunder_proto():
+    schema = Schema.model_validate({"entities": [{"name": "P", "properties": [{"name": "__proto__"}]}]})
+    document = json.loads(json.dumps(schema.to_ogs()))
+    assert "__proto__" in document["nodes"]["P"]["properties"]
+    imported, warnings = Schema.from_ogs(document)
+    assert imported.entities[0].properties[0].name == "__proto__"
+    assert warnings == []
+
+
+def test_ogs_import_joins_sure_and_optional_matches_of_one_label():
+    schema, warnings = Schema.from_ogs(
+        _ogs(
+            nodes={
+                "p": {"labels": {"identifier": "Person"}},
+                "e": {"labels": {"identifier": "Employee", "optional": ["Person"]}},
+            },
+            relationships={"r": {"type": "HAS", "from": {"label": "Person", "min_count": 1}, "to": {}}},
+        )
+    )
+    assert schema.relations[0].from_.types == ["Person", "Employee"]
+    assert schema.relations[0].from_.min_count is None
+    assert "relationships.r.from: left out min_count, as some nodes may not have label Person" in warnings
+    by_node, node_warnings = Schema.from_ogs(
+        _ogs(
+            nodes={
+                "p": {"labels": {"identifier": "Person"}},
+                "e": {"labels": {"identifier": "Employee", "optional": ["Person"]}},
+            },
+            relationships={"r": {"type": "HAS", "from": {"node": "p", "min_count": 1}, "to": {}}},
+        )
+    )
+    assert by_node.relations[0].from_.types == ["Person"]
+    assert by_node.relations[0].from_.min_count == 1
+    assert not any("min_count" in warning for warning in node_warnings)
+
+
+def test_ogs_import_keeps_the_count_of_an_end_given_by_its_label():
+    nodes = {"p": {"label": "Person"}, "c": {"label": "Company"}}
+    ends = {"from": {"label": "Person", "max_count": 1}, "to": {"label": "Company", "count": 2}}
+    schema, warnings = Schema.from_ogs(_ogs(nodes=nodes, relationships={"r": {"type": "HAS", **ends}}))
+    relation = schema.relations[0]
+    assert (relation.from_.types, relation.from_.max_count) == (["Person"], 1)
+    assert (relation.to.types, relation.to.min_count, relation.to.max_count) == (["Company"], 2, 2)
+    assert warnings == []
+
+
+def test_ogs_import_drops_a_joined_count_when_no_node_declares_the_label():
+    schema, warnings = Schema.from_ogs(
+        _ogs(
+            relationships={
+                "r1": {"type": "LINKS", "from": {"label": "A", "max_count": 1}, "to": {"label": "B"}},
+                "r2": {"type": "LINKS", "from": {"label": "A", "max_count": 1}, "to": {"label": "C"}},
+            }
+        )
+    )
+    assert schema.relations[0].from_.types == ["A"]
+    assert schema.relations[0].from_.max_count is None
+    assert schema.relations[0].to.types == ["B", "C"]
+    assert any("from.max_count" in warning for warning in warnings)
+
+
+def test_ogs_import_reports_a_bad_type_before_a_bad_one_of():
+    with pytest.raises(ValidationError, match=r"nodes.p.properties.n.type must be a string, got 1"):
+        Schema.from_ogs(_ogs(nodes={"p": {"label": "P", "properties": {"n": {"type": 1, "one_of": "x"}}}}))
+
+
+def _ogs_timed(size, one_type):
+    nodes = {f"n{i}": {"label": f"N{i}"} for i in range(size)}
+    relationships = {
+        f"r{i}": {
+            "type": "T" if one_type else f"T{i}",
+            "from": {"label": f"N{i}"},
+            "to": {"label": f"N{(i + 1) % size}"},
+            "properties": {"shared": {"type": "INTEGER"}},
+        }
+        for i in range(size)
+    }
+    return _ogs(nodes=nodes, relationships=relationships)
+
+
+def _ogs_wide(size):
+    nodes = {f"n{i}": {"labels": {"identifier": f"N{i}", "implied": ["Base"]}} for i in range(size)}
+    ends = {"from": {"label": "Base"}, "to": {"label": "Base"}}
+    return _ogs(nodes=nodes, relationships={"r1": {"type": "R", **ends}, "r2": {"type": "R", **ends}})
+
+
+def _ogs_deep(size):
+    names = [f"N{i}" for i in range(size)]
+    return _ogs(nodes={name: {"labels": {"identifier": name, "implied": names[:i]}} for i, name in enumerate(names)})
+
+
+def _ogs_map_seconds(document):
+    from selfgraph._ogs import from_ogs
+
+    started = time.perf_counter()
+    from_ogs(document)
+    return time.perf_counter() - started
+
+
+def test_ogs_import_join_grows_with_the_number_of_relationships():
+    for one_type in (False, True):
+        small = min(_ogs_map_seconds(_ogs_timed(400, one_type)) for _ in range(3))
+        large = min(_ogs_map_seconds(_ogs_timed(4000, one_type)) for _ in range(3))
+        assert large < small * 40
+
+
+def test_ogs_import_grows_with_the_types_at_an_end():
+    small = min(_ogs_map_seconds(_ogs_wide(400)) for _ in range(3))
+    large = min(_ogs_map_seconds(_ogs_wide(4000)) for _ in range(3))
+    assert large < small * 60
+
+
+def test_ogs_import_grows_with_the_labels_of_a_deep_hierarchy():
+    small = min(_ogs_map_seconds(_ogs_deep(50)) for _ in range(3))
+    large = min(_ogs_map_seconds(_ogs_deep(200)) for _ in range(3))
+    assert large < small * 90
+
+
+@pytest.mark.parametrize(("document", "message"), OGS["malformed"])
+def test_ogs_import_rejects_a_malformed_document(document, message):
+    with pytest.raises(ValidationError) as err:
+        Schema.from_ogs(document)
+    assert (str(err.value), err.value.code) == (message, "invalid_argument")
+
+
+def test_cli_and_mcp_convert_ogs_schemas(capsys, tmp_path):
+    path = json_file(tmp_path, "ogs.json", OGS["document"])
+    assert main(["--store", "sqlite", "--uri", str(tmp_path / "g.db"), "schema", "import", "--from", "ogs", path]) == 0
+    out, err = capsys.readouterr()
+    imported = Schema.model_validate_json(out)
+    assert imported == Schema.model_validate(OGS["schema"])
+    assert all(f"schema import: {warning}" in err for warning in OGS["warnings"])
+    schema = Schema.model_validate(OGS["round_trip"])
+    ours = json_file(tmp_path, "schema.json", schema.model_dump(by_alias=True))
+    with_schema = fresh_graph("ogs", schema=schema)
+    assert cli(with_schema, ["schema", "export", "--to", "ogs"], capsys) == schema.to_ogs()
+    with mcp_session("ogs", schema=ours) as srv:
+        assert run(srv.get_schema(format="ogs")) == schema.to_ogs()

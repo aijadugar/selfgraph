@@ -11,6 +11,7 @@ import { freshGraphs, KUZU_SPEC, type StoreSpec, tempDir, tempKuzu } from "./hel
 
 const RESOLVE = fileURLToPath(new URL("../../tests/fixtures/code-resolve", import.meta.url));
 const SELF = fileURLToPath(new URL("../../tests/fixtures/code-self", import.meta.url));
+const WRAPPED = fileURLToPath(new URL("../../tests/fixtures/code-wrapped", import.meta.url));
 const TYPES = fileURLToPath(new URL("../../tests/fixtures/code-types", import.meta.url));
 const NARROW = fileURLToPath(new URL("../../tests/fixtures/code-narrow", import.meta.url));
 const CALLBACKS = fileURLToPath(new URL("../../tests/fixtures/code-callbacks", import.meta.url));
@@ -1046,6 +1047,30 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "EXTENDS class:box.java:box class:box.java:base scope",
       "EXTENDS class:sup.ts:b class:sup.ts:a scope",
     ]);
+  });
+
+  it("links a wrapped callee or receiver as the plain call does", async () => {
+    const g = open();
+    await g.code.index(WRAPPED);
+    const linked: Record<string, string[]> = {};
+    for (const edge of (await resolved(g)).sort()) {
+      const [, caller, target] = edge.split(" ").map((id) => id.split(":").at(-1)!);
+      linked[target!] = [...(linked[target!] ?? []), caller!].sort();
+    }
+    expect(linked).toEqual({
+      "k.m": "angle as bang bound built chain either held loose paren satisfies twice typed".split(" "),
+      "k.make": ["chain"],
+      "dep.go": ["deep", "k.own"],
+      "other.m": ["swapped"],
+      "box.m": ["boxed", "boxedangle", "boxedlist", "boxedmap", "boxedornull"],
+      make: ["bound", "held"],
+      free: ["f1", "f2", "f3", "f4"],
+      k: ["built", "ctor", "make"],
+      run: ["go"],
+    });
+    const unused = (await g.code.unused()).unused.map((found) => found.entity.id);
+    expect(unused).not.toContain("function:w.ts:free");
+    expect(unused).not.toContain("method:w.ts:k.m");
   });
 
   it("keeps calls on a local name that hides a function as call sites", async () => {

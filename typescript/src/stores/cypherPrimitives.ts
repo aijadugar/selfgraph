@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { STORE_CLOSED_MESSAGE, StoreError, TransientError, ValidationError } from "../errors.js";
+import { inconsistentSnapshot, STORE_CLOSED_MESSAGE, StoreError, TransientError, ValidationError } from "../errors.js";
 import { type CypherLimits, checkRunLimits } from "../internal/cypherGuard.js";
 import { comparePy, pyFloatRepr, pyRepr, pyStrip } from "../internal/py.js";
 import { L_EDGE_KEY, L_ENTITY, L_ENTITY_KEY, L_EVIDENCE, LABELS } from "../labels.js";
@@ -427,11 +427,19 @@ export interface AutoCommit {
   readonly isolatesProcesses: boolean;
   lockNode(ns: string, label: string, id: string): Promise<void>;
   holdWriters<T>(fn: () => Promise<T>): Promise<T>;
+  requireLease(): void;
+  readSnapshot<T>(this: GraphPrimitives, fn: (reader: GraphPrimitives) => Promise<T>): Promise<T>;
   transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T>;
   writeQueueKey(): object;
+  writeScope(): unknown;
 }
 
-const inWrite = new AsyncLocalStorage<boolean>();
+const NESTED_WAIT_MS = 5_000;
+interface Hold {
+  readonly scope: unknown;
+  open: boolean;
+}
+const inWrite = new AsyncLocalStorage<readonly Hold[]>();
 const writeQueues = new WeakMap<object, Promise<unknown>>();
 
 /**
@@ -447,6 +455,54 @@ export function checkLease(lease: { store: object; until: number } | undefined, 
       code: "write_conflict",
     });
   }
+}
+
+/**
+ * Whether the running write already keeps a store's other writers out.
+ *
+ * @param store (AutoCommit): the store.
+ * @return (boolean): true inside a write on the store or its server graph.
+ */
+function joinsWrite(store: AutoCommit): boolean {
+  const scope = store.writeScope();
+  return (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
+}
+
+/**
+ * Wait for a store's turn to write and keep other writers out, unless the running write already holds it. A write that holds another store waits a limited time, so two writes that need each other's store end.
+ *
+ * @param store (AutoCommit): the store.
+ * @param fn (() => Promise<T>): what runs in the turn.
+ * @return (Promise<T>): its result, or a write_conflict TransientError when that time runs out.
+ */
+export function takeTurn<T>(store: AutoCommit, fn: () => Promise<T>): Promise<T> {
+  if (joinsWrite(store)) return fn();
+  const [key, scope, held] = [store.writeQueueKey(), store.writeScope(), inWrite.getStore() ?? []];
+  let [timer, late]: [NodeJS.Timeout | undefined, boolean] = [undefined, false];
+  const run = (writeQueues.get(key) ?? Promise.resolve()).then(async () => {
+    clearTimeout(timer);
+    if (late) return undefined as never;
+    const hold: Hold = { scope, open: true };
+    try {
+      return await inWrite.run([...held, hold], () => store.holdWriters(fn));
+    } finally {
+      hold.open = false;
+    }
+  });
+  writeQueues.set(
+    key,
+    run.catch(() => undefined),
+  );
+  if (!held.some((hold) => hold.open)) return run;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      late = true;
+      const seconds = NESTED_WAIT_MS / 1000;
+      const text = `another write held this store for ${seconds} seconds while this write held another store; retry the write`;
+      reject(new TransientError(text, { code: "write_conflict" }));
+    }, NESTED_WAIT_MS);
+  });
+  return Promise.race([run, expired]);
 }
 
 /**
@@ -472,6 +528,25 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
     }
 
     /**
+     * Hold every SelfGraph writer on this database while reading, so every read sees one committed state. Inside a write on it, whose rows are not all written yet, it raises inconsistent_snapshot.
+     *
+     * @param fn ((reader: GraphPrimitives) => Promise<T>): the reads.
+     * @return (Promise<T>): their result.
+     */
+    readSnapshot<T>(this: GraphPrimitives, fn: (reader: GraphPrimitives) => Promise<T>): Promise<T> {
+      const store = this as GraphPrimitives & AutoCommit;
+      if (joinsWrite(store)) return Promise.reject(inconsistentSnapshot(store.constructor.name, true));
+      return takeTurn(store, async () => {
+        const out = await fn(store);
+        store.requireLease();
+        return out;
+      });
+    }
+
+    /** Fail when the write lease this store holds has expired or passed to another writer; a store without one passes. */
+    requireLease(): void {}
+
+    /**
      * The object whose queue this store's writes join; a store that shares a backend overrides it.
      *
      * @return (object): the key whose write queue this store joins, which is the store itself by default.
@@ -480,18 +555,17 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
       return this;
     }
 
+    /**
+     * What a running write must hold for this store's writes to join it: its queue, or its server graph.
+     *
+     * @return (unknown): the queue key, or a value every store object on the same server graph shares.
+     */
+    writeScope(): unknown {
+      return this.writeQueueKey();
+    }
+
     async transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
-      if (inWrite.getStore()) return fn(this);
-      const store = this as unknown as AutoCommit;
-      const key = store.writeQueueKey();
-      const run = (writeQueues.get(key) ?? Promise.resolve()).then(() =>
-        inWrite.run(true, () => store.holdWriters(() => fn(this))),
-      );
-      writeQueues.set(
-        key,
-        run.catch(() => undefined),
-      );
-      return run;
+      return takeTurn(this as unknown as AutoCommit, () => fn(this));
     }
   }
   return AutoCommitted;

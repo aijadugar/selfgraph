@@ -48,6 +48,7 @@ import {
   validationError,
 } from "./models.js";
 import { toNeo4jOntology } from "./neo4jSchema.js";
+import { toOgs } from "./ogs.js";
 import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, similarNamespaces, VALID_MODES } from "./ops.js";
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
@@ -716,10 +717,12 @@ export const TOOLS: Tool[] = [
     description:
       "Return the schema inserts are checked against (entity and relation types), or null when none is set. " +
       'format "neo4j" renders it as a Neo4j graph schema (node_types, relationship_types, patterns, constraints); ' +
-      '"ossie" as an Apache Ossie ontology (concepts and relationships).',
-    input: { format: z.enum(["selfgraph", "neo4j", "ossie"]).default("selfgraph") },
+      '"ossie" as an Apache Ossie ontology (concepts and relationships); ' +
+      '"ogs" as an Ontology Graph Specification document (nodes and relationships).',
+    input: { format: z.enum(["selfgraph", "neo4j", "ossie", "ogs"]).default("selfgraph") },
     run: async (g, a) => {
       if (g.schema === null || a.format === "selfgraph") return g.schema;
+      if (a.format === "ogs") return toOgs(g.schema);
       return a.format === "neo4j" ? toNeo4jOntology(g.schema) : toOssie(g.schema);
     },
   }),

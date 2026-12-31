@@ -114,6 +114,8 @@ export const HINTS = {
     "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu or SQLite database opens read-only when `read_only` is set, and a Kuzu one also when another process holds it: drop `read_only` or stop that process, then open the store again to write.",
   unsupported_read:
     "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
+  inconsistent_snapshot:
+    "This store cannot read every row from one committed state, so a write during the export could leave the snapshot with an old row beside a new one. Stop every writer first, then set `allow_inconsistent` (`--allow-inconsistent` in the CLI). Ask the user before you set it while anything writes.",
   graph_unavailable:
     "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the message says, or ask the database owner to register the graph, refresh it, or grant SELECT.",
   write_too_large:
@@ -559,6 +561,23 @@ export function unsupportedRead(what: string): StoreError {
     `the postgres store cannot ${what}; it reads rows only by id, by name, or by a walk from known rows`,
     { code: "unsupported_read" },
   );
+}
+
+/**
+ * The error for a snapshot export from a store that cannot read every row from one committed state.
+ *
+ * @param store (string): the store class name.
+ * @param inWrite (boolean): the export ran inside a write on the same store.
+ * @return (StoreError): the error, with code inconsistent_snapshot.
+ */
+export function inconsistentSnapshot(store: string, inWrite = false): StoreError {
+  const reason = inWrite
+    ? "inside a write on the same store; export after the write ends, or"
+    : "from one committed state; stop every writer and";
+  return new StoreError(`${store} cannot export a snapshot ${reason} pass allow_inconsistent to export anyway`, {
+    code: "inconsistent_snapshot",
+    field: "allow_inconsistent",
+  });
 }
 
 /**

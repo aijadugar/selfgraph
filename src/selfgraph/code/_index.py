@@ -15,7 +15,16 @@ from typing_extensions import Unpack
 from .. import _ops
 from .._execution import _store_call
 from .._redact import redacted_warning
-from .._serde import L_ENTITY, L_EVIDENCE, L_SOURCE, L_SOURCE_VERSION, R_HAS_VERSION, decode_entity, now
+from .._serde import (
+    L_ENTITY,
+    L_EVIDENCE,
+    L_SOURCE,
+    L_SOURCE_VERSION,
+    R_HAS_VERSION,
+    _stored_json,
+    decode_entity,
+    now,
+)
 from .._telemetry import counted
 from .._tracing import code_index_attributes, traced_method
 from ..errors import ValidationError, install_command
@@ -231,7 +240,8 @@ def _header(model: FileModel) -> FileModel:
 
 
 async def _current_versions(reader: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, list[str]]:
-    """Read the linked versions no other version replaced of many sources at once, oldest first per source.
+    """Read the linked versions no other version replaced of many sources at once, oldest first per source, without
+    those a stopped run left unfinished.
 
     @param reader (GraphPrimitives): the graph reader.
     @param ns (str): the namespace.
@@ -240,15 +250,17 @@ async def _current_versions(reader: GraphPrimitives, ns: str, source_ids: list[s
     """
     versions: dict[str, list[str]] = {}
     if len(source_ids) == 1:
-        source = source_ids[0]
-        current = await _ops.current_versions(reader, ns, source)
-        return {source: current} if current else {}
-    sources = {source_node_id(source): source for source in source_ids}
-    links = await _ops._edges_into(reader, ns, L_SOURCE, L_SOURCE_VERSION, "from_in", list(sources), type=R_HAS_VERSION)
-    linked = {edge["to_id"]: sources[edge["from_id"]] for edge in links}
-    rows = (await _ops._nodes_by_id(reader, ns, L_SOURCE_VERSION, list(linked))).values()
+        rows = await _ops._versions(reader, ns, source_ids[0])
+        linked = {row["id"]: source_ids[0] for row in rows}
+    else:
+        sources = {source_node_id(source): source for source in source_ids}
+        links = await _ops._edges_into(
+            reader, ns, L_SOURCE, L_SOURCE_VERSION, "from_in", list(sources), type=R_HAS_VERSION
+        )
+        linked = {edge["to_id"]: sources[edge["from_id"]] for edge in links}
+        rows = list((await _ops._nodes_by_id(reader, ns, L_SOURCE_VERSION, list(linked))).values())
     for row in sorted(rows, key=lambda row: (row["created_at"], row["id"])):
-        if row.get("replaced_by") is None and linked[row["id"]] == row["source_id"]:
+        if row.get("replaced_by") is None and not row.get("unfinished") and linked[row["id"]] == row["source_id"]:
             versions.setdefault(row["source_id"], []).append(row["id"])
     return versions
 
@@ -265,7 +277,8 @@ def _limited(limit: int) -> None:
 
 
 async def _held_sources(reader: GraphPrimitives, ns: str, source_ids: list[str]) -> set[str]:
-    """Pick the sources with something to retire: a version no other replaced, linked or left unlinked by a stopped run.
+    """Pick the sources with something to retire: a version no other replaced, linked or left unlinked by a stopped run,
+    or left unfinished by one. A damaged history of any version refuses the write that is about to replace them.
 
     @param reader (GraphPrimitives): the graph reader.
     @param ns (str): the namespace.
@@ -273,7 +286,9 @@ async def _held_sources(reader: GraphPrimitives, ns: str, source_ids: list[str])
     @return (set[str]): the ids of the sources that hold such a version.
     """
     rows = await _ops._nodes_where(reader, ns, L_SOURCE_VERSION, "source_id", source_ids)
-    return {row["source_id"] for row in rows if row.get("replaced_by") is None}
+    for row in rows:
+        _stored_json(row, "replacements_json", [], list)
+    return {row["source_id"] for row in rows if _ops.retirable(row)}
 
 
 class _SourceTaken(Exception):
@@ -877,8 +892,15 @@ class Code:
         _ops._require_bool("tests", tests)
         return frozenset(follow or ())
 
+    async def _unfinished(self) -> list[str]:
+        """Read the paths of the files a stopped run was writing or retiring. @return (list[str]): the source ids."""
+        reader = await self._c._reader()
+        rows = await _ops._nodes_where(reader, self._c.namespace, L_SOURCE_VERSION, "unfinished", [True])
+        return sorted({row["source_id"] for row in rows})
+
     async def _indexed(self) -> dict[str, str]:
-        """Read the path of every file entity an earlier run wrote.
+        """Read the path of every file entity an earlier run wrote, with those a stopped run left without their
+        properties or did not write yet.
 
         @return (dict[str, str]): each path by file entity id.
         """
@@ -886,6 +908,10 @@ class Code:
         ns = self._c.namespace
         listed = await _ops._paged(partial(_ops.list_entities, reader, ns, type="File", name=None, placeholder=False))
         paths = {e.id: e.properties.get("path") for e in listed if "digest" in e.properties}
+        for row in await _ops._nodes_where(reader, ns, L_EVIDENCE, "source_id", await self._unfinished()):
+            stated = _ops.evidence_values(row).get("properties", {})
+            if "digest" in stated and stated.get("path") == row["source_id"]:
+                paths.setdefault(row["target_id"], row["source_id"])
         return {eid: path for eid, path in paths.items() if isinstance(path, str)}
 
     async def _stored_edges(self, models: list[FileModel], edges: list[ResolvedEdge]) -> list[ResolvedEdge]:
@@ -928,19 +954,29 @@ class Code:
         ns = self._c.namespace
         stored = await _ops._nodes_by_id(reader, ns, L_ENTITY, [model.id for model, _ in facts])
         versions = await _current_versions(reader, ns, [model.source.source_id for model, _ in facts])
+        unfinished = set(await self._unfinished())
+        same = {
+            model.source.source_id
+            for model, fact in facts
+            if (path := model.source.source_id) not in unfinished
+            and versions.get(path) == [source_version_id(path, content_hash(model.source.text.encode("utf-8")))]
+            and (props := stored.get(model.id)) is not None
+            and decode_entity(props).properties.get("digest") == fact["entities"][0]["properties"]["digest"]
+        }
+        changed = [path for model, _ in facts if (path := model.source.source_id) not in same]
+        await _held_sources(reader, ns, changed)
         facts.reverse()
         while facts:
             model, fact = facts.pop()
             source = model.source
             path = source.source_id
-            version = source_version_id(path, content_hash(source.text.encode("utf-8")))
             current = versions.get(path, [])
             counts = {"entities": len(fact["entities"]), "relations": len(fact["relations"])}
-            props = stored.get(model.id)
-            digest = fact["entities"][0]["properties"]["digest"]
-            if current == [version] and props is not None and decode_entity(props).properties.get("digest") == digest:
+            if path in same:
                 files.append(
-                    CodeFile(path=path, status="unchanged", language=source.language, source_version=version, **counts)
+                    CodeFile(
+                        path=path, status="unchanged", language=source.language, source_version=current[0], **counts
+                    )
                 )
                 continue
             for rel in fact["relations"]:
@@ -959,6 +995,7 @@ class Code:
                     restated=True,
                     generated=True,
                     guard=partial(_require_own, ns, path),
+                    stopped=path in unfinished,
                 )
             except _SourceTaken:
                 skipped.append(_taken_skip(path))
@@ -1040,7 +1077,7 @@ class Code:
             @return (tuple[list[str], list[InsertWarning]] | None): what remove_source returns.
             """
             await self._c._lock_source(tx, path, partial(_require_own, ns, path))
-            return await _ops.remove_source(tx, ns, path, at, at, settle)
+            return await _ops.remove_source(tx, ns, path, at, at, settle, resumes=True)
 
         for path in paths:
             if path not in held:

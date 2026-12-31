@@ -66,7 +66,8 @@ working directory before any checkout or fetch. This includes `file://`,
 `file:/absolute/path`, and `file:relative/path` forms. Percent escapes are decoded
 and symbolic links are resolved on the source, so neither can bypass containment.
 The repository's git directory and the common directory its `.git/commondir`
-names must resolve inside the working directory too.
+names must resolve inside the working directory too, and so must its `objects`
+folder, every link in it, and every folder its `objects/info/alternates` names.
 Every source in the call is checked before the first checkout. An outside source
 raises `invalid_argument` with `field="roots"`. True network URLs and SSH paths
 remain remote. SDK and CLI calls may index file URLs outside their working directory.
@@ -251,6 +252,10 @@ A call through a receiver resolves when the receiver names a type:
   class they extend, its subclasses, or a declared type outside the roots. When nothing is
   known of the receiver and no type declares that member, they resolve if the file sees
   only one of that name.
+
+In TypeScript and JavaScript, parentheses, `!`, `as`, `satisfies`, and `<T>` around a
+callee or its receiver do not change what a call links to, except that `(x as Box).run()`
+links to `Box.run` when `Box` is inside the roots.
 
 A receiver held in a variable, parameter, or field resolves through the type it
 holds, and `resolution` is `member`. The type comes from a declared type such as

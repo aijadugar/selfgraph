@@ -256,7 +256,7 @@ function suite(spec: StoreSpec): void {
     const { relations } = await g.exportFacts();
     expect(relations!.map((r) => r.evidence!.map((e) => e.source_id))).toEqual([["crm"]]);
     const copy = open();
-    await copy.importSnapshot(await g.exportSnapshot());
+    await copy.importSnapshot(await g.exportSnapshot({ allow_inconsistent: true }));
     await copy.sources.erase("crm");
     expect(await held(copy)).toEqual([1, 1, 2]);
   });
@@ -357,7 +357,7 @@ function suite(spec: StoreSpec): void {
     await g.maintenance.migrateAttributes("Person", "rename", { from_key: "title", to_key: "role", dry_run: false });
     await g.sources.erase("crm");
     expect((await g.entities.get("person:ann"))!.properties).toEqual({ role: "cto" });
-    expect(JSON.stringify(await g.exportSnapshot())).not.toContain("ceo");
+    expect(JSON.stringify(await g.exportSnapshot({ allow_inconsistent: true }))).not.toContain("ceo");
   });
 
   it("an entity kept only for a relation is not taken for a hand write", async () => {

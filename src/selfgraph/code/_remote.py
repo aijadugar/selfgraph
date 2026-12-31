@@ -129,6 +129,42 @@ def _common_dir(git_dir: str) -> str:
     return os.path.realpath(os.path.join(git_dir, target), strict=True)
 
 
+def _objects_inside(objects: str, base: str) -> bool:
+    """Report whether every object git can read from an objects directory is under the working directory.
+
+    This follows each link in the directory and each line of its info/alternates file, which names another objects
+    directory to read from. Git resolves ".." in a line before it follows links. A quoted line counts as outside.
+
+    @param objects (str): the objects directory.
+    @param base (str): the real working directory.
+    @return (bool): True when none of them leads outside base.
+    """
+    pending = [objects]
+    seen: set[str] = set()
+    while pending:
+        path = os.path.realpath(pending.pop(), strict=True)
+        if not _inside(path, base):
+            return False
+        if path in seen or not os.path.isdir(path):
+            continue
+        seen.add(path)
+        with os.scandir(path) as entries:
+            pending += [entry.path for entry in entries if entry.is_symlink() or entry.is_dir()]
+        try:
+            alternates = os.path.realpath(os.path.join(path, "info", "alternates"), strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not _inside(alternates, base):
+            return False
+        if os.path.isfile(alternates):
+            for line in Path(alternates).read_bytes().decode("utf-8").split("\n"):
+                if line.startswith('"'):
+                    return False
+                if line and not line.startswith("#"):
+                    pending.append(os.path.normpath(os.path.join(path, line)))
+    return True
+
+
 def _file_url_path(path: str, windows: bool | None = None) -> str:
     """Convert a file URL pathname to a local path, decoding percent escapes first.
 
@@ -164,7 +200,11 @@ def checked_source(root: str) -> str:
         if not url.path or (source != base and not _inside(source, base)):
             raise ValueError()
         git_dir = _local_git_dir(source)
-        if not _inside(git_dir, base) or not _inside(_common_dir(git_dir), base):
+        common = _common_dir(git_dir)
+        if not _inside(git_dir, base) or not _inside(common, base):
+            raise ValueError()
+        objects = os.path.join(common, "objects")
+        if os.path.lexists(objects) and not _objects_inside(objects, base):
             raise ValueError()
         return Path(source).as_uri()
     except (OSError, ValueError):

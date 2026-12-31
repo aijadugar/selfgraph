@@ -385,7 +385,7 @@ function suite(spec: StoreSpec) {
       return g;
     };
     const history = async (g: SelfGraph) =>
-      (await g.exportSnapshot())
+      (await g.exportSnapshot({ allow_inconsistent: true }))
         .flatMap((r) => (r.kind === "edge" && ["KNOWS", "WORKS_AT"].includes(r.type) ? [r.props] : []))
         .map((props) => {
           const p = props as { id: string; revision: number; is_current: boolean };

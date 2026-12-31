@@ -693,6 +693,19 @@ export interface SyncResult {
   warnings: InsertWarning[];
 }
 
+export interface WaitingSource {
+  /** The id of the source. */
+  source_id: string;
+  /** The version whose facts are not built. */
+  source_version: string;
+  /** waiting for its first extraction, or failed when a part of the last one failed. */
+  state: "waiting" | "failed";
+  /** When `insert.text` saved the text. */
+  since: Date;
+  /** Why the last extraction failed, when it is known. */
+  error: string | null;
+}
+
 export interface CodeLimits {
   files: number;
   file_bytes: number;

@@ -1051,6 +1051,10 @@ export class PgHydraDBStore implements GraphStore {
     throw unsupportedRead("run Cypher");
   }
 
+  async readSnapshot<T>(_fn: (reader: GraphPrimitives) => Promise<T>): Promise<T> {
+    throw unsupportedRead("export a snapshot");
+  }
+
   async transaction<T>(_fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
     throw readOnlyStore("a write transaction");
   }

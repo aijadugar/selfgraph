@@ -88,6 +88,7 @@ ErrorCode = Literal[
     "wrong_engine",
     "read_only_store",
     "unsupported_read",
+    "inconsistent_snapshot",
     "graph_unavailable",
     "write_too_large",
     "write_conflict",
@@ -333,6 +334,11 @@ HINTS: dict[ErrorCode, str] = {
         "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known "
         "rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs "
         "Cypher."
+    ),
+    "inconsistent_snapshot": (
+        "This store cannot read every row from one committed state, so a write during the export could leave the "
+        "snapshot with an old row beside a new one. Stop every writer first, then set `allow_inconsistent` "
+        "(`--allow-inconsistent` in the CLI). Ask the user before you set it while anything writes."
     ),
     "graph_unavailable": (
         "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the "
@@ -1026,6 +1032,25 @@ def unsupported_read(what: str) -> StoreError:
     return StoreError(
         f"the postgres store cannot {what}; it reads rows only by id, by name, or by a walk from known rows",
         code="unsupported_read",
+    )
+
+
+def inconsistent_snapshot(store: str, *, in_write: bool = False) -> StoreError:
+    """The error for a snapshot export from a store that cannot read every row from one committed state.
+
+    @param store (str): the store class name.
+    @param in_write (bool): the export ran inside a write on the same store.
+    @return (StoreError): the error, with code inconsistent_snapshot.
+    """
+    reason = (
+        "inside a write on the same store; export after the write ends, or"
+        if in_write
+        else "from one committed state; stop every writer and"
+    )
+    return StoreError(
+        f"{store} cannot export a snapshot {reason} pass allow_inconsistent to export anyway",
+        code="inconsistent_snapshot",
+        field="allow_inconsistent",
     )
 
 

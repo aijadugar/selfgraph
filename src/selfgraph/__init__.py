@@ -157,6 +157,7 @@ from .models import (
     UnsupportedSentence,
     UnusedFunction,
     UnusedResult,
+    WaitingSource,
 )
 from .protocols import (
     Embedder,
@@ -377,6 +378,7 @@ __all__ = [
     "SourceVersion",
     "SyncedSource",
     "SyncResult",
+    "WaitingSource",
     "CodeLimits",
     "CodeFile",
     "CodeSkip",

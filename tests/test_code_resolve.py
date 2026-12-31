@@ -12,6 +12,7 @@ pytest.importorskip("tree_sitter_typescript")
 RESOLVE = Path(__file__).parent / "fixtures" / "code-resolve"
 SELF = Path(__file__).parent / "fixtures" / "code-self"
 TYPES = Path(__file__).parent / "fixtures" / "code-types"
+WRAPPED = Path(__file__).parent / "fixtures" / "code-wrapped"
 NARROW = Path(__file__).parent / "fixtures" / "code-narrow"
 CALLBACKS = Path(__file__).parent / "fixtures" / "code-callbacks"
 CPP = Path(__file__).parent / "fixtures" / "code-cpp"
@@ -747,6 +748,29 @@ def test_calls_and_imports_resolve_across_files_through_imports():
     assert {p["resolution"] for p in by_key.values() if "resolution" in p} == {"scope", "import", "path", "member"}
     sites = {r.to_entity for r in rows if r.type == "CALL_SITE"}
     assert {"callsite:py/basic/a.py:helper", "callsite:py/basic/main.py:thing.run"} <= sites
+
+
+def test_a_wrapped_callee_or_receiver_links_as_the_plain_call_does():
+    g = fresh_graph("code-wrapped")
+    run(g.code.index(str(WRAPPED)))
+    linked = {}
+    for edge in resolved(g):
+        kind, caller, target, _ = edge.split(" ")
+        linked.setdefault(target.rpartition(":")[2], set()).add(caller.rpartition(":")[2])
+    receivers = "bang twice paren as angle satisfies loose built held chain bound typed either"
+    assert linked == {
+        "k.m": set(receivers.split()),
+        "k.make": {"chain"},
+        "dep.go": {"k.own", "deep"},
+        "other.m": {"swapped"},
+        "box.m": {"boxed", "boxedangle", "boxedlist", "boxedmap", "boxedornull"},
+        "make": {"held", "bound"},
+        "free": {"f1", "f2", "f3", "f4"},
+        "k": {"make", "built", "ctor"},
+        "run": {"go"},
+    }
+    unused = run(g.code.unused())
+    assert not {"function:w.ts:free", "method:w.ts:k.m"} & {found.entity.id for found in unused.unused}
 
 
 def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_path):

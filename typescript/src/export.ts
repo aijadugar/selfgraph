@@ -17,7 +17,11 @@ export const OSSIE_TYPES: Record<string, string> = {
   float: "Float",
   boolean: "Boolean",
   datetime: "DateTime",
-  json: "String",
+};
+export const OSSIE_JSON = {
+  type: "ValueType",
+  description: "A SelfGraph json property value.",
+  extends: ["String"],
 };
 // biome-ignore lint/suspicious/noControlCharactersInRegex: file names must not hold control characters
 const UNSAFE = /[\\/:*?"<>|#^[\]\x00-\x1f]/g;
@@ -68,9 +72,25 @@ function ossieRange({ type, minimum, maximum }: ParsedPropertySpec): Obj {
 }
 
 /**
+ * Name the value type that stands for json, apart from every concept the schema names.
+ *
+ * @param schema (ParsedSchema): the schema.
+ * @return (string): Json, with underscores appended while an entity type has the name.
+ */
+function ossieJsonName(schema: ParsedSchema): string {
+  const taken = new Set<string | null | undefined>([
+    ...schema.entities.flatMap((entity) => [entity.name, entity.parent]),
+    ...schema.relations.flatMap((relation) => [...relation.from.types, ...relation.to.types]),
+  ]);
+  let name = "Json";
+  while (taken.has(name)) name += "_";
+  return name;
+}
+
+/**
  * Render a schema as an Apache Ossie ontology document (spec 0.3.0.dev0).
  *
- * Each entity type becomes an EntityType concept that extends its parent. Each property becomes a ManyToOne relationship to the matching built-in value type. Each relation type becomes a relationship under every one of its from types, one per to type (Any when it lists none), named by its type plus the to type when there are several; it is ManyToOne when from max_count is 1 and OneToOne when to max_count is 1 too. A relation type with no from types is left out, as Ossie declares a relationship under a concept. Relation properties, aliases, synonyms, definitions, mappings, certified and closed flags, required flags, enums, patterns, min counts, and OneToMany multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum and maximum become requires expressions on its relationship.
+ * Each entity type becomes an EntityType concept that extends its parent. Each property becomes a ManyToOne relationship to the matching built-in value type, or for json to a declared value type that extends String and that fromOssie reads back as json. Each relation type becomes a relationship under every one of its from types, one per to type (Any when it lists none), named by its type plus the to type when there are several; it is ManyToOne when from max_count is 1 and OneToOne when to max_count is 1 too. A relation type with no from types is left out, as Ossie declares a relationship under a concept. Relation properties, aliases, synonyms, definitions, mappings, certified and closed flags, required flags, enums, patterns, min counts, and OneToMany multiplicities have no Ossie form and are left out too; each omission is logged. A property's minimum and maximum become requires expressions on its relationship.
  *
  * @param raw (Schema | ParsedSchema): the schema.
  * @return (Obj): the Ossie document; JSON is valid YAML, so it can be written as either.
@@ -80,6 +100,8 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
   if (!schema.entities.length) {
     throw new ValidationError("an Ossie ontology needs at least one concept; the schema declares no entity types");
   }
+  const jsonName = ossieJsonName(schema);
+  const valueTypes: Record<string, string> = { ...OSSIE_TYPES, json: jsonName };
   const concepts = new Map<string, Obj & { relationships: Obj[] }>();
   for (const entity of schema.entities) {
     const concept: Obj = { name: entity.name, type: "EntityType" };
@@ -88,9 +110,9 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
     concept.relationships = entity.properties.map((prop) => ({
       name: prop.name,
       ...(prop.description ? { description: prop.description } : {}),
-      roles: [{ concept: OSSIE_TYPES[prop.type] }],
+      roles: [{ concept: valueTypes[prop.type] }],
       multiplicity: "ManyToOne",
-      verbalizes: [`{${entity.name}} has ${prop.name} {${OSSIE_TYPES[prop.type]}}`],
+      verbalizes: [`{${entity.name}} has ${prop.name} {${valueTypes[prop.type]}}`],
       ...ossieRange(prop),
     }));
     concepts.set(entity.name, concept as Obj & { relationships: Obj[] });
@@ -152,6 +174,9 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
     if (!concept.relationships.length) delete out.relationships;
     components.push(out);
   }
+  if (schema.entities.some((entity) => entity.properties.some((prop) => prop.type === "json"))) {
+    components.push({ name: jsonName, ...OSSIE_JSON, extends: [...OSSIE_JSON.extends] });
+  }
   return { version: OSSIE_VERSION, name: schema.name || "selfgraph", concepts: components };
 }
 
@@ -181,7 +206,7 @@ function stem(text: string): string {
  * @param taken (Set<string>): the casefolded names already used, updated in place.
  * @return (string): the chosen file name.
  */
-function claim(options: string[], taken: Set<string>): string {
+export function claim(options: string[], taken: Set<string>): string {
   let chosen = options.find((s) => s && !taken.has(casefold(s)));
   for (let n = 2; chosen === undefined; n++) {
     const candidate = `${options[options.length - 1] || "note"} ${n}`;

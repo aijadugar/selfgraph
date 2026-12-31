@@ -103,6 +103,7 @@ const PROJECT_ENV = new Set(
     "SCHEMA_MODE",
     "RESOLVER",
     "CONTRADICTION",
+    "EXTRACTION",
     "READ_ONLY",
     "LLM_TIMEOUT",
     "LLM_CONCURRENCY",

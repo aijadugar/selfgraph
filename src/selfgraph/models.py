@@ -122,6 +122,7 @@ __all__ = [
     "SourceDiff",
     "SyncedSource",
     "SyncResult",
+    "WaitingSource",
     "SyncStatus",
     "CodeLimits",
     "CodeFile",
@@ -1112,6 +1113,16 @@ class SourceRetireResult(BaseModel):
 class SyncResult(BaseModel):
     sources: list[SyncedSource] = Field(default_factory=list)
     warnings: list[InsertWarning] = Field(default_factory=list)
+
+
+class WaitingSource(BaseModel):
+    source_id: str = Field(description="The id of the source.")
+    source_version: str = Field(description="The version whose facts are not built.")
+    state: Literal["waiting", "failed"] = Field(
+        description="waiting for its first extraction, or failed when a part of the last one failed."
+    )
+    since: datetime = Field(description="When `insert.text` saved the text.")
+    error: str | None = Field(default=None, description="Why the last extraction failed, when it is known.")
 
 
 class CodeLimits(BaseModel):

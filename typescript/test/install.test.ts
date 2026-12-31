@@ -1436,7 +1436,8 @@ describe("selfgraph install", () => {
       SELFGRAPH_REDACT: "false",
       SELFGRAPH_PROMPTS: "prompts.json",
     };
-    const env = { SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "team", ...risky };
+    const safe = { SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "team", SELFGRAPH_EXTRACTION: "off" };
+    const env = { ...safe, ...risky };
     const lines = Object.entries(env)
       .map(([name, value]) => `${name} = "${value}"\n`)
       .join("");
@@ -1451,7 +1452,7 @@ describe("selfgraph install", () => {
     for (const name of Object.keys(risky))
       expect(res.err).toContain(`warning: install drops env variable '${name}' from the selfgraph entry in '${rel}'`);
     const written = () => entryEnv(readFileSync(path, "utf8"), key);
-    expect(written()).toEqual({ SELFGRAPH_STORE: "sqlite", SELFGRAPH_NAMESPACE: "team" });
+    expect(written()).toEqual(safe);
     expect(install(where, [agent, "--llm-base-url", "http://127.0.0.1:8000"]).code).toBe(0);
     expect(install(where, [agent]).code).toBe(0);
     expect(written().SELFGRAPH_LLM_BASE_URL).toBe("http://127.0.0.1:8000");

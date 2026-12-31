@@ -316,7 +316,11 @@ def _history_graph():
 
 
 def _history(g):
-    edges = [r for r in run(g.export_snapshot()) if r.kind == "edge" and r.type in ("KNOWS", "WORKS_AT")]
+    edges = [
+        r
+        for r in run(g.export_snapshot(allow_inconsistent=True))
+        if r.kind == "edge" and r.type in ("KNOWS", "WORKS_AT")
+    ]
     return sorted((e.props["id"], e.props["revision"], e.props.get("is_current")) for e in edges)
 
 

@@ -957,7 +957,7 @@ async def _retype(
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
     dids = await _move_traces(runner, ns, tids, swap, rids)
     await _move_evidence(runner, ns, {**pids, **dids})
-    await _ops.rename_stated_refs(runner, ns, pids.values(), moved)
+    await _ops.rename_stated_refs(runner, ns, [*pids.values(), *dids.values()], moved)
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
     await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})

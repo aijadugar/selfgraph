@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from helpers import KUZU, EmbeddedStore, fresh_graph, mcp_session, run
+from helpers import KUZU, EmbeddedStore, extracting_llm, fresh_graph, mcp_session, run
 
-from selfgraph import SelfGraph, ValidationError, _ops, client
+from selfgraph import SelfGraph, StoreError, ValidationError, _ops, client
 from selfgraph.cli import _code_watch, build_parser, dispatch
 from selfgraph.errors import install_command
 
@@ -95,6 +95,7 @@ def test_a_file_deleted_after_an_interrupted_index_is_retired(tmp_path, monkeypa
             tree(root, {name: "def twice(x):\n    return x * 2\n"})
             with monkeypatch.context() as patch:
                 patch.setattr(client, point, stop)
+                patch.setattr(EmbeddedStore, "hold_writes", lambda store: None)
                 async with SelfGraph(EmbeddedStore(path)) as graph:
                     with pytest.raises(RuntimeError, match="interrupted index"):
                         await graph.code.index(root)
@@ -115,6 +116,173 @@ def test_a_file_deleted_after_an_interrupted_index_is_retired(tmp_path, monkeypa
             assert [(s.source_id, s.status) for s in emptied.sources] == [("note.md", "removed")]
 
     asyncio.run(scenario())
+
+
+ONE = "import os\n\n\ndef one():\n    return os.getcwd()\n\n\ndef keep():\n    return one()\n"
+TWO = "import sys\n\n\ndef two():\n    return sys.argv\n\n\ndef keep():\n    return two()\n"
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+@pytest.mark.parametrize(
+    ("earlier", "stopped", "stop", "then"),
+    [
+        pytest.param([ONE], TWO, "entity evidence", ONE, id="edit stopped at the entity evidence, reverted"),
+        pytest.param([ONE], TWO, "entities", None, id="edit stopped at the entities, deleted"),
+        pytest.param([ONE], TWO, "relations", None, id="edit stopped at the relations, deleted"),
+        pytest.param([ONE], TWO, "relations", ONE, id="edit stopped at the relations, reverted"),
+        pytest.param([ONE], TWO, "relations", "", id="edit stopped at the relations, emptied"),
+        pytest.param([ONE], TWO, "evidence", None, id="edit stopped at the relation evidence, deleted"),
+        pytest.param([ONE], TWO, "evidence", TWO + "\n", id="edit stopped at the relation evidence, edited again"),
+        pytest.param([ONE, TWO], ONE, "relations", None, id="earlier text stopped at the relations, deleted"),
+        pytest.param([ONE], None, "relations", ONE, id="removal stopped at the relations, restored"),
+        pytest.param([ONE], None, "marks", ONE, id="removal stopped at the version marks, restored"),
+        pytest.param([ONE], None, "marks", None, id="removal stopped at the version marks, still gone"),
+    ],
+)
+def test_a_file_changed_after_a_stopped_index_holds_only_what_the_sources_state(
+    tmp_path, monkeypatch, earlier, stopped, stop, then
+):
+    root = tree(tmp_path / "app", {"b.py": "def other():\n    pass\n"})
+    file = Path(root) / "a.py"
+
+    async def index(graph, text):
+        file.unlink(missing_ok=True) if text is None else file.write_text(text, encoding="utf-8")
+        return statuses(await graph.code.index(root))
+
+    async def held(graph):
+        relations = (await graph.relations.list(limit=100)).items
+        ids = ["callsite:a.py:one", "callsite:a.py:two"]
+        retired = await _ops.retired_entities(graph.store, graph.namespace, ids)
+        return sorted((r.from_entity, r.type, r.to_entity, r.source_count) for r in relations), retired
+
+    async def note(graph):
+        ids = ["function:a.py:keep", "function:a.py:two"]
+        facts = {
+            "entities": [{"id": eid, "type": "Function", "name": eid.rpartition(":")[2]} for eid in ids],
+            "relations": [{"from_entity": ids[0], "type": "CALLS", "to_entity": ids[1]}],
+        }
+        await graph.insert.facts(facts, source_id="note.md")
+
+    def stopping(method):
+        real = getattr(EmbeddedStore, method)
+
+        async def write(self, ns, label, *args, **kwargs):
+            rows = args[-1]
+            marks = label == _ops.L_SOURCE_VERSION and any(row[-1].get("replaced_by") for row in rows)
+            if stop == "marks" and method == "upsert_nodes" and marks:
+                raise RuntimeError("interrupted index")
+            await real(self, ns, label, *args, **kwargs)
+            wrote = {
+                "entities": method != "create_edges" and any(row[0] == "function:a.py:two" for row in rows),
+                "relations": method == "create_edges" and label == _ops.L_ENTITY,
+                "entity evidence": label == _ops.L_EVIDENCE,
+                "evidence": label == _ops.L_EVIDENCE
+                and any(row[1]["target_id"].startswith("relation:") for row in rows),
+            }
+            if wrote.get(stop):
+                raise RuntimeError("interrupted index")
+
+        return write
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(str(tmp_path / "whole"))) as graph:
+            for text in [*earlier, stopped]:
+                await index(graph, text)
+            await note(graph)
+            await index(graph, then)
+            whole = await held(graph)
+        path = str(tmp_path / "graph")
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            for text in earlier:
+                await index(graph, text)
+            with monkeypatch.context() as patch:
+                for method in ("upsert_nodes", "create_edges"):
+                    patch.setattr(EmbeddedStore, method, stopping(method))
+                with pytest.raises(RuntimeError, match="interrupted index"):
+                    await index(graph, stopped)
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await note(graph)
+            assert await index(graph, then)
+            assert await held(graph) == whole
+            assert await index(graph, then) == {}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+@pytest.mark.parametrize("stop", ["upsert_nodes", "create_edges"])
+@pytest.mark.parametrize("text", [None, "Ann knows Bob."])
+def test_an_insert_that_adds_to_a_linked_version_counts_its_source_on_a_retry(monkeypatch, stop, text):
+    g = fresh_graph("add-stopped")
+    ann, bob = ({"type": "Person", "name": name} for name in ("Ann", "Bob"))
+    knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:bob"}
+    whole = {"entities": [ann, bob], "relations": [knows]}
+
+    async def insert(facts, source_id):
+        if text is None:
+            return await g.insert.facts(facts, source_id=source_id)
+        return await g.insert.text(text, source_id=source_id, facts=facts)
+
+    run(insert(whole, "crm"))
+    run(insert({"entities": [ann]}, "wiki"))
+    real = getattr(EmbeddedStore, stop)
+
+    async def write(self, ns, label, *args, **kwargs):
+        if label == _ops.L_ENTITY:
+            raise RuntimeError("stopped insert")
+        await real(self, ns, label, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EmbeddedStore, stop, write)
+        with pytest.raises(RuntimeError, match="stopped insert"):
+            run(insert(whole, "wiki"))
+    run(insert(whole, "wiki"))
+    assert [r.source_count for r in run(g.relations.list()).items] == [2]
+    assert run(g.entities.get("person:bob")).source_count == 2
+
+
+def test_a_note_whose_extraction_failed_is_not_taken_for_an_indexed_file(tmp_path):
+    name = "University of Texas MD Anderson Cancer Center"
+    llm = extracting_llm(
+        [("File", "setup.py"), ("Tool", "Ruff")], [("setup.py", "USES", "Ruff"), ("Ruff", "USES", name)]
+    )
+    g = fresh_graph("note-failed", llm=llm)
+    note = {"note.md": f"setup.py uses Ruff, which {name} uses."}
+    first = run(g.insert.sync(note))
+    assert "extraction_partial_failure" in [w.code for w in first.warnings]
+    held = [r.id for r in run(g.relations.list()).items]
+    root = tree(tmp_path, {"b.py": "def other():\n    pass\n"})
+    assert statuses(run(g.code.index(root))) == {"b.py": "added"}
+    assert run(g.sources.get("note.md")).source_version == first.sources[0].source_version
+    assert held and set(held) <= {r.id for r in run(g.relations.list()).items}
+    assert [s.status for s in run(g.insert.sync(note)).sources] == ["updated"]
+    llm.responses = extracting_llm([("File", "setup.py"), ("Tool", "Ruff")], [("setup.py", "USES", "Ruff")]).responses
+    assert [[s.status for s in run(g.insert.sync(note)).sources] for _ in range(2)] == [["updated"], ["unchanged"]]
+
+
+@pytest.mark.parametrize("text", [None, ONE, ONE + TWO], ids=["deleted", "earlier text", "new text"])
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "unlinked"])
+def test_an_index_refused_for_a_damaged_version_changes_nothing(tmp_path, text, linked):
+    g = fresh_graph("index-damaged")
+    root = tree(tmp_path, {"a.py": ONE, "b.py": "def other():\n    pass\n"})
+    damaged = next(f.source_version for f in run(g.code.index(root)).files if f.path == "a.py")
+    tree(root, {"a.py": TWO})
+    run(g.code.index(root))
+
+    def stored():
+        labels = (_ops.L_ENTITY, _ops.L_SOURCE_VERSION, _ops.L_EVIDENCE)
+        rows = [row for label in labels for row in run(g.store.match_nodes(g.namespace, label, limit=500))]
+        return sorted(map(str, rows)), [r.id for r in run(g.relations.list()).items]
+
+    row = run(g.store.get_node(g.namespace, _ops.L_SOURCE_VERSION, damaged))
+    damaged = damaged if linked else "sv:unlinked"
+    props = {**row, "id": damaged, "replacements_json": "["}
+    run(g.store.upsert_node(g.namespace, _ops.L_SOURCE_VERSION, damaged, props))
+    before = stored()
+    (Path(root) / "a.py").unlink() if text is None else tree(root, {"a.py": text})
+    with pytest.raises(StoreError, match="replacements_json"):
+        run(g.code.index(root))
+    assert stored() == before
 
 
 def test_a_second_run_over_unchanged_files_writes_nothing():

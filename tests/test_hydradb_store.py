@@ -428,6 +428,24 @@ def test_a_write_that_lost_its_lease_refuses_its_remaining_writes(monkeypatch):
     assert run(go()) == ("write_conflict", None)
 
 
+def test_a_snapshot_read_that_lost_its_lease_fails_instead_of_returning_its_rows(monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 300)
+    store, thief = make_store(), make_store()
+
+    async def go():
+        with pytest.raises(TransientError) as caught:
+            async with store.read_snapshot():
+                lease = await thief._lease()
+                await thief._set_lease(lease["fence"] + 1, "thief")
+                await asyncio.sleep(0.3)
+        await thief._pass_lease("thief", "")
+        await store.close()
+        await thief.close()
+        return caught.value.code
+
+    assert run(go()) == "write_conflict"
+
+
 def test_a_write_stalled_past_its_lease_refuses_its_writes_after_a_takeover(monkeypatch):
     monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 300)
     store, other, ns = make_store(), make_store(), unique_ns("lease")

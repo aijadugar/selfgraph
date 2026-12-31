@@ -117,6 +117,24 @@ describe("HydraDBCloudStore", () => {
     await expect(write()).rejects.toMatchObject({ code: "write_conflict" });
   });
 
+  it("joins the running write of another client of the graph", async () => {
+    const { sent, store } = await api(() => rows({ holder: "me" }));
+    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
+    await store.transaction(() => second.transaction((tx) => tx.upsertNode("default", "Entity", "x", { id: "x" })));
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(1);
+    await second.close();
+  });
+
+  it("fails a snapshot read that lost its lease", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+    const taken = [true];
+    const { store } = await api(() => (taken.pop() ? rows({ holder: "me" }) : rows()));
+    const read = store.readSnapshot(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await expect(read).rejects.toMatchObject({ code: "write_conflict" });
+  });
+
   it("keeps every column and key of a raw row", async () => {
     const { store } = await api(() => rows({ _keys: 1, m: { _lock: 2, a: 3 } }));
     expect((await store.runCypher("RETURN 1 AS _keys")).rows).toEqual([{ _keys: 1, m: { _lock: 2, a: 3 } }]);

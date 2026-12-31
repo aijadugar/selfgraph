@@ -890,3 +890,19 @@ def test_an_absorbed_id_finds_its_merge_and_errors_name_the_survivor():
         run(g.neighbors(ACME_INC))
     with pytest.raises(NotFoundError, match=r"unmerge takes a merge id \(entitymerge:\.\.\.\)"):
         run(g.entities.unmerge(ACME))
+
+
+def test_unmerge_brings_back_a_decision_alternative_the_merge_folded():
+    g = fresh_graph("merge")
+    for name in ("Fjord Tiles", "Azulejos Lisboa", "Azulejos Porto"):
+        run(g.entities.create(name, "Company"))
+    options = ["company:azulejos-lisboa", "company:azulejos-porto"]
+    decision = run(
+        g.decisions.create("Pick the tiles", outcome_entity="company:fjord-tiles", alternative_entities=options)
+    )
+    merged = run(g.entities.merge(*options))
+    assert run(g.decisions.get(decision.id)).alternative_entities == options[:1]
+
+    run(g.entities.unmerge(merged.merges[0].id))
+
+    assert run(g.decisions.get(decision.id)).alternative_entities == options

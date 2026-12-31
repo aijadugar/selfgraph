@@ -161,6 +161,19 @@ function suite(spec: StoreSpec): void {
     expect(current).toEqual([true, true, true]);
     expect((await g.relations.versions(fay))[0]!.invalidated_by).toBe(result.source_version);
   });
+
+  it("returns the source count of a replaced source that was retired and came back", async () => {
+    const g = open();
+    const source = { source_id: "crm", facts: facts([["ann", "KNOWS", "bob"]]) };
+    await g.insert.text("Ann knows Bob.", source);
+    await g.sources.retire("crm");
+    await g.insert.text("Ann knows Bob.", source);
+    const relations = source.facts.relations.map((r) => ({ ...r, properties: { since: "May" } }));
+    const changed = { source_id: "crm", facts: { ...source.facts, relations }, replace_source: true };
+    const result = await g.insert.text("Ann knows Bob.", changed);
+    expect(result.relations.map((r) => r.source_count)).toEqual([1]);
+    expect((await g.relations.list()).items.map((r) => r.source_count)).toEqual([1]);
+  });
 }
 
 await forEachStore("restated source", suite);

@@ -80,7 +80,7 @@ def test_cache_lifecycle_races_and_save_errors(tmp_path, monkeypatch, caplog):
         assert [r["id"] for r in run(g1.store.match_nodes(g1.namespace, L_CODE_INDEX))] == [L_CODE_INDEX]
         run(g1.store.delete_nodes(g1.namespace, L_CODE_INDEX, [L_CODE_INDEX]))
         assert idx() == cached and sorted(parsed) == ["a.py", "b.py"]
-        rows = run(g1.export_snapshot())
+        rows = run(g1.export_snapshot(allow_inconsistent=True))
         assert all(getattr(r, "label", None) != L_CODE_INDEX for r in rows)
         assert run(g1.drop_namespace()).nodes == sum(r.kind == "node" for r in rows)
         for ver, mode in ((10, "between"), (20, "during")):

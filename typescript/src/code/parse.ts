@@ -19,7 +19,7 @@ import {
 import type { Binding, Declaration, FileModel, Request, Route, SourceFile, Span } from "./model.js";
 import { readEmitters, readPointers } from "./possible.js";
 import { QUERIES } from "./queries.js";
-import { cleanType, shapeType } from "./resolve.js";
+import { ARROW, cleanType, closeOf, ELEMS, NULLS, shapeType, splitTop } from "./resolve.js";
 
 type TreeSitter = typeof import("web-tree-sitter");
 
@@ -160,6 +160,20 @@ function resolutionQuery(language: string, key: "queries" | "possible" = "querie
   }
   return loading;
 }
+const WRAPPING = new Set(["typescript", "tsx", "javascript"]);
+const WRAP_DEPTH = 64;
+const WRAPPERS = new Set([
+  "parenthesized_expression",
+  "non_null_expression",
+  "as_expression",
+  "satisfies_expression",
+  "type_assertion",
+]);
+const LINKS = new Set(["identifier", "this", "super", "member_expression", "subscript_expression", "call_expression"]);
+const CALLED_FIELD = new Map([
+  ["call_expression", "function"],
+  ["new_expression", "constructor"],
+]);
 
 class Text {
   readonly lows: number[] | null;
@@ -809,6 +823,110 @@ function callee(spec: CallSpec | null, node: Node, text: Text, read = (n: Node):
 }
 
 /**
+ * Whether an expression can be read as part of a callee once the parentheses around it are gone.
+ *
+ * @param node (Node): the expression.
+ * @return (boolean): true for a name, a member, a call, or another wrapper; false for new without arguments.
+ */
+function links(node: Node): boolean {
+  if (node.type === "new_expression") return node.childForFieldName("arguments") !== null;
+  return WRAPPERS.has(node.type) || LINKS.has(node.type);
+}
+
+/**
+ * The type an assertion names, by its outer name when it is generic: Box for Box<Item>.
+ *
+ * @param written (string): the type as written.
+ * @return (string): the descriptor (see cleanType), or "" when the text names no single type.
+ */
+function assertedType(written: string): string {
+  const parts = splitTop(written, "|").filter((part) => !NULLS.has(part));
+  const kept = parts.length === 1 ? parts[0]! : written;
+  const start = kept.indexOf("<");
+  if (start < 0 || ELEMS.test(kept) || closeOf(kept.replaceAll("=>", ARROW), start) !== kept.length - 1) {
+    return cleanType(written);
+  }
+  return cleanType(kept.slice(0, start));
+}
+
+/**
+ * The callee without the parentheses, "!", and type assertions around it and around what it is called on.
+ *
+ * A receiver that is asserted to be of a type gives "|<type>|<members after it>|<callee without wrappers>". The last
+ * part is "" when the assertion replaces another one, so the declared type says nothing about the value.
+ *
+ * @param target (Node | null): the callee expression of a TypeScript or JavaScript call.
+ * @param text (Text): the file text.
+ * @return (string): the callee, or "" when nothing wraps it or a call it is chained on asserts its own receiver's type.
+ */
+function plainCallee(target: Node | null, text: Text): string {
+  const cuts: [number, number][] = [];
+  let asserted: [string, number] | null = null;
+  let member = -1;
+  let plain = true;
+  let chained = false;
+  let recast = false;
+  let node = target;
+  for (let i = 0; i < WRAP_DEPTH && node !== null; i++) {
+    if (WRAPPERS.has(node.type)) {
+      const parts: Node[] = namedChildren(node).filter((c) => c.type !== "comment");
+      if (!parts.length || (node.type === "parenthesized_expression" && !(parts.length === 1 && links(parts[0]!)))) {
+        break;
+      }
+      const angled = node.type === "type_assertion";
+      const core: Node = angled ? parts[parts.length - 1]! : parts[0]!;
+      if (parts.length === 2 && node.type !== "satisfies_expression" && member >= 0) {
+        const named = assertedType(angled ? text.node(parts[0]!).slice(1, -1) : text.node(parts[1]!));
+        if (recast) plain = false;
+        else if (named !== "type:any" && named !== "type:unknown") {
+          if (chained && named) return "";
+          recast = true;
+          asserted = named ? [named, member] : null;
+        }
+      }
+      cuts.push([node.startIndex, core.startIndex], [core.endIndex, node.endIndex]);
+      if (!links(core)) {
+        plain = false;
+        break;
+      }
+      node = core;
+    } else if (node.type === "member_expression" || node.type === "subscript_expression") {
+      node = node.childForFieldName("object");
+      member = node?.endIndex ?? -1;
+    } else if (CALLED_FIELD.has(node.type)) {
+      node = node.childForFieldName(CALLED_FIELD.get(node.type)!);
+      chained = true;
+    } else break;
+  }
+  if (target === null || !cuts.length) return "";
+  cuts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const left = (from: number): string => {
+    let out = "";
+    let at = from;
+    for (const [start, end] of cuts) {
+      out += text.text.slice(at, Math.max(at, start));
+      at = Math.max(at, end);
+    }
+    return clean(out + text.text.slice(at, target.endIndex), LIMITS.callee);
+  };
+  const whole = plain ? left(target.startIndex) : "";
+  return asserted !== null ? `|${asserted[0]}|${left(asserted[1])}|${whole}` : whole;
+}
+
+/**
+ * The callee of a call without what wraps it, for a language that can wrap one.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param node (Node): the call node.
+ * @param text (Text): the file text.
+ * @return (string): the callee, or "" when nothing wraps it (see plainCallee).
+ */
+function unwrapped(t: LanguageSpec, node: Node, text: Text): string {
+  const field = WRAPPING.has(t.id) ? CALLED_FIELD.get(node.type) : undefined;
+  return field !== undefined ? plainCallee(node.childForFieldName(field), text) : "";
+}
+
+/**
  * Count the arguments a call passes, trailing lambdas included.
  *
  * @param t (LanguageSpec): the language tables, whose "arguments" entry names the argument list and lambda types.
@@ -1149,7 +1267,7 @@ function guarded(check: Node, text: Text): Span | null {
 function describe(t: LanguageSpec, node: Node, text: Text): string {
   if (isCall(t, node)) {
     const spec = own(t.calls, node.type) ?? null;
-    const called = spec?.element ? "" : clean(callee(spec, node, text), LIMITS.callee);
+    const called = spec?.element ? "" : unwrapped(t, node, text) || clean(callee(spec, node, text), LIMITS.callee);
     return called ? `call:${called}` : "";
   }
   if (node.type === "class") {
@@ -2129,6 +2247,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
           id: "",
           args: arity(t, node),
           label: labels.of(own(t.calls, node.type) ?? null, node),
+          plain: unwrapped(t, node, text),
         });
       }
       if (kinds.has("import")) {

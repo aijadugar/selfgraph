@@ -135,7 +135,7 @@ def test_cli_schema_prints_and_exports_the_stored_schema(capsys, tmp_path):
 def test_import_snapshot_restores_the_stored_schema_only_into_a_graph_without_one():
     source = new_graph(namespace=unique_ns("stored-schema"), schema=SCHEMA)
     run(source.entities.create("Ann", "Person"))
-    rows = run(source.export_snapshot())
+    rows = run(source.export_snapshot(allow_inconsistent=True))
     nodes = sum(row.kind == "node" for row in rows)
     assert [row.label for row in rows if getattr(row, "label", None) == "GraphSchema"] == ["GraphSchema"]
     bare = new_graph(namespace=unique_ns("stored-schema"))

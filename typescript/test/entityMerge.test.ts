@@ -839,6 +839,24 @@ function suite(spec: StoreSpec) {
     });
     expect((await g.entities.merge("org:acme", ACME_W)).merges[0]!.survivor_id).toBe("org:acme");
   });
+
+  it("brings back a decision alternative the merge folded", async () => {
+    const g = open();
+    for (const name of ["Fjord Tiles", "Azulejos Lisboa", "Azulejos Porto"]) {
+      await g.entities.create(name, "Company");
+    }
+    const options = ["company:azulejos-lisboa", "company:azulejos-porto"];
+    const decision = await g.decisions.create("Pick the tiles", {
+      outcome_entity: "company:fjord-tiles",
+      alternative_entities: options,
+    });
+    const merged = await g.entities.merge(options[0]!, options[1]!);
+    expect((await g.decisions.get(decision.id))!.alternative_entities).toEqual(options.slice(0, 1));
+
+    await g.entities.unmerge(merged.merges[0]!.id);
+
+    expect((await g.decisions.get(decision.id))!.alternative_entities).toEqual(options);
+  });
 }
 
 await forEachStore("entities.merge", suite);

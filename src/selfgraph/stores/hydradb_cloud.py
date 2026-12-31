@@ -209,7 +209,7 @@ class HydraDBCloudStore(AutoCommitStore, CypherPrimitives):
         @param params (Mapping[str, Any] | None): its parameters.
         @return (CypherResult): the rows of every request.
         """
-        check_lease(_HELD.get(), self, f"HydraDB database {self._target['database']}")
+        self._require_lease()
         body = self._body(query, params)
         given = params or {}
         key = next((k for k in _SPLIT_PARAMS if len(given.get(k) or ()) > 1), None)
@@ -236,8 +236,22 @@ class HydraDBCloudStore(AutoCommitStore, CypherPrimitives):
         @param max_rows (int | None): most rows it may return, which the graph checks on the result.
         @return (CypherResult): the rows.
         """
-        check_lease(_HELD.get(), self, f"HydraDB database {self._target['database']}")
+        self._require_lease()
         return await self._send(self._body(query, params), managed=False)
+
+    def _scope(self) -> object:
+        """What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+
+        @return (object): a value every store object on the same server graph shares.
+        """
+        return ("hydradb-cloud", self._host, self._path, *self._target.values())
+
+    def _require_lease(self) -> None:
+        """Fail when the write lease this store holds has expired or passed to another writer.
+
+        @return (None): nothing; raises TransientError with code write_conflict.
+        """
+        check_lease(_HELD.get(), self, f"HydraDB database {self._target['database']}")
 
     @asynccontextmanager
     async def _hold_writers(self) -> AsyncIterator[None]:

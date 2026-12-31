@@ -124,10 +124,10 @@ import { decodeEvidence } from "./serde.js";
 import {
   checkSnapshot,
   dropRows,
+  exportRows,
   restoreRows,
   type SnapshotImport,
   type SnapshotRow,
-  snapshotRows,
   snapshotSchema,
 } from "./snapshot.js";
 import {
@@ -186,6 +186,11 @@ export interface DropNamespaceOptions {
 }
 
 const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
+
+export interface ExportSnapshotOptions {
+  /** Export from any store without waiting for or holding writers, so a write during the export can leave an old row beside a new one. */
+  allow_inconsistent?: boolean | undefined;
+}
 
 export interface ImportSnapshotOptions {
   replace?: boolean | undefined;
@@ -586,7 +591,10 @@ export class SelfGraph {
     let result: CypherResult;
     let writes = cypherWrites(query);
     try {
-      result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+      result = await this.graph.read((store) => {
+        const run = () => store.runCypher(query, params, { timeout, max_rows });
+        return writes && store.lockRefreshesReads === false ? (store as GraphStore).transaction(run) : run();
+      });
       writes ||= Object.keys(result.counters).length > 0;
     } finally {
       this.graph.seedIndex.clear();
@@ -931,12 +939,16 @@ export class SelfGraph {
   /**
    * Export every stored row of the namespace, for a backup that importSnapshot restores in full.
    *
-   * Unlike exportFacts, the snapshot keeps retired relation versions, sources with their versions and passages, evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph answers as_of, known_at, and passage search as the original did.
+   * Unlike exportFacts, the snapshot keeps retired relation versions, sources with their versions and passages, evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph answers as_of, known_at, and passage search as the original did. Every row comes from one committed state: SQLite reads in one transaction, and Kuzu, LadybugDB, HydraDB, and FalkorDB keep SelfGraph's writers waiting until the rows are read. Any other store throws StoreError with code inconsistent_snapshot before it reads.
    *
+   * @param options (ExportSnapshotOptions): allow_inconsistent exports from any store without waiting or holding writers, so a write during the export can leave an old row beside a new one.
    * @return (SnapshotRow[]): the header row, node and edge rows, then the end row with their counts.
    */
-  async exportSnapshot(): Promise<SnapshotRow[]> {
-    return this.graph.read((store, ns) => snapshotRows(store, ns));
+  async exportSnapshot(options: ExportSnapshotOptions = {}): Promise<SnapshotRow[]> {
+    checkOptions("export_snapshot", options, ["allow_inconsistent"]);
+    const allow = options.allow_inconsistent ?? false;
+    requireBool("allow_inconsistent", allow);
+    return this.graph.read((store, ns) => exportRows(store, ns, allow));
   }
 
   /**

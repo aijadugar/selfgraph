@@ -3,6 +3,7 @@ import { ValidationError } from "../errors.js";
 import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId, textDigest } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { activeGenTrack } from "../internal/execution.js";
+import { loadsStored } from "../internal/json.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
 import { countMethods } from "../internal/telemetry.js";
 import { now } from "../internal/time.js";
@@ -249,7 +250,8 @@ interface RunOutput {
 type SourceState = [Map<string, Record<string, unknown>>, Map<string, string[]>];
 
 /**
- * Read the linked versions no other version replaced of many sources at once, oldest first per source.
+ * Read the linked versions no other version replaced of many sources at once, oldest first per source, without those a
+ * stopped run left unfinished.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
@@ -261,27 +263,28 @@ async function currentVersions(
   ns: string,
   sourceIds: string[],
 ): Promise<Map<string, string[]>> {
-  if (sourceIds.length === 1) {
-    const source = sourceIds[0]!;
-    const current = await ops.currentVersions(store, ns, source);
-    return current.length ? new Map([[source, current]]) : new Map();
-  }
-  const sources = new Map(sourceIds.map((source) => [sourceNodeId(source), source]));
   const linked = new Map<string, string>();
-  for (const from_in of ops.batches([...sources.keys()])) {
-    const links = await ops.allEdges(store, ns, {
-      from_label: L_SOURCE,
-      to_label: L_SOURCE_VERSION,
-      type: R_HAS_VERSION,
-      from_in,
-    });
-    for (const edge of links) linked.set(edge.to_id, sources.get(edge.from_id)!);
+  let rows: Record<string, unknown>[];
+  if (sourceIds.length === 1) {
+    rows = await ops.versionsOf(store, ns, sourceIds[0]!);
+    for (const row of rows) linked.set(String(row.id), sourceIds[0]!);
+  } else {
+    const sources = new Map(sourceIds.map((source) => [sourceNodeId(source), source]));
+    for (const from_in of ops.batches([...sources.keys()])) {
+      const links = await ops.allEdges(store, ns, {
+        from_label: L_SOURCE,
+        to_label: L_SOURCE_VERSION,
+        type: R_HAS_VERSION,
+        from_in,
+      });
+      for (const edge of links) linked.set(edge.to_id, sources.get(edge.from_id)!);
+    }
+    rows = [...(await ops.nodesById(store, ns, L_SOURCE_VERSION, [...linked.keys()])).values()];
   }
-  const rows = [...(await ops.nodesById(store, ns, L_SOURCE_VERSION, [...linked.keys()])).values()];
   const versions = new Map<string, string[]>();
   rows.sort((a, b) => comparePy(String(a.created_at), String(b.created_at)) || comparePy(String(a.id), String(b.id)));
   for (const row of rows) {
-    if (row.replaced_by != null || linked.get(String(row.id)) !== row.source_id) continue;
+    if (row.replaced_by != null || row.unfinished || linked.get(String(row.id)) !== row.source_id) continue;
     const id = String(row.source_id);
     versions.set(id, [...(versions.get(id) ?? []), String(row.id)]);
   }
@@ -289,7 +292,8 @@ async function currentVersions(
 }
 
 /**
- * Pick the sources with something to retire: a version no other replaced, linked or left unlinked by a stopped run.
+ * Pick the sources with something to retire: a version no other replaced, linked or left unlinked by a stopped run,
+ * or left unfinished by one. A damaged history of any version refuses the write that is about to replace them.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
@@ -297,8 +301,12 @@ async function currentVersions(
  * @return (Set<string>): the ids of the sources that hold such a version.
  */
 export async function heldSources(store: GraphPrimitives, ns: string, sourceIds: string[]): Promise<Set<string>> {
-  const rows = await ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", sourceIds);
-  return new Set(rows.filter((row) => row.replaced_by == null).map((row) => String(row.source_id)));
+  const held = new Set<string>();
+  for (const row of await ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", sourceIds)) {
+    loadsStored(row, "replacements_json", [], "array");
+    if (ops.retirable(row)) held.add(String(row.source_id));
+  }
+  return held;
 }
 
 class SourceTaken extends Error {}
@@ -755,8 +763,17 @@ export class Code {
     return selected !== null ? new Set((await this.indexed()).values()) : undefined;
   }
 
+  /** Read the paths of the files a stopped run was writing or retiring. */
+  private async unfinished(): Promise<string[]> {
+    const rows = await this.graph.read((store, ns) =>
+      ops.nodesWhere(store, ns, L_SOURCE_VERSION, "unfinished", [true]),
+    );
+    return [...new Set(rows.map((row) => String(row.source_id)))];
+  }
+
   /**
-   * Read the path of every file entity an earlier run wrote.
+   * Read the path of every file entity an earlier run wrote, with those a stopped run left without their properties or
+   * did not write yet.
    *
    * @return (Map<string, string>): each path by file entity id.
    */
@@ -764,11 +781,18 @@ export class Code {
     const listed = await this.graph.read((store, ns) =>
       ops.scan((skip, limit) => ops.listEntities(store, ns, { type: "File", skip, limit, placeholder: false })),
     );
-    return new Map(
-      listed.flatMap(({ id, properties }): [string, string][] =>
+    const open = await this.unfinished();
+    const rows = await this.graph.read((store, ns) => ops.nodesWhere(store, ns, L_EVIDENCE, "source_id", open));
+    return new Map([
+      ...rows.flatMap((row): [string, string][] => {
+        const stated = ops.evidenceValues(row).properties ?? {};
+        const path = String(row.source_id);
+        return stated.path === path && Object.hasOwn(stated, "digest") ? [[String(row.target_id), path]] : [];
+      }),
+      ...listed.flatMap(({ id, properties }): [string, string][] =>
         typeof properties.path === "string" && Object.hasOwn(properties, "digest") ? [[id, properties.path]] : [],
       ),
-    );
+    ]);
   }
 
   /**
@@ -817,25 +841,35 @@ export class Code {
         facts.map(([model]) => model.source.source_id),
       ),
     );
+    const unfinished = new Set(await this.unfinished());
+    const same = new Set(
+      facts
+        .filter(([{ id, source }, fact]) => {
+          const props = stored.get(id);
+          const current = versions.get(source.source_id) ?? [];
+          return (
+            !unfinished.has(source.source_id) &&
+            current.length === 1 &&
+            current[0] === sourceVersionId(source.source_id, textDigest(source.text)) &&
+            props !== undefined &&
+            decodeEntity(props).properties.digest === fact.entities[0]!.properties.digest
+          );
+        })
+        .map(([model]) => model.source.source_id),
+    );
+    const changed = facts.map(([model]) => model.source.source_id).filter((path) => !same.has(path));
+    await this.graph.read((store, ns) => heldSources(store, ns, changed));
     for (const [model, fact] of facts) {
       const source = model.source;
       const path = source.source_id;
-      const version = sourceVersionId(path, textDigest(source.text));
       const current = versions.get(path) ?? [];
       const counts = { entities: fact.entities.length, relations: fact.relations.length };
-      const props = stored.get(model.id);
-      const digest = fact.entities[0]!.properties.digest;
-      if (
-        current.length === 1 &&
-        current[0] === version &&
-        props !== undefined &&
-        decodeEntity(props).properties.digest === digest
-      ) {
+      if (same.has(path)) {
         files.push({
           path,
           status: "unchanged",
           language: source.language,
-          source_version: version,
+          source_version: current[0]!,
           ...counts,
           source_diff: null,
         });
@@ -859,6 +893,7 @@ export class Code {
             warnings: [],
             replace_source: true,
             restated: true,
+            stopped: unfinished.has(path),
           },
           null,
           null,
@@ -965,7 +1000,7 @@ export class Code {
         this.graph.write(async (tx, ns) => {
           await ops.lockKeys(tx, ns, [sourceNodeId(path)]);
           await requireOwn(tx, ns, path);
-          return ops.removeSource(tx, ns, path, at, at, settle);
+          return ops.removeSource(tx, ns, path, at, at, settle, true, new Set(), true);
         }),
       );
       if (removed === null) continue;

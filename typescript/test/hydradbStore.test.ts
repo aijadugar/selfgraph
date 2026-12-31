@@ -646,6 +646,27 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it.runIf(spec.name === "hydradb")("fails a snapshot read that lost its lease", async () => {
+    const [store, thief] = [spec.make() as HydraDBStore, spec.make() as HydraDBStore];
+    (store as unknown as { leaseMs: number }).leaseMs = 300;
+    const lease = thief as unknown as {
+      lease(): Promise<{ fence: number }>;
+      setLease(fence: number, holder: string): Promise<boolean>;
+      passLease(token: string, holder: string): Promise<number | null>;
+    };
+    try {
+      const read = store.readSnapshot(async () => {
+        await lease.setLease((await lease.lease()).fence + 1, "thief");
+        await new Promise((r) => setTimeout(r, 300));
+      });
+      await expect(read).rejects.toMatchObject({ code: "write_conflict" });
+      await lease.passLease("thief", "");
+    } finally {
+      await store.close();
+      await thief.close();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("refuses the writes of a write stalled past its lease", async () => {
     const store = spec.make() as HydraDBStore;
     (store as unknown as { leaseMs: number }).leaseMs = 300;
@@ -1044,7 +1065,9 @@ await other.close();`;
       });
       await runner._run(`MATCH ()-[r:RELATES]->() WHERE NOT r.ns <> $ns REMOVE r.\`${key}\``, { ns });
       expect((await reader.relations.list()).items).toHaveLength(2);
-      expect((await reader.exportSnapshot()).filter((row) => row.kind === "edge")).toHaveLength(2);
+      expect(
+        (await reader.exportSnapshot({ allow_inconsistent: true })).filter((row) => row.kind === "edge"),
+      ).toHaveLength(2);
       const walked = await store.matchEdges(ns, { from_label: "Entity" });
       expect(walked).toHaveLength(2);
       expect(walked).toEqual(await store.matchEdges(ns, { from_label: "Entity", equals: { ns } }));

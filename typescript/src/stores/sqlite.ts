@@ -563,6 +563,25 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return this.atomic(() => fn(this));
   }
 
+  /**
+   * Read the file on a connection of its own, in one read transaction, so every read sees one committed state. Writers go on meanwhile. An in-memory database has one connection, so its writers wait instead.
+   *
+   * @param fn ((reader: GraphPrimitives) => Promise<T>): the reads.
+   * @return (Promise<T>): their result.
+   */
+  override async readSnapshot<T>(fn: (reader: GraphPrimitives) => Promise<T>): Promise<T> {
+    if (this.path === ":memory:") return super.readSnapshot(fn);
+    const reader = new SQLiteStore(this.path, { read_only: true, busyTimeout: this.busyTimeout });
+    try {
+      reader.db.exec("BEGIN");
+      reader.inTransaction = true;
+      await reader.read("SELECT 1 FROM sqlite_master LIMIT 1");
+      return await fn(reader);
+    } finally {
+      await reader.close();
+    }
+  }
+
   private schemaNames(): Set<unknown> {
     return new Set(this.rows("SELECT name FROM sqlite_master").map((r) => r.name));
   }

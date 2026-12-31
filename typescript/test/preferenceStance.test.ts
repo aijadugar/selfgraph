@@ -845,6 +845,103 @@ function suite(spec: StoreSpec) {
     expect(counts[0]).toBe(counts[1]);
   });
 
+  it("ends an opposite stance where the restated one starts", async () => {
+    const entities = [
+      { type: "Team", name: "Core" },
+      { type: "Tool", name: "Slack" },
+    ];
+    const [liked, avoided] = (["preference", "disinterest"] as const).map((s) =>
+      preferenceId("team:core", s, "chat", "tool:slack"),
+    ) as [string, string];
+    const state = (g: SelfGraph, stance: "preference" | "disinterest", year: number) => {
+      const pref = { subject_entity: "team:core", key: "chat", value_entity: "tool:slack", stance };
+      const facts = { preferences: [{ ...pref, event_time: `${year}-01-01` }] };
+      return g.insert.facts(facts, { source_id: `note-${stance}-${year}` });
+    };
+    const ids = async (g: SelfGraph) => (await g.preferences.list()).items.map((p) => p.id);
+
+    for (const order of [
+      [2018, 2022, 2020],
+      [2020, 2022, 2018],
+      [2022, 2018, 2020],
+      [2018, 2022, 2018],
+    ]) {
+      const g = open();
+      await g.insert.facts({ entities });
+      const written = [];
+      for (const [index, year] of order.entries()) {
+        const stance = year === 2018 && order.indexOf(year) === index ? "preference" : "disinterest";
+        written.push((await state(g, stance, year)).created_at);
+      }
+
+      const read = { as_of: "2021-01-01" };
+      const { context } = await g.retrieve("what does Core think of Slack", read);
+      expect(context).toContain("Core avoids Slack");
+      expect(context).not.toContain("Core prefers Slack");
+      expect(await g.preferences.get(avoided, read)).not.toBeNull();
+      expect(await g.preferences.get(liked, read)).toBeNull();
+      if (order.join() === "2018,2022,2020") {
+        expect(await g.preferences.get(liked, { ...read, known_at: written[1] })).not.toBeNull();
+      }
+    }
+
+    const g = open();
+    await g.insert.facts({ entities });
+    const last: Array<["preference" | "disinterest", number]> = [
+      ["disinterest", 2022],
+      ["preference", 2018],
+      ["disinterest", 2019],
+      ["preference", 2021],
+    ];
+    for (const [stance, year] of last) await state(g, stance, year);
+    expect(await ids(g)).toEqual([avoided]);
+    expect(await g.preferences.get(liked, { as_of: "2020-01-01" })).toBeNull();
+  });
+
+  it("holds one of two opposite stances at a time when they are restated across revisions", async () => {
+    const [liked, avoided] = (["preference", "disinterest"] as const).map((s) =>
+      preferenceId("team:core", s, "chat", "tool:slack"),
+    ) as [string, string];
+    const g = open();
+    const entities = [
+      { type: "Team", name: "Core" },
+      { type: "Tool", name: "Slack" },
+    ];
+    await g.insert.facts({ entities });
+    const stated = [
+      ["preference", 2018, null],
+      ["disinterest", 2022, null],
+      ["preference", 2024, null],
+      ["disinterest", 2020, 0.5],
+    ] as const;
+    for (const [stance, year, strength] of stated) {
+      const pref = { subject_entity: "team:core", key: "chat", value_entity: "tool:slack", stance, strength };
+      const facts = { preferences: [{ ...pref, event_time: `${year}-01-01` }] };
+      await g.insert.facts(facts, { source_id: `note-${stance}-${year}` });
+    }
+
+    const held = [];
+    for (const year of [2019, 2021, 2023, 2025]) {
+      for (const id of [liked, avoided]) {
+        if ((await g.preferences.get(id, { as_of: `${year}-06-01` })) !== null) held.push([year, id]);
+      }
+    }
+    expect(held).toEqual([
+      [2019, liked],
+      [2021, avoided],
+      [2023, avoided],
+      [2025, liked],
+    ]);
+
+    const said = async (valid_from: string, valid_to: string) => {
+      const { context } = await g.retrieve("what does Core think of Slack", { valid_from, valid_to });
+      return ["prefers", "avoids"].filter((word) => context.includes(`Core ${word} Slack`));
+    };
+    expect(await said("2021-01-01", "2022-01-01")).toEqual(["avoids"]);
+    expect(await said("2019-01-01", "2021-01-01")).toEqual(["prefers", "avoids"]);
+    expect(await said("2023-01-01", "2025-01-01")).toEqual(["prefers", "avoids"]);
+  });
+
   it.each([1, 2])(
     "correct revision %i keeps the opposite stance retired from the preference start",
     async (revision) => {

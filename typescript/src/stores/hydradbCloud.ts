@@ -211,7 +211,7 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
    * @return (CypherResult): the rows of every request.
    */
   protected async _run(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
-    checkLease(held.getStore(), this, `HydraDB database ${this.target.database}`);
+    this.requireLease();
     const body = this.encode(query, params);
     const key = SPLIT_PARAMS.find((name) => ((params?.[name] as unknown[] | undefined)?.length ?? 0) > 1);
     if (body.length <= MAX_BODY_BYTES || key === undefined) return this.send(body);
@@ -235,8 +235,22 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
     params?: Record<string, JsonValue> | null,
     _limits: CypherLimits = {},
   ): Promise<CypherResult> {
-    checkLease(held.getStore(), this, `HydraDB database ${this.target.database}`);
+    this.requireLease();
     return this.send(this.encode(query, params), false);
+  }
+
+  /**
+   * What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+   *
+   * @return (unknown): a value every store object on the same server graph shares.
+   */
+  override writeScope(): unknown {
+    return `hydradb-cloud ${JSON.stringify([this.uri, this.target])}`;
+  }
+
+  /** Fail when the write lease this store holds has expired or passed to another writer. */
+  override requireLease(): void {
+    checkLease(held.getStore(), this, `HydraDB database ${this.target.database}`);
   }
 
   /**

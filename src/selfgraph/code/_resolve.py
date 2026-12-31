@@ -368,7 +368,7 @@ class _File:
             if sym.decl.exported:
                 self.exports.setdefault(sym.name, []).append(sym)
         self.order = sorted(self.syms, key=lambda s: (s.decl.span.start, -s.decl.span.end))
-        self.arities = {(c.span.start, c.callee): c.args for c in model.calls}
+        self.arities = {(c.span.start, c.plain or c.callee): c.args for c in model.calls}
         self.narrows: list[Binding] = []
         self.typing: list[Binding] = []
         self.spaces: dict[str, _Sym] = {}
@@ -2172,6 +2172,26 @@ class _Resolver:
             f, offset, receiver, segs[-1], args, receiver is None or receiver[0] == "obj"
         )
 
+    def _asserted(self, f: _File, offset: int, callee: str, depth: int, args: int) -> tuple[_Sym, str] | None:
+        """Resolve a member of a receiver that a type assertion gives a type, such as (value as Box).render.
+
+        @param f (_File): the file.
+        @param offset (int): where the call is.
+        @param callee (str): the asserted type, the members after it, and the callee without wrappers, each after "|".
+        @param depth (int): the type-flow depth so far.
+        @param args (int): the argument count of the call, -1 when it is not known.
+        @return (tuple[_Sym, str] | None): the member of the asserted type, or when that type is not in the roots, what
+            the callee without wrappers reaches.
+        """
+        _, named, members, plain = callee.split("|", 3)
+        receiver = self._eval(f, offset, named, depth + 1)
+        if receiver is None:
+            return self._resolve(f, offset, plain, depth + 1, args) if plain else None
+        segs = self._segments(f, members)
+        for seg in segs[:-1]:
+            receiver = self._field(receiver[1], seg, depth + 1) if receiver and receiver[0] == "obj" else None
+        return self._final(f, receiver, segs[-1], "member", args) if segs else None
+
     def _extension(
         self,
         f: _File,
@@ -2295,6 +2315,8 @@ class _Resolver:
         if depth > _DEPTH:
             self.deep = True
             return None
+        if callee.startswith("|"):
+            return self._asserted(f, offset, callee, depth, args)
         if ")" in callee:
             return self._chain(f, offset, callee, depth, args)
         mark = f.r.get("absolute")
@@ -2528,7 +2550,8 @@ class _Resolver:
                         out.append(ResolvedEdge(f.sid, model.id, rtype, target.model.id, ref.span, ref.excerpt, "path"))
             out.extend(heritage.get(f.sid, []))
             for call in model.calls:
-                segs = self._segments(f, call.callee) if mappings else []
+                callee = call.plain or call.callee
+                segs = self._segments(f, callee) if mappings else []
                 if len(segs) >= 2 and call.caller is not None and model.declarations[call.caller].kind in FUNC_KINDS:
                     manager = segs[-2] if len(segs) >= 3 and segs[-2] in ("objects", "query") else ""
                     receiver = self._receiver(f, call.span.start, segs[:-2] if manager else segs[:-1], 0)
@@ -2581,9 +2604,9 @@ class _Resolver:
                                     "member",
                                 )
                             )
-                found = self._resolve(f, call.span.start, call.callee, 0, call.args)
+                found = self._resolve(f, call.span.start, callee, 0, call.args)
                 if found is None and re.match(r"(?a)new\s", call.excerpt):
-                    found = self._type(f, call.span.start, call.callee)
+                    found = self._type(f, call.span.start, callee)
                 if found is None or found[0].kind == "namespace" or (found[0].kind == "type" and f.r.get("traits")):
                     continue
                 target, how = found

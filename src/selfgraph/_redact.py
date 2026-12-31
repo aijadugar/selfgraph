@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Iterator, Sequence
+from functools import lru_cache
 from itertools import groupby, zip_longest
 from typing import TypeVar
 
@@ -18,6 +19,13 @@ _Quoted = TypeVar("_Quoted", Evidence, EvidenceInput)
 _NAME = r"""\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])["']?[ \t]*"""
 _QUOTED = r'"[^"\r\n]+"|' + r"'[^'\r\n]+'"
 _VALUE = r"""[^ \t\r\n"'`,;&()]"""
+_JWT = ("", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]")
+_EQUALS = (
+    _NAME + r"=[ \t]*",
+    _QUOTED + rf"""|(?![=>\[])(?={_VALUE}*[0-9])(?={_VALUE}*[A-Za-z]){_VALUE}{{6,}}(?![^ \t\r\n"'`,;&)])""",
+    "[redacted]",
+)
+_COLON = (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_VALUE}*[0-9]){_VALUE}{{8,}}", "[redacted]")
 PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"<private>[\s\S]*?(?:</private>|(?![\s\S]))", "[private]"),
     (
@@ -43,7 +51,7 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"\bhf_[A-Za-z0-9]{30,}", "[redacted]"),
     ("", r"\bnpm_[A-Za-z0-9]{36,}", "[redacted]"),
     ("", r"\bpypi-[A-Za-z0-9_-]{50,}", "[redacted]"),
-    ("", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]"),
+    _JWT,
     ("", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}", "[redacted]"),
     ("", r"\bya29\.[A-Za-z0-9_-]{20,}", "[redacted]"),
     ("", r"\bdo[opr]_v1_[a-f0-9]{64}", "[redacted]"),
@@ -80,26 +88,84 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
         "[redacted]",
     ),
     (r"[?&;]sig=", r"(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"),
-    (
-        _NAME + r"=[ \t]*",
-        _QUOTED + rf"""|(?![=>\[])(?={_VALUE}*[0-9])(?={_VALUE}*[A-Za-z]){_VALUE}{{6,}}(?![^ \t\r\n"'`,;&)])""",
-        "[redacted]",
-    ),
-    (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_VALUE}*[0-9]){_VALUE}{{8,}}", "[redacted]"),
+    _EQUALS,
+    _COLON,
 )
 _FLAGS = re.ASCII | re.IGNORECASE
+_RUNS = tuple(
+    (re.compile(start, _FLAGS), re.compile(run, _FLAGS), re.compile(f"({row[0]})({row[1]})", _FLAGS))
+    for row, start, run in (
+        (_JWT, r"\beyJ", "[A-Za-z0-9_-]*"),
+        (_EQUALS, _EQUALS[0], rf"(?![=>\[]){_VALUE}*"),
+        (_COLON, _COLON[0], f"{_VALUE}*"),
+    )
+)
+_MAX_LIVE = 8
+_KEYED = r"""(?:key|secret|token|password|passwd|pwd)["']?[ \t]*"""
+_HINTS: tuple[tuple[str, ...] | re.Pattern[str], ...] = (
+    ("<private>",),
+    ("-----begin",),
+    ("://",),
+    ("bearer",),
+    ("authorization:",),
+    ("sk-",),
+    ("k_live_", "k_test_"),
+    ("gho_", "ghp_", "ghr_", "ghs_", "ghu_"),
+    ("github_pat_",),
+    ("glpat-", "glrt-", "gldt-", "glptt-"),
+    ("xox",),
+    ("akia", "asia"),
+    ("aiza",),
+    ("whsec_",),
+    (":aa",),
+    ("xapp-",),
+    ("hf_",),
+    ("npm_",),
+    ("pypi-",),
+    (".eyj",),
+    ("sg.",),
+    ("ya29.",),
+    ("_v1_",),
+    ("shpat_", "shpca_", "shppa_", "shpss_"),
+    ("dapi",),
+    ("gsk_",),
+    ("lin_api_", "lin_oauth_"),
+    ("gocspx-",),
+    ("hvb.", "hvr.", "hvs."),
+    ("atatt3",),
+    ("ntn_",),
+    ("secret_",),
+    ("sbp_",),
+    ("pmak-",),
+    ("r8_",),
+    re.compile(r"sk[a-f0-9]{32}"),
+    ("sk.eyj",),
+    re.compile(r"\.[a-z0-9_-]{6}\."),
+    ("age-secret-key-1",),
+    ("dp.",),
+    ("key-",),
+    ("hooks.slack.com/services/",),
+    (".com/api/webhooks/",),
+    ("authorization",),
+    ('auth"', "auth'"),
+    ("sig=",),
+    re.compile(_KEYED + "="),
+    re.compile(_KEYED + ":"),
+)
 _TAG = re.compile("</?private>", _FLAGS)
 _TICKS = re.compile(r"(?<!\\)(?:\\\\)*(\\?)(`+)|(?:\r\n|\n|\r)(?=([ \t]*[\r\n])?)")
 _FENCE = re.compile(r"[ \t>]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)*(`{3,}|~{3,})([^\r\n]*)")
 
 
-def _branches() -> list[tuple[str, str, str]]:
+def _branches(chosen: Sequence[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
     """Join each run of prefix patterns under one word boundary, so a scan tests the boundary once per position.
 
-    @return (list[tuple[str, str, str]]): the shared patterns to compile, in the same order of preference.
+    @param chosen (Sequence[tuple[str, str, str]]): rows of PATTERNS, in order.
+    @return (list[tuple[str, str, str]]): the shared patterns to compile in one scan, in the same order of preference.
     """
+    joined = [row for row in chosen if row not in (_JWT, _EQUALS, _COLON)]
     out: list[tuple[str, str, str]] = []
-    for prefixed, rows in groupby(PATTERNS, lambda row: not row[0] and row[1].startswith(r"\b")):
+    for prefixed, rows in groupby(joined, lambda row: not row[0] and row[1].startswith(r"\b")):
         if prefixed:
             out.append(("", r"\b(?:" + "|".join(secret[2:] for _, secret, _ in rows) + ")", "[redacted]"))
         else:
@@ -107,7 +173,34 @@ def _branches() -> list[tuple[str, str, str]]:
     return out
 
 
-_BRANCHES = _branches()
+def _live(lowered: str) -> tuple[int, ...]:
+    """Find the patterns whose fixed part a text holds. No other pattern can match it.
+
+    @param lowered (str): the text in lowercase.
+    @return (tuple[int, ...]): their places in PATTERNS.
+    """
+    return tuple(
+        place
+        for place, hint in enumerate(_HINTS)
+        if (any(part in lowered for part in hint) if isinstance(hint, tuple) else hint.search(lowered))
+    )
+
+
+@lru_cache(maxsize=256)
+def _shared(live: tuple[int, ...]) -> tuple[re.Pattern[str], list[tuple[str, str, str]]]:
+    """Compile patterns and the starts of the run rules among them into one scan, on first use to keep imports fast.
+
+    @param live (tuple[int, ...]): places in PATTERNS, at least one.
+    @return (tuple[re.Pattern[str], list[tuple[str, str, str]]]): the scan, whose match is empty where a run rule may
+        start, and the joined patterns behind its groups.
+    """
+    chosen = [PATTERNS[place] for place in live]
+    rows = _branches(chosen)
+    parts = [f"({before})({secret})" for before, secret, _ in rows]
+    starts = [start for rule, start in ((_JWT, r"\beyJ"), (_EQUALS, _EQUALS[0]), (_COLON, _COLON[0])) if rule in chosen]
+    if starts:
+        parts.append(f"(?={'|'.join(starts)})")
+    return re.compile("|".join(parts), _FLAGS), rows
 
 
 def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
@@ -123,6 +216,41 @@ def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None
         if match is None or match.group(0):
             return match
         pos = match.start() + 1
+    return None
+
+
+def _next_shared(
+    live: tuple[int, ...], text: str, failed: list[int], pos: int
+) -> tuple[int, str, re.Match[str]] | None:
+    """Find the first match of the shared patterns at or after a position, reading each run of characters once.
+
+    The scan stops where a run rule may start, and only then reads that run. So no match is found and then dropped for
+    an earlier one. A rule that fails in a run also fails at every later start in it, so those starts are skipped.
+
+    @param live (tuple[int, ...]): the places in PATTERNS of the patterns to scan for.
+    @param text (str): the text.
+    @param failed (list[int]): for each run rule, the end of the last run it failed in, updated in place.
+    @param pos (int): the position to search from.
+    @return (tuple[int, str, re.Match[str]] | None): where the secret starts, its mask, and the match.
+    """
+    if not live:
+        return None
+    scan, rows = _shared(live)
+    while (found := scan.search(text, pos)) is not None:
+        if found.group(0):
+            index = next(index for index in range(len(rows)) if found.group(2 * index + 2) is not None)
+            return found.start(2 * index + 2), rows[index][2], found
+        for index, (start, run, rule) in enumerate(_RUNS):
+            begin = start.match(text, found.start())
+            if begin is None or begin.end() < failed[index]:
+                continue
+            match = rule.match(text, found.start())
+            if match is not None:
+                return match.start(2), "[redacted]", match
+            ruled_out = run.match(text, begin.end())
+            if ruled_out is not None:
+                failed[index] = ruled_out.end()
+        pos = found.start() + 1
     return None
 
 
@@ -222,32 +350,39 @@ def _without_mentions(text: str) -> str:
 
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
-        """Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
+        """Compile each extra pattern on its own, so its groups stay local.
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
-        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES), _FLAGS)
-        self._patterns = [shared, *(re.compile(f"(?:{p})", _FLAGS) for p in extra)]
+        self._extra = [re.compile(f"(?:{p})", _FLAGS) for p in extra]
 
-    def _matches(self, text: str) -> Iterator[tuple[int, re.Match[str]]]:
+    def _matches(self, text: str) -> Iterator[tuple[int, str, re.Match[str]]]:
         """Find every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
 
         @param text (str): the text.
-        @return (Iterator[tuple[int, re.Match[str]]]): the place of the pattern and the match, in text order.
+        @return (Iterator[tuple[int, str, re.Match[str]]]): where the secret starts, its mask, and the match, in text
+            order.
         """
-        texts = [_without_mentions(text), *([text] * (len(self._patterns) - 1))]
-        found = [_next(pattern, given, 0) for pattern, given in zip(self._patterns, texts, strict=True)]
+        given, failed = _without_mentions(text), [0] * len(_RUNS)
+        live = _live(given.lower())
+        if len(live) > _MAX_LIVE:
+            live = tuple(range(len(PATTERNS)))
+        shared = _next_shared(live, given, failed, 0)
+        extra = [_next(pattern, text, 0) for pattern in self._extra]
         pos = 0
         while True:
-            for index, match in enumerate(found):
+            if shared is not None and shared[2].start() < pos:
+                shared = _next_shared(live, given, failed, pos)
+            for index, match in enumerate(extra):
                 if match is not None and match.start() < pos:
-                    found[index] = _next(self._patterns[index], texts[index], pos)
-            live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
-            if not live:
+                    extra[index] = _next(self._extra[index], text, pos)
+            found = [shared] if shared is not None else []
+            found += [(match.start(), "[redacted]", match) for match in extra if match is not None]
+            if not found:
                 return
-            _, index, match = min(live, key=lambda item: item[:2])
-            yield index, match
-            pos = match.end()
+            best = min(found, key=lambda item: item[2].start())
+            yield best
+            pos = best[2].end()
 
     def mask(self, text: str) -> tuple[str, int, int]:
         """Mask every private block and secret in a text.
@@ -258,8 +393,9 @@ class Redactor:
         counts = [0, 0]
         out: list[str] = []
         pos = 0
-        for index, match in self._matches(text):
-            out.append(text[pos : match.start()] + _replace(text, match, index, counts))
+        for start, mask, match in self._matches(text):
+            out.append(text[pos:start] + mask)
+            counts[mask == "[private]"] += 1
             pos = match.end()
         out.append(text[pos:])
         return "".join(out), counts[0], counts[1]
@@ -270,7 +406,7 @@ class Redactor:
         @param text (str): the text before it was masked.
         @return (int): the whole percent of its characters inside private blocks, rounded down.
         """
-        hidden = sum(len(match[0]) for index, match in self._matches(text) if index == 0 and match[2] is not None)
+        hidden = sum(len(match[0]) for _, mask, match in self._matches(text) if mask == "[private]")
         return hidden * 100 // max(len(text), 1)
 
     def mask_evidence(self, evidence: list[_Quoted]) -> tuple[list[_Quoted], int, int]:
@@ -304,24 +440,6 @@ class Redactor:
             secrets, private = secrets + found, private + hidden
             relations.append(rel.model_copy(update={"evidence": evidence}))
         return facts.model_copy(update={"relations": relations}), secrets, private
-
-
-def _replace(text: str, match: re.Match[str], index: int, counts: list[int]) -> str:
-    """Build the mask for one match and count it as a secret or a private block.
-
-    @param text (str): the text the match is in.
-    @param match (re.Match[str]): the match.
-    @param index (int): 0 for the shared patterns, or the extra pattern's place after them.
-    @param counts (list[int]): the secrets and private blocks masked so far, updated in place.
-    @return (str): the text that replaces the match.
-    """
-    if index == 0:
-        for group, (_, _, mask) in enumerate(_BRANCHES):
-            if match.group(2 * group + 2) is not None:
-                counts[group == 0] += 1
-                return text[slice(*match.span(2 * group + 1))] + mask
-    counts[0] += 1
-    return "[redacted]"
 
 
 _DEFAULT: list[Redactor] = []

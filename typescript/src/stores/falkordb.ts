@@ -255,6 +255,20 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   }
 
   /**
+   * What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+   *
+   * @return (unknown): a value every store object on the same server graph shares.
+   */
+  override writeScope(): unknown {
+    return `falkordb ${JSON.stringify([this.host, this.port, this.graphName])}`;
+  }
+
+  /** Fail when the write lease this store holds has expired or passed to another writer. */
+  override requireLease(): void {
+    checkLease(held.getStore(), this, `FalkorDB graph ${this.graphName}`);
+  }
+
+  /**
    * Hold a Redis lease on the graph for one write, so writers in other processes or store objects wait their turn.
    *
    * @param fn (() => Promise<T>): the write.
@@ -339,7 +353,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     params?: Record<string, unknown> | null,
     timeout: number | null = null,
   ): Promise<CypherResult> {
-    checkLease(held.getStore(), this, `FalkorDB graph ${this.graphName}`);
+    this.requireLease();
     const { client, graph } = await this.connected();
     const run = this.readOnly ? graph.roQuery.bind(graph) : graph.query.bind(graph);
     let res: GraphReply<Record<string, unknown>>;

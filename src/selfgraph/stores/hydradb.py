@@ -652,13 +652,28 @@ class HydraDBStore(AutoCommitStore):
         @param timeout (float | None): the query's own timeout in seconds, or None.
         @return (CypherResult): the rows.
         """
+        if query is not _LEASE_WRITE and _WRITES.search(query):
+            self._require_lease()
+        return await self._answer(self._fetch(query, params), timeout)
+
+    def _scope(self) -> object:
+        """What a running write must hold for this store's writes to join it: its server graph, which has one lease.
+
+        @return (object): a value every store object on the same server graph shares.
+        """
+        return ("hydradb", self._uri, self._database)
+
+    def _require_lease(self) -> None:
+        """Fail when the write lease this store holds has expired or passed to another writer.
+
+        @return (None): nothing; raises TransientError with code write_conflict.
+        """
         expired = self._lease_until is not None and asyncio.get_running_loop().time() >= self._lease_until
-        if (self._lease_lost or expired) and query is not _LEASE_WRITE and _WRITES.search(query):
+        if self._lease_lost or expired:
             raise TransientError(
                 f"HydraDB database {self._database} write lease was taken over by another writer",
                 code="write_conflict",
             )
-        return await self._answer(self._fetch(query, params), timeout)
 
     async def _fetch(self, query: str, params: Mapping[str, Any] | None) -> CypherResult:
         async with self._session() as session:

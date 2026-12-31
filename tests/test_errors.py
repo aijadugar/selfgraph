@@ -49,6 +49,7 @@ from selfgraph.errors import (
     connection_reason,
     error_reason,
     escape_controls,
+    inconsistent_snapshot,
     internal_error,
 )
 from selfgraph.llm.base import _fatal
@@ -191,6 +192,10 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
             await asyncio.sleep(0.4)
             await store.run_cypher("CREATE (:Late)")
 
+    async def read(store):
+        async with store.read_snapshot():
+            await asyncio.sleep(0.4)
+
     monkeypatch.setattr("selfgraph.stores.falkordb._WRITE_LEASE_MS", 300)
     for renewal in (0, RuntimeError("down"), 1):
 
@@ -204,6 +209,7 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
         sent.clear()
         if renewal == 1:
             run(write(store))
+            run(read(store))
             assert sent == ["CREATE (:First)", "CREATE (:Late)"]
             continue
         with pytest.raises(TransientError) as caught:
@@ -212,6 +218,9 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
             "write_conflict",
             "lost the write lease on FalkorDB graph selfgraph, so another writer may hold it; retry the write",
         )
+        with pytest.raises(TransientError) as caught:
+            run(read(store))
+        assert caught.value.code == "write_conflict"
         run(store.run_cypher("CREATE (:After)"))
         assert sent == ["CREATE (:First)", "CREATE (:After)"]
 
@@ -749,6 +758,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "wrong_engine": lambda: _raise(hydradb._error(DriverError("", "unsupported protocol version"))),
         "read_only_store": lambda: postgres.upsert_node("n", "Entity", "x", {}),
         "unsupported_read": lambda: postgres.count_nodes_by_ns("Entity"),
+        "inconsistent_snapshot": lambda: _raise(inconsistent_snapshot("Neo4jStore")),
         "graph_unavailable": lambda: _raise(postgres._error(denied)),
         "write_too_large": lambda: hydradb.upsert_node("n", "Entity", "x", {"id": "x", "blob": "x" * 3_000_000}),
         "write_conflict": lambda: _raise(hydradb._error(DriverError("", "transaction conflict"))),

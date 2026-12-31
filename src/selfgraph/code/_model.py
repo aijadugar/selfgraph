@@ -70,6 +70,7 @@ class CallSite:
     id: str = ""
     args: int = -1
     label: str = ""
+    plain: str = ""
 
 
 @dataclass(eq=False)

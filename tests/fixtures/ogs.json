@@ -1,0 +1,1226 @@
+{
+  "round_trip": {
+    "name": "hr",
+    "version": "1",
+    "entities": [
+      {
+        "name": "Person",
+        "description": "a human",
+        "aliases": [
+          "Human"
+        ],
+        "properties": [
+          {
+            "name": "age",
+            "type": "integer"
+          },
+          {
+            "name": "email",
+            "enum": [
+              "a@b.c"
+            ]
+          },
+          {
+            "name": "code",
+            "pattern": "[A-Z]{2}"
+          },
+          {
+            "name": "meta",
+            "type": "json"
+          },
+          {
+            "name": "born",
+            "type": "datetime",
+            "required": true
+          }
+        ],
+        "mappings": [
+          {
+            "source": "https://example.test/person"
+          }
+        ]
+      },
+      {
+        "name": "Employee",
+        "parent": "Person"
+      },
+      {
+        "name": "Company"
+      }
+    ],
+    "relations": [
+      {
+        "type": "WORKS_AT",
+        "from": {
+          "types": [
+            "Employee"
+          ],
+          "max_count": 1
+        },
+        "to": {
+          "types": [
+            "Company"
+          ]
+        }
+      },
+      {
+        "type": "KNOWS",
+        "from": {
+          "types": [
+            "Person"
+          ]
+        },
+        "to": {
+          "types": [
+            "Person"
+          ]
+        }
+      }
+    ]
+  },
+  "document": {
+    "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+    "version": "2",
+    "id": "shop",
+    "name": "Shop",
+    "description": "a shop",
+    "nodes": {
+      "person": {
+        "labels": {
+          "identifier": "Person",
+          "implied": [
+            "Agent"
+          ],
+          "optional": [
+            "Buyer"
+          ]
+        },
+        "properties": {
+          "email": {
+            "type": "STRING",
+            "unique": true,
+            "pattern": "^[^@]+@[^@]+$"
+          },
+          "age": {
+            "type": "INTEGER16"
+          },
+          "tags": {
+            "type": "LIST<STRING>"
+          },
+          "when": {
+            "type": "DATE"
+          }
+        },
+        "constraints": {
+          "k": {
+            "type": "KEY",
+            "properties": [
+              "email"
+            ]
+          }
+        },
+        "extensions": {
+          "display": {
+            "x": 1
+          }
+        }
+      },
+      "order": {
+        "label": "Order",
+        "properties": {
+          "id": {
+            "type": "UUID",
+            "must_exist": true
+          }
+        }
+      }
+    },
+    "relationships": {
+      "placed": {
+        "type": "PLACED",
+        "from": {
+          "node": "person",
+          "count": 1
+        },
+        "to": {
+          "label": "Order"
+        }
+      },
+      "owns": {
+        "type": "OWNS",
+        "from": {
+          "node": "person"
+        },
+        "to": {
+          "node": "order"
+        },
+        "properties": {
+          "n": {
+            "type": "INTEGER"
+          }
+        }
+      }
+    },
+    "extensions": {
+      "tools": {
+        "t": {}
+      }
+    }
+  },
+  "schema": {
+    "name": "Shop",
+    "version": "2",
+    "entities": [
+      {
+        "name": "Person",
+        "properties": [
+          {
+            "name": "email",
+            "required": true,
+            "pattern": "[^@]+@[^@]+"
+          },
+          {
+            "name": "age",
+            "type": "integer"
+          },
+          {
+            "name": "tags",
+            "type": "json"
+          },
+          {
+            "name": "when",
+            "type": "datetime"
+          }
+        ]
+      },
+      {
+        "name": "Order",
+        "properties": [
+          {
+            "name": "id",
+            "required": true
+          }
+        ]
+      }
+    ],
+    "relations": [
+      {
+        "type": "PLACED",
+        "from": {
+          "types": [
+            "Person"
+          ],
+          "min_count": 1,
+          "max_count": 1
+        },
+        "to": {
+          "types": [
+            "Order"
+          ]
+        }
+      },
+      {
+        "type": "OWNS",
+        "from": {
+          "types": [
+            "Person"
+          ]
+        },
+        "to": {
+          "types": [
+            "Order"
+          ]
+        },
+        "properties": [
+          {
+            "name": "n",
+            "type": "integer"
+          }
+        ]
+      }
+    ]
+  },
+  "warnings": [
+    "document: left out tools",
+    "document: left out description",
+    "nodes.person: left out display",
+    "nodes.person: left out optional label Buyer",
+    "nodes.person.properties.email: left out uniqueness",
+    "nodes.person.properties.age: type INTEGER16 is read as integer",
+    "nodes.person.properties.tags: type LIST<STRING> is read as json",
+    "nodes.person.properties.when: type DATE is read as datetime",
+    "nodes.person.constraints.k: left out uniqueness",
+    "nodes.order.properties.id: type UUID is read as string",
+    "nodes.person: left out implied label Agent"
+  ],
+  "joins": {
+    "schema": "https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json/",
+    "version": "1",
+    "id": "joins",
+    "nodes": {
+      "A": {
+        "label": "A"
+      },
+      "B": {
+        "label": "B"
+      },
+      "C": {
+        "label": "C"
+      }
+    },
+    "relationships": {
+      "r1": {
+        "type": "LINKS",
+        "from": {
+          "node": "A",
+          "max_count": 1
+        },
+        "to": {
+          "node": "B"
+        }
+      },
+      "r2": {
+        "type": "LINKS",
+        "from": {
+          "node": "A",
+          "max_count": 1
+        },
+        "to": {
+          "node": "C"
+        }
+      }
+    }
+  },
+  "joined": {
+    "relations": [
+      {
+        "type": "LINKS",
+        "from": {
+          "types": [
+            "A"
+          ]
+        },
+        "to": {
+          "types": [
+            "B",
+            "C"
+          ]
+        }
+      }
+    ],
+    "warnings": [
+      "document: left out id",
+      "relation LINKS: left out from.max_count, as it does not hold for relationships.r1, relationships.r2 together"
+    ]
+  },
+  "v1": {
+    "schema": "https://neo4j.com/docs/ontology-graph-spec/1.0.0",
+    "version": "1",
+    "id": "v1",
+    "nodes": {
+      "p": {
+        "label": "Person",
+        "properties": {
+          "n": {
+            "name": "full_name",
+            "type": "STRING"
+          }
+        }
+      }
+    },
+    "relationships": {}
+  },
+  "v1_schema": {
+    "name": null,
+    "version": "1",
+    "entities": [
+      {
+        "name": "Person",
+        "properties": [
+          {
+            "name": "full_name"
+          }
+        ]
+      }
+    ],
+    "relations": []
+  },
+  "v1_warnings": [
+    "document: left out id"
+  ],
+  "malformed": [
+    [
+      null,
+      "ogs document must be an object, got None"
+    ],
+    [
+      {},
+      "schema must be the schema URL of OGS version 1, 2 or 3, such as https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json, got None"
+    ],
+    [
+      {
+        "schema": "https://example.test/x",
+        "version": "1",
+        "id": "x"
+      },
+      "schema must be the schema URL of OGS version 1, 2 or 3, such as https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json, got 'https://example.test/x'"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "x",
+        "nodes": {
+          "p": {
+            "label": "P"
+          }
+        },
+        "relationships": {
+          "r": {
+            "type": "R",
+            "from": {
+              "node": "missing"
+            },
+            "to": {}
+          }
+        }
+      },
+      "relationships.r.from.node 'missing' is no node in the document"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "x",
+        "nodes": {
+          "p": {
+            "label": "P",
+            "properties": {
+              "n": {
+                "type": "STRING",
+                "must_exist": 1
+              }
+            }
+          }
+        }
+      },
+      "nodes.p.properties.n.must_exist must be true or false, got 1"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/4.0.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {},
+        "relationships": {}
+      },
+      "schema must be the schema URL of OGS version 1, 2 or 3, such as https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json, got 'https://neo4j.com/docs/ontology-graph-spec/4.0.0/schema.json'"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/31.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {},
+        "relationships": {}
+      },
+      "schema must be the schema URL of OGS version 1, 2 or 3, such as https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json, got 'https://neo4j.com/docs/ontology-graph-spec/31.0/schema.json'"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          },
+          "b": {
+            "label": "A"
+          }
+        },
+        "relationships": {}
+      },
+      "nodes.b: label 'A' is declared twice"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A",
+            "properties": {
+              "x": {
+                "name": "n"
+              },
+              "y": {
+                "name": "n"
+              }
+            }
+          }
+        },
+        "relationships": {}
+      },
+      "nodes.a.properties.y: property 'n' is declared twice"
+    ],
+    [
+      {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          }
+        },
+        "relationships": {
+          "r": {
+            "type": "R",
+            "from": {
+              "label": "B"
+            },
+            "to": {}
+          }
+        }
+      },
+      "relationships.r.from.label 'B' is no label in the document"
+    ]
+  ],
+  "cases": [
+    {
+      "name": "a count meant for a label that some nodes lack",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "p": {
+            "labels": {
+              "identifier": "Person",
+              "optional": [
+                "Admin",
+                "Vip",
+                "Guest",
+                "Owner",
+                "Admin",
+                "Buyer"
+              ]
+            }
+          },
+          "s": {
+            "label": "System"
+          },
+          "m": {
+            "labels": {
+              "identifier": "Manager",
+              "implied": [
+                "Person"
+              ]
+            }
+          }
+        },
+        "relationships": {
+          "r": {
+            "type": "OWNS",
+            "from": {
+              "node": "p",
+              "label": "Admin",
+              "max_count": 1
+            },
+            "to": {
+              "node": "s",
+              "label": "System",
+              "count": 2
+            }
+          },
+          "leads": {
+            "type": "LEADS",
+            "from": {
+              "node": "p",
+              "label": "Manager",
+              "count": 1
+            },
+            "to": {
+              "node": "m",
+              "label": "Person",
+              "max_count": 3
+            }
+          }
+        }
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "Person"
+          },
+          {
+            "name": "System"
+          },
+          {
+            "name": "Manager",
+            "parent": "Person"
+          }
+        ],
+        "relations": [
+          {
+            "type": "OWNS",
+            "from": {
+              "types": [
+                "Person"
+              ]
+            },
+            "to": {
+              "types": [
+                "System"
+              ],
+              "min_count": 2,
+              "max_count": 2
+            }
+          },
+          {
+            "type": "LEADS",
+            "from": {
+              "types": [
+                "Person"
+              ]
+            },
+            "to": {
+              "types": [
+                "Manager"
+              ],
+              "max_count": 3
+            }
+          }
+        ]
+      },
+      "warnings": [
+        "nodes.p: left out optional label Admin, optional label Vip, optional label Guest, optional label Owner, optional label Buyer",
+        "relationships.r.from: left out label Admin, max_count, as some nodes may not have label Admin",
+        "relationships.leads.from: left out label Manager, min_count, as some nodes may not have label Manager, max_count, as some nodes may not have label Manager"
+      ]
+    },
+    {
+      "name": "a property that a parent type also has",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "intern": {
+            "labels": {
+              "identifier": "Intern",
+              "implied": [
+                "Employee"
+              ]
+            },
+            "properties": {
+              "name": {
+                "description": "full name"
+              },
+              "level": {
+                "type": "INTEGER16"
+              },
+              "badge": {
+                "must_exist": true
+              }
+            }
+          },
+          "employee": {
+            "labels": {
+              "identifier": "Employee",
+              "implied": [
+                "Person"
+              ]
+            },
+            "properties": {
+              "name": {
+                "must_exist": true
+              },
+              "tag": {
+                "type": "STRING",
+                "one_of": [
+                  "a"
+                ],
+                "pattern": "^a$"
+              },
+              "code": {
+                "one_of": [
+                  "1"
+                ]
+              },
+              "level": {
+                "type": "FLOAT"
+              }
+            }
+          },
+          "person": {
+            "label": "Person",
+            "properties": {
+              "name": {
+                "type": "STRING"
+              },
+              "tag": {
+                "type": "ANY"
+              },
+              "code": {
+                "type": "INTEGER"
+              },
+              "level": {
+                "type": "STRING"
+              },
+              "badge": {
+                "type": "INTEGER"
+              }
+            }
+          }
+        },
+        "relationships": {}
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "Intern",
+            "properties": [
+              {
+                "name": "name",
+                "description": "full name"
+              },
+              {
+                "name": "level"
+              },
+              {
+                "name": "badge",
+                "type": "integer",
+                "required": true
+              }
+            ],
+            "parent": "Employee"
+          },
+          {
+            "name": "Employee",
+            "properties": [
+              {
+                "name": "name",
+                "required": true
+              },
+              {
+                "name": "tag",
+                "type": "json"
+              },
+              {
+                "name": "code",
+                "type": "integer"
+              },
+              {
+                "name": "level"
+              }
+            ],
+            "parent": "Person"
+          },
+          {
+            "name": "Person",
+            "properties": [
+              {
+                "name": "name"
+              },
+              {
+                "name": "tag",
+                "type": "json"
+              },
+              {
+                "name": "code",
+                "type": "integer"
+              },
+              {
+                "name": "level"
+              },
+              {
+                "name": "badge",
+                "type": "integer"
+              }
+            ]
+          }
+        ]
+      },
+      "warnings": [
+        "nodes.employee.properties.name: has no type, so it is read as string, as in Person",
+        "nodes.employee.properties.tag: type STRING is read as json, as in Person",
+        "nodes.employee.properties.tag: left out one_of, pattern ^a$",
+        "nodes.employee.properties.code: has no type, so it is read as integer, as in Person",
+        "nodes.employee.properties.code: left out one_of",
+        "nodes.employee.properties.level: type FLOAT is read as string, as in Person",
+        "nodes.intern.properties.name: has no type, so it is read as string, as in Employee",
+        "nodes.intern.properties.level: type INTEGER16 is read as string, as in Employee",
+        "nodes.intern.properties.badge: has no type, so it is read as integer, as in Person"
+      ]
+    },
+    {
+      "name": "counts that cannot hold",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          }
+        },
+        "relationships": {
+          "none": {
+            "type": "NONE",
+            "from": {
+              "node": "a",
+              "max_count": 0
+            },
+            "to": {}
+          },
+          "crossed": {
+            "type": "CROSSED",
+            "from": {
+              "node": "a",
+              "min_count": 3,
+              "max_count": 2
+            },
+            "to": {}
+          },
+          "exact": {
+            "type": "EXACT",
+            "from": {
+              "node": "a",
+              "count": 2,
+              "min_count": 1,
+              "max_count": 2
+            },
+            "to": {}
+          }
+        }
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "A"
+          }
+        ],
+        "relations": [
+          {
+            "type": "NONE",
+            "from": {
+              "types": [
+                "A"
+              ]
+            }
+          },
+          {
+            "type": "CROSSED",
+            "from": {
+              "types": [
+                "A"
+              ]
+            }
+          },
+          {
+            "type": "EXACT",
+            "from": {
+              "types": [
+                "A"
+              ],
+              "min_count": 2,
+              "max_count": 2
+            }
+          }
+        ]
+      },
+      "warnings": [
+        "relationships.none.from: left out max_count 0",
+        "relationships.crossed.from: left out min_count, max_count",
+        "relationships.exact.from: left out min_count"
+      ]
+    },
+    {
+      "name": "property fields",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A",
+            "properties": {
+              "id": {
+                "type": "STRING",
+                "key": true
+              },
+              "alias": {
+                "type": "STRING",
+                "aliases": [
+                  "other"
+                ],
+                "reference": "https://example.test/alias"
+              },
+              "size": {
+                "type": "VECTOR",
+                "dimension": 3
+              },
+              "ahead": {
+                "type": "STRING",
+                "pattern": "^(?=a)b$"
+              },
+              "listed": {
+                "type": "INTEGER",
+                "one_of": [
+                  "1"
+                ]
+              }
+            },
+            "constraints": {
+              "c": {
+                "type": "EXISTS",
+                "properties": [
+                  "alias",
+                  "missing"
+                ]
+              }
+            }
+          }
+        },
+        "relationships": {
+          "r": {
+            "type": "R",
+            "from": {
+              "node": "a"
+            },
+            "to": {
+              "node": "a"
+            },
+            "reference": "https://example.test/r"
+          }
+        }
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "A",
+            "properties": [
+              {
+                "name": "id",
+                "required": true
+              },
+              {
+                "name": "alias",
+                "required": true
+              },
+              {
+                "name": "size",
+                "type": "json"
+              },
+              {
+                "name": "ahead"
+              },
+              {
+                "name": "listed",
+                "type": "integer"
+              }
+            ]
+          }
+        ],
+        "relations": [
+          {
+            "type": "R",
+            "from": {
+              "types": [
+                "A"
+              ]
+            },
+            "to": {
+              "types": [
+                "A"
+              ]
+            }
+          }
+        ]
+      },
+      "warnings": [
+        "nodes.a.properties.id: left out uniqueness",
+        "nodes.a.properties.alias: left out aliases, reference",
+        "nodes.a.properties.size: type VECTOR is read as json",
+        "nodes.a.properties.size: left out dimension",
+        "nodes.a.properties.ahead: left out pattern ^(?=a)b$",
+        "nodes.a.properties.listed: left out one_of",
+        "nodes.a.constraints.c: left out undeclared property missing",
+        "relationships.r: left out reference"
+      ]
+    },
+    {
+      "name": "relationships that differ",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          },
+          "b": {
+            "label": "B"
+          },
+          "c": {
+            "label": "C"
+          },
+          "d": {
+            "label": "D"
+          }
+        },
+        "relationships": {
+          "r1": {
+            "type": "R",
+            "description": "one",
+            "from": {
+              "node": "a"
+            },
+            "to": {
+              "node": "b"
+            },
+            "properties": {
+              "n": {
+                "type": "INTEGER",
+                "must_exist": true
+              },
+              "m": {
+                "type": "STRING"
+              }
+            }
+          },
+          "r2": {
+            "type": "R",
+            "description": "two",
+            "from": {
+              "node": "c"
+            },
+            "to": {
+              "node": "d"
+            },
+            "properties": {
+              "n": {
+                "type": "STRING"
+              },
+              "m": {
+                "type": "STRING"
+              }
+            }
+          }
+        }
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "A"
+          },
+          {
+            "name": "B"
+          },
+          {
+            "name": "C"
+          },
+          {
+            "name": "D"
+          }
+        ],
+        "relations": [
+          {
+            "type": "R",
+            "description": "one",
+            "from": {
+              "types": [
+                "A",
+                "C"
+              ]
+            },
+            "to": {
+              "types": [
+                "B",
+                "D"
+              ]
+            },
+            "properties": [
+              {
+                "name": "n",
+                "type": "json"
+              },
+              {
+                "name": "m"
+              }
+            ]
+          }
+        ]
+      },
+      "warnings": [
+        "relation R: joins relationships.r1, relationships.r2, so each from type allows every to type",
+        "relation R: keeps only the first description of relationships.r1, relationships.r2",
+        "relation R: property n is not the same in relationships.r1, relationships.r2, so it is read as optional json"
+      ]
+    },
+    {
+      "name": "relationships that cover every pair",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          },
+          "b": {
+            "label": "B"
+          },
+          "c": {
+            "label": "C"
+          }
+        },
+        "relationships": {
+          "r1": {
+            "type": "R",
+            "from": {
+              "node": "a"
+            },
+            "to": {
+              "node": "b"
+            }
+          },
+          "r2": {
+            "type": "R",
+            "from": {
+              "node": "a"
+            },
+            "to": {
+              "node": "c"
+            }
+          },
+          "r3": {
+            "type": "R",
+            "from": {
+              "node": "b"
+            },
+            "to": {
+              "node": "c"
+            }
+          },
+          "r4": {
+            "type": "R",
+            "from": {
+              "node": "b"
+            },
+            "to": {
+              "node": "b"
+            }
+          }
+        }
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "A"
+          },
+          {
+            "name": "B"
+          },
+          {
+            "name": "C"
+          }
+        ],
+        "relations": [
+          {
+            "type": "R",
+            "from": {
+              "types": [
+                "A",
+                "B"
+              ]
+            },
+            "to": {
+              "types": [
+                "B",
+                "C"
+              ]
+            }
+          }
+        ]
+      },
+      "warnings": []
+    },
+    {
+      "name": "implied labels with no single parent",
+      "document": {
+        "schema": "https://neo4j.com/docs/ontology-graph-spec/3.1.0/schema.json",
+        "version": "1",
+        "id": "selfgraph",
+        "nodes": {
+          "a": {
+            "label": "A"
+          },
+          "b": {
+            "label": "B"
+          },
+          "c": {
+            "labels": {
+              "identifier": "C",
+              "implied": [
+                "A",
+                "B"
+              ]
+            }
+          },
+          "x": {
+            "labels": {
+              "identifier": "X",
+              "implied": [
+                "Y"
+              ]
+            }
+          },
+          "y": {
+            "labels": {
+              "identifier": "Y",
+              "implied": [
+                "X"
+              ]
+            }
+          }
+        },
+        "relationships": {}
+      },
+      "schema": {
+        "version": "1",
+        "entities": [
+          {
+            "name": "A"
+          },
+          {
+            "name": "B"
+          },
+          {
+            "name": "C"
+          },
+          {
+            "name": "X"
+          },
+          {
+            "name": "Y"
+          }
+        ]
+      },
+      "warnings": [
+        "nodes.c: implied labels A, B name no single parent",
+        "nodes.x: implied labels Y name no single parent",
+        "nodes.y: implied labels X name no single parent"
+      ]
+    }
+  ]
+}

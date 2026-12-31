@@ -24,6 +24,7 @@ import {
 import { activeStores } from "../internal/execution.js";
 import { realTarget } from "../internal/filePath.js";
 import { Lazy } from "../internal/lazy.js";
+import { log } from "../internal/log.js";
 import { isMissing, loadOptional, packageRequire } from "../internal/optional.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { L_ENTITY, L_WRITE_GENERATION } from "../labels.js";
@@ -79,6 +80,8 @@ const MOVE_TOKENS =
   "ON CREATE SET w.id = n.id, w.ns = n.ns, w.label = n.label SET w.token = gen_random_uuid() DELETE n";
 const TOKEN_DOC = `concat('{"id": "', n.id, '", "token": "', regexp_replace(CAST(n.token AS STRING), '-', '', 'g'), '"}')`;
 const SEEK_BATCH = 256;
+/** The most held bytes before a write group commits what it has, and the most rows per held statement. */
+export const HELD = { bytes: 64 * 1024 ** 2, rows: 4096 };
 
 interface KuzuQueryResult {
   getAll(): Promise<Array<Record<string, unknown>>>;
@@ -189,7 +192,91 @@ export interface EnginePackage {
 }
 
 /** The queued writes of one write group, and whether the group ended while a promise it started still runs. */
-type Writes = Array<readonly [string, Record<string, unknown>]> & { ended?: boolean };
+type Row = Record<string, unknown>;
+
+class Writes extends Array<readonly [string, Record<string, unknown>]> {
+  ended = false;
+  held = false;
+  nested = 0;
+  size = 0;
+
+  /**
+   * Take the queued statements, so what is queued during their commit waits for the next one.
+   *
+   * @return (Array<[string, Row]>): the statements and their parameters, in order.
+   */
+  take(): Array<readonly [string, Row]> {
+    const taken = Array.from(this);
+    this.length = 0;
+    this.size = 0;
+    return taken;
+  }
+}
+
+/**
+ * Join the held statements between two that must keep their place: a deletion, an update, or one written alone, and a merge of an edge that an earlier merge wrote with is_current null where this one has a value, or the reverse.
+ *
+ * @param writes (Array<[string, Row]>): the statements and their parameters, in order.
+ * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph, except for an edge joined keeps.
+ */
+function grouped(writes: ReadonlyArray<readonly [string, Row]>): Array<[string, Row]> {
+  const done: Array<[string, Row]> = [];
+  let run: Array<[string, Row]> = [];
+  let merged = new Map<unknown, boolean>();
+  for (const [query, params] of writes) {
+    const alone = !WRITES.has(query);
+    const rows = !alone && query.includes(MERGE_EDGES) ? (params.rows as Row[]) : [];
+    const isNull = rows[0]?.isc == null;
+    if (alone || rows.some((row) => (merged.get(row.k) ?? isNull) !== isNull)) {
+      done.push(...joined(run));
+      run = [];
+      merged = new Map();
+    }
+    for (const row of rows) merged.set(row.k, isNull);
+    (alone ? done : run).push([query, params]);
+  }
+  return [...done, ...joined(run)];
+}
+
+/**
+ * Join the held statements that differ only in their rows or labels, since every edge statement scans the node table once for its endpoints. Rows with nulls in other columns stay apart, so every statement binds one type per column.
+ *
+ * Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it. An edge written before its endpoints may so be kept, where a group that holds nothing drops it.
+ *
+ * @param writes (Array<[string, Record<string, unknown>]>): the statements and their parameters, in order.
+ * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph, except for an edge joined keeps.
+ */
+function joined(writes: Array<[string, Row]>): Array<[string, Row]> {
+  const groups = new Map<string, [string, Row, Row[]]>();
+  for (const [given, { rows: list, ...shared }] of writes) {
+    let query = given;
+    let rows = list as Row[];
+    if (query.startsWith(EDGE_ROWS)) {
+      const { fl, tl } = shared;
+      delete shared.fl;
+      delete shared.tl;
+      query = query.replace("$fl", "row.fl").replace("$tl", "row.tl");
+      rows = rows.map((row) => ({ ...row, fl, tl }));
+    } else if (query === UPSERT_NODES) {
+      const { label } = shared;
+      delete shared.label;
+      query = query.replace("$label", "row.label");
+      rows = rows.map((row) => ({ ...row, label }));
+    }
+    const key = JSON.stringify([query, shared, Object.values(rows[0] ?? {}).map((value) => value == null)]);
+    const group = groups.get(key) ?? [query, shared, []];
+    for (const row of rows) group[2].push(row);
+    groups.set(key, group);
+  }
+  const ranked: Array<[number, string, Row]> = [];
+  for (const [query, shared, all] of groups.values()) {
+    const node = "pk" in all[0]!;
+    const rank = node ? 0 : query.includes(MERGE_EDGES) ? 2 : 1;
+    const rows = node ? [...new Map(all.map((row) => [row.pk, row])).values()] : all;
+    for (const batch of batches(rows, HELD.rows)) ranked.push([rank, query, { ...shared, rows: batch }]);
+  }
+  return ranked.sort((a, b) => a[0] - b[0]).map(([, query, params]) => [query, params]);
+}
 
 class Saver {
   readonly writing = new Set<object>();
@@ -1039,10 +1126,20 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     raw = false,
     limits: CypherLimits = {},
   ): Promise<CypherResult> {
+    return this.statement(() => this.exec(query, params, raw, limits));
+  }
+
+  /**
+   * Run engine work in the path's statement queue, turning what it throws into a StoreError.
+   *
+   * @param work (() => Promise<T>): the work.
+   * @return (Promise<T>): its result.
+   */
+  private async statement<T>(work: () => Promise<T>): Promise<T> {
     this.requireOpen();
     HOLDS.get(this.cacheKey)?.check();
     try {
-      const result = await this.onPath(() => this.exec(query, params, raw, limits));
+      const result = await this.onPath(work);
       HOLDS.get(this.cacheKey)?.check();
       return result;
     } catch (exc) {
@@ -1061,14 +1158,24 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   /** Coalesce adjacent writes while retaining read barriers and write serialization. */
   override async transaction<T>(fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
     return super.transaction(async () => {
-      if (this.pendingWrites.getStore()) return fn(this);
-      const writes: Writes = [];
-      return this.pendingWrites.run(writes, async () => {
+      const outer = this.pendingWrites.getStore();
+      if (outer) {
+        outer.nested++;
         try {
           return await fn(this);
         } finally {
+          outer.nested--;
+        }
+      }
+      const writes = new Writes();
+      return this.pendingWrites.run(writes, async () => {
+        try {
+          const out = await fn(this);
+          await this.commitHeld(writes);
+          return out;
+        } finally {
           try {
-            await this.flushWrites();
+            if (!writes.held) await this.flushWrites();
           } finally {
             writes.ended = true;
             SAVERS.get(this.cacheKey)?.writing.delete(writes);
@@ -1078,11 +1185,56 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     });
   }
 
+  /**
+   * Keep the writes of the running write group until it ends, then commit them as one Kuzu transaction, so the file holds all of them or none.
+   *
+   * Reads in the group see the graph as it was before the held writes, so only a write that reads nothing it wrote may ask for this. A group that fails writes nothing, except what its raw statements wrote, which run at once. Writes past HELD.bytes are committed as the group goes, to bound its memory. A group inside another one, which may read what this one writes, holds nothing.
+   */
+  holdWrites(): void {
+    const writes = this.pendingWrites.getStore();
+    if (writes && !writes.nested && !writes.length) writes.held = true;
+  }
+
+  /**
+   * Commit the held writes of a write group as one Kuzu transaction, or as part of the one a raw statement left open.
+   *
+   * @param writes (Writes): the group's writes.
+   */
+  private async commitHeld(writes: Writes): Promise<void> {
+    if (!writes.held || !writes.length) return;
+    const held = grouped(writes.take());
+    await this.statement(async () => {
+      const conn = await this.ready();
+      this.statements += held.length - 1;
+      const run = async (query: string, params?: Row): Promise<void> => {
+        const res = params ? await conn.execute(await conn.prepare(query), params) : await conn.query(query);
+        for (const r of Array.isArray(res) ? res : [res]) r.close?.();
+      };
+      const own = !(this.raw && (await this.inTransaction(conn)));
+      if (own) await run("BEGIN TRANSACTION");
+      try {
+        for (const [query, params] of held) await run(query, params);
+        if (own) await run("COMMIT");
+      } catch (exc) {
+        if (own) {
+          try {
+            await run("ROLLBACK");
+          } catch (ended) {
+            log(`kuzu had already ended a failed transaction: ${errorMessage(ended)}`, "info");
+          }
+        }
+        throw exc;
+      }
+    });
+  }
+
   /** Drain the current write group as ordered clauses separated by aggregate barriers. */
   private async flushWrites(): Promise<void> {
     const pending = this.pendingWrites.getStore();
-    if (!pending?.length) return;
-    const writes = pending.splice(0);
+    if (!pending?.length || pending.held) return;
+    const writes = Array.from(pending);
+    pending.length = 0;
+    pending.size = 0;
     const params: Record<string, unknown> = {};
     const parts = writes.map(([query, values], i) => {
       for (const [key, value] of Object.entries(values)) params[`w${i}_${key}`] = value;
@@ -1091,22 +1243,33 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     await this.executeQuery(parts.join(" WITH count(*) AS barrier "), params);
   }
 
-  /** Queue bounded internal writes and flush them before any result-bearing statement. */
-  protected async _run(query: string, params?: Record<string, unknown> | null, raw = false): Promise<CypherResult> {
+  /**
+   * Queue bounded internal writes and flush them before any result-bearing statement.
+   *
+   * @param query (string): the statement.
+   * @param params (Record<string, unknown> | null): its parameters.
+   * @param options ({ writes?: boolean }): writes when the statement changes the graph and is not one of WRITES, so a held write group keeps it.
+   * @return (Promise<CypherResult>): the rows, or none for a queued statement.
+   */
+  protected async _run(
+    query: string,
+    params?: Record<string, unknown> | null,
+    { writes = false }: { writes?: boolean } = {},
+  ): Promise<CypherResult> {
     const pending = this.pendingWrites.getStore();
-    if (pending && !raw && WRITES.has(query)) {
+    if (pending && (WRITES.has(query) || (writes && pending.held))) {
       this.requireOpen();
       pending.push([query, params ?? {}]);
-      if (
-        pending.length >= 16 ||
-        pending.reduce((size, [, values]) => size + Buffer.byteLength(jv(values), "utf8"), 0) >= 65536
-      ) {
+      pending.size += Buffer.byteLength(jv(params ?? {}), "utf8");
+      if (pending.held) {
+        if (pending.size >= HELD.bytes) await this.commitHeld(pending);
+      } else if (pending.length >= 16 || pending.size >= 65536) {
         await this.flushWrites();
       }
       return { columns: [], rows: [], counters: {}, warnings: [] };
     }
     await this.flushWrites();
-    return this.executeQuery(query, params, raw);
+    return this.executeQuery(query, params);
   }
 
   /** Create the node, relationship, key, and write token tables if they do not exist, index entities stored before the key table, and move write tokens stored as nodes; a read-only store writes nothing, so it only checks whether its edge keys and token table are there. */
@@ -1198,7 +1361,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
    */
   private async dropKeys(ns: string, ids: readonly string[]): Promise<void> {
     for (const batch of batches(ids, SEEK_BATCH)) {
-      await this._run("MATCH (k:K) WHERE k.ns = $ns AND k.eid IN $ids DELETE k", { ns, ids: batch });
+      await this._run("MATCH (k:K) WHERE k.ns = $ns AND k.eid IN $ids DELETE k", { ns, ids: batch }, { writes: true });
     }
   }
 
@@ -1240,7 +1403,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     const stale = hits.filter(([, key, eid]) => !held.get(eid)?.has(key)).map(([id]) => id);
     if (!readOnly) {
       for (const batch of batches(stale, SEEK_BATCH)) {
-        await this._run("MATCH (k:K) WHERE k.pk IN $pks DELETE k", { pks: batch });
+        await this._run("MATCH (k:K) WHERE k.pk IN $pks DELETE k", { pks: batch }, { writes: true });
       }
     }
     return [...found.values()];
@@ -1357,6 +1520,19 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Merge the nodes of several types, in one call when the writes are held, which needs no small atomic groups.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): the node label.
+   * @param byType (ReadonlyMap<string, readonly NodeRow[]>): [node id, properties] pairs by type.
+   */
+  async upsertTypedNodes(ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>): Promise<void> {
+    for (const type of byType.keys()) quoteLabel(type);
+    const held = this.pendingWrites.getStore()?.held;
+    for (const rows of held ? [[...byType.values()].flat()] : byType.values()) await this.upsertNodes(ns, label, rows);
+  }
+
+  /**
    * Merge many nodes by id, a batch per statement, since each Kuzu statement commits on its own.
    *
    * @param ns (string): namespace.
@@ -1377,7 +1553,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       await this._run(MERGE_TOKENS, { rows: tokens, ns, label });
       return;
     }
-    if (await this.upsertBoundedEntities(ns, label, rows)) return;
+    if (!this.pendingWrites.getStore()?.held && (await this.upsertBoundedEntities(ns, label, rows))) return;
     if (label === L_ENTITY) await this.mergeKeys(ns, rows);
     for (const [, batch] of writeBatches(
       rows.map(([id, props]) => [null, { pk: pk(ns, id), id, doc: jv(props) }] as const),
@@ -1615,7 +1791,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       this.on(label, "MATCH (n:N)-[r:R]-(:N) WHERE n.pk IN $pks AND r.sid IS NOT NULL RETURN DISTINCT r.sid AS sid"),
       { pks },
     );
-    await this._run(this.on(label, "MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n"), { pks });
+    await this._run(this.on(label, "MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n"), { pks }, { writes: true });
     await this.dropEdgeKeys(
       ns,
       edges.rows.map((r) => r.sid as string),
@@ -1668,7 +1844,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       write += " WITH a MERGE (e:E {pk:$k}) SET e.src = a.pk";
       params.k = pk(ns, String(sid));
     }
-    await this._run(`MATCH (a:N {pk:$f}), (b:N {pk:$t}) ${write}`, params);
+    await this._run(`MATCH (a:N {pk:$f}), (b:N {pk:$t}) ${write}`, params, { writes: true });
     return true;
   }
 
@@ -1766,7 +1942,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         params[field] = merged[field] ?? null;
       }
     }
-    await this._run(`${BY_SID} AND r.is_current = true SET ${assignments.join(", ")}`, params);
+    await this._run(`${BY_SID} AND r.is_current = true SET ${assignments.join(", ")}`, params, { writes: true });
   }
 
   async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
@@ -1775,8 +1951,8 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     const match = revisions === undefined ? BY_SID : `${BY_SID} AND r.revision IN CAST($revs AS INT64[])`;
     if (revisions !== undefined) params.revs = revisions.map(Number);
     const n = toCount((await this._run(`${match} RETURN count(*) AS n`, params)).rows);
-    if (n) await this._run(`${match} DELETE r`, params);
-    if (revisions === undefined) await this._run("MATCH (e:E {pk:$pk}) DELETE e", { pk: pk(ns, id) });
+    if (n) await this._run(`${match} DELETE r`, params, { writes: true });
+    if (revisions === undefined) await this._run("MATCH (e:E {pk:$pk}) DELETE e", { pk: pk(ns, id) }, { writes: true });
     return n;
   }
 
@@ -1890,7 +2066,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     );
     const kept = new Set(live.rows.map((r) => r.pk));
     const pks = rows.map((r) => r.pk).filter((key) => !kept.has(key));
-    if (pks.length) await this._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", { pks });
+    if (pks.length) await this._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", { pks }, { writes: true });
   }
 
   async deleteEdgesTouchingByType(ns: string, _label: string, id: string, type: string): Promise<void> {
@@ -1902,7 +2078,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         params,
       );
       sids.push(...res.rows.map((r) => r.sid as string));
-      await this._run(`MATCH ${pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r`, params);
+      await this._run(`MATCH ${pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r`, params, { writes: true });
     }
     await this.dropEdgeKeys(ns, sids);
   }
