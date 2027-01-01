@@ -25,6 +25,7 @@ import {
   ENTITY_KEYS_DONE,
   graphProperties,
   LOOKUP_INDEXES,
+  within,
 } from "./cypherPrimitives.js";
 
 export const CLOUD_URI = "https://api.hydradb.com";
@@ -274,14 +275,16 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
     }
     const state = { store: this, until: sent + WRITE_LEASE_MS };
     let renewing = false;
+    let stopped = false;
+    let pending: Promise<unknown> = Promise.resolve();
     const renew = setInterval(() => {
-      if (renewing || !state.until) return;
+      if (stopped || renewing || !state.until) return;
       renewing = true;
       const asked = performance.now();
-      this.send(this.encode(LEASE_RENEW, lease))
+      pending = this.send(this.encode(LEASE_RENEW, lease))
         .then(
           (res) => {
-            if (!res.rows.length || performance.now() >= state.until) state.until = 0;
+            if (stopped || !res.rows.length || performance.now() >= state.until) state.until = 0;
             else state.until = asked + WRITE_LEASE_MS;
           },
           () => undefined,
@@ -294,7 +297,9 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
     try {
       return await held.run(state, fn);
     } finally {
+      stopped = true;
       clearInterval(renew);
+      await within(pending, WRITE_LEASE_MS / 1000, maskUri(this.uri)).catch(() => undefined);
       await this.send(this.encode(LEASE_FREE, lease)).catch(() => undefined);
     }
   }
