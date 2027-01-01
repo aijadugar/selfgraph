@@ -542,12 +542,20 @@ class SQLiteStore(AutoCommitStore):
     def _begin(self) -> bool:
         """Open a SQLite transaction unless one is already open, which the caller then joins.
 
+        A writer that saves many texts frees the file only for a few milliseconds between two, which SQLite's own wait
+        misses, since it looks every 100 ms. So this looks more often.
+
         @return (bool): True when this call opened it.
         """
         self._require_open()
         if self._conn.in_transaction:
             return False
-        self._sqlite(self._conn.execute, "BEGIN IMMEDIATE")
+        wait = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self._conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            _while_locked(partial(self._sqlite, self._conn.execute, "BEGIN IMMEDIATE"), wait)
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout = {wait}")
         return True
 
     def _end(self, commit: bool) -> None:
