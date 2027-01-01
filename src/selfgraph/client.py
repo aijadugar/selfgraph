@@ -1099,7 +1099,14 @@ class SelfGraph:
             self._closing_task = None
 
     async def close(self) -> None:
-        """Wait for running reads and writes, close the store if no other open SelfGraph holds it; later calls fail."""
+        """Wait for running reads and writes, close the store if no other open SelfGraph holds it; later calls fail.
+
+        A call that starts while a shutdown is already running waits for that shutdown and receives its error if the
+        shutdown fails; a call from inside the shutdown, from a write that shutdown still waits for, or after the
+        shutdown finished returns at once.
+
+        @return (None): nothing.
+        """
         closing = self._closing
         if closing is not None:
             if closing.done() or closing in _CLOSING.get():

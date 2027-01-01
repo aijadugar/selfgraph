@@ -92,7 +92,10 @@ covers every read, the whole of `insert.text`, `insert.facts`, `insert.sync`,
 `code.index` and `code.commits`, extraction included, every maintenance call, the
 first-use setup of the store, and the transaction of every other write. A read or
 write still running after that fails with `graph_closed` and did not finish, so
-run it again on a new graph. Calls made
+run it again on a new graph. A `close()` that starts while another `close()` is
+shutting the graph down waits for that shutdown and receives its error if the
+shutdown fails; a `close()` from inside the shutdown, or from a write that
+shutdown still waits for, returns at once. Calls made
 after `close()` starts fail with `graph_closed`, and so does any other write
 that was still in its first-use setup when `close()` started; it did not run. In
 TypeScript, an unclosed graph on a server store keeps the Node process alive
