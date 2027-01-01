@@ -1823,6 +1823,10 @@ async def _traverse(
     @return (tuple[dict[str, int], list[Relation], set[str], bool]): visited entity ids with distance, the relations
         among them, the visited hubs, and whether max_nodes stopped either pass with more entities to reach.
     """
+    if as_of is None and strategy == "bfs":
+        return await _walk_current(
+            graph, ns, seed_ids, depth, max_nodes, skip_hubs, detect_hubs, terms=terms, weak=weak, follow=follow
+        )
     strong = [sid for sid in seed_ids if sid not in weak]
     adjacency = await _prefetch(graph, ns, strong, depth, prefetch, as_of)
     dist: dict[str, int] = {}
@@ -1866,7 +1870,116 @@ async def _traverse(
     if detect_hubs and missing:
         hubs.update(await _probe_hubs(graph, ns, missing, relations, as_of))
     kept = (r for r in relations.values() if follow is None or r.type in follow)
-    return dist, _within(kept, dist), hubs, cut
+    return dist, _in_walk_order(_within(kept, dist), dist, terms), hubs, cut
+
+
+async def _walk_current(
+    graph: SelfGraph,
+    ns: str,
+    seed_ids: list[str],
+    depth: int,
+    max_nodes: int,
+    skip_hubs: bool,
+    detect_hubs: bool,
+    *,
+    terms: frozenset[str],
+    weak: Collection[str],
+    follow: frozenset[str] | None,
+) -> tuple[dict[str, int], list[Relation], set[str], bool]:
+    """Walk the current relations breadth-first as _traverse does, reading only what decides which entities it visits.
+
+    Once more entities wait than max_nodes has room for, they are the rest of the walk, so none is expanded any more.
+    The relations among the entities it did not expand are then read at once.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to traverse.
+    @param seed_ids (list[str]): entity ids to start from, best first.
+    @param depth (int): the maximum number of hops from a seed.
+    @param max_nodes (int): the maximum number of entities to collect.
+    @param skip_hubs (bool): do not expand hubs other than the seeds.
+    @param detect_hubs (bool): probe the degree of the visited entities whose relations were not all read.
+    @param terms (frozenset[str]): the query's stems.
+    @param weak (Collection[str]): the seed ids to walk from after the others.
+    @param follow (frozenset[str] | None): the relation types to walk and keep, or None for every type.
+    @return (tuple[dict[str, int], list[Relation], set[str], bool]): what _traverse returns.
+    """
+    adjacency: dict[str, list[Relation]] = {}
+    dist: dict[str, int] = {}
+    cut = False
+
+    def steps(node: str, found: list[Relation]) -> list[Relation]:
+        """Order an entity's relations as the walk follows them.
+
+        @param node (str): the entity id.
+        @param found (list[Relation]): its relations, the outgoing ones first.
+        @return (list[Relation]): those of the followed types, the ones the query names first.
+        """
+        kept = [r for r in found if follow is None or r.type in follow]
+        return sorted(kept, key=lambda r: not _named(r.type, terms)) if terms else kept
+
+    wave = 1
+    for base, starts in (
+        (0, [sid for sid in seed_ids if sid not in weak]),
+        (depth + 1, [sid for sid in seed_ids if sid in weak]),
+    ):
+        frontier = deque((sid, 0) for sid in starts)
+        waiting = {sid for sid in starts if sid not in dist}
+        hops: dict[str, int] = {}
+        while frontier and len(dist) < max_nodes:
+            node, d = frontier.popleft()
+            if hops.get(node, depth + 1) <= d:
+                continue
+            hops[node] = d
+            dist[node] = min(base + d, dist.get(node, base + d))
+            waiting.discard(node)
+            if d >= depth:
+                continue
+            if len(dist) + len(waiting) > max_nodes:
+                continue
+            if node not in adjacency:
+                pending = [n for n, nd in frontier if nd < depth and n not in adjacency]
+                size = _PAGE if d == 0 else wave
+                adjacency.update(await _neighbors(graph, ns, list(dict.fromkeys([node, *pending]))[:size]))
+                wave = min(wave * 2, _PAGE)
+            if skip_hubs and d > 0 and len(adjacency[node]) >= HUB_DEGREE:
+                continue
+            for rel in steps(node, adjacency[node]):
+                other = rel.to_entity if rel.from_entity == node else rel.from_entity
+                if hops.get(other, depth + 1) > d + 1:
+                    frontier.append((other, d + 1))
+                    if other not in dist:
+                        waiting.add(other)
+        cut = cut or any(n not in dist for n, _ in frontier)
+    hubs = {n for n in dist if n in adjacency and len(adjacency[n]) >= HUB_DEGREE}
+    unread = [n for n in dist if n not in adjacency]
+    among = {r.id: r for r in _within((r for n in dist for r in adjacency.get(n, ())), dist)}
+    if unread:
+        among.update((r.id, r) for r in await _induced(graph, ns, unread))
+        if detect_hubs:
+            hubs.update(await _probe_hubs(graph, ns, unread, among, None))
+    kept = [r for r in among.values() if follow is None or r.type in follow]
+    return dist, _in_walk_order(kept, dist, terms), hubs, cut
+
+
+def _in_walk_order(relations: Iterable[Relation], dist: Iterable[str], terms: frozenset[str]) -> list[Relation]:
+    """Order relations by the walk alone: entity by entity as visited, whichever way the relations were read.
+
+    An entity lists those of its relations that no earlier one listed: the ones whose type the query names first, then
+    the outgoing ones, then by id.
+
+    @param relations (Iterable[Relation]): the relations among the visited entities, each once.
+    @param dist (Iterable[str]): the visited entity ids, in the order visited.
+    @param terms (frozenset[str]): the query's stems.
+    @return (list[Relation]): the relations in that order.
+    """
+    place = {node: at for at, node in enumerate(dist)}
+
+    def rank(r: Relation) -> tuple[int, bool, bool, str]:
+        """Place a relation. @param r (Relation): it. @return (tuple[int, bool, bool, str]): its sort key."""
+        first = min(place[r.from_entity], place[r.to_entity])
+        return first, not _named(r.type, terms), place[r.from_entity] != first, r.id
+
+    return sorted(relations, key=rank)
 
 
 def _waves(nodes: list[str], size: int = _NEIGHBOR_PARTS) -> Iterable[list[str]]:
@@ -1904,7 +2017,7 @@ async def _induced(graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | No
                     from_in=src,
                     to_in=dst,
                 )
-                rows = await _paged(fetch)
+                rows = await _paged(fetch, page=getattr(graph.store, "page_rows", _PAGE))
             else:
                 rows = await _ops.relations_as_of(graph.store, ns, as_of, from_in=src, to_in=dst, count_sources=True)
             for rel in rows:
@@ -1933,7 +2046,11 @@ async def _probe_hubs(
     remaining = [n for n in nodes if n not in found]
     if not remaining:
         return found
-    if as_of is None:
+    counted = getattr(graph.store, "relation_counts", None)
+    if as_of is None and counted is not None:
+        counts = await counted(ns, remaining, HUB_DEGREE)
+        found.update(n for n in remaining if counts[n] >= HUB_DEGREE)
+    elif as_of is None:
         found.update(await _probe_hubs_current(graph, ns, remaining))
     elif as_of.scheduled is None:
         found.update(await _probe_hubs_as_of(graph, ns, remaining, as_of))
@@ -2246,11 +2363,14 @@ async def _adjacent(
     """
     if as_of is None:
         fetch = partial(_ops.list_relations, graph.store, ns, from_entity=None, type=None, to_entity=None)
+        page = getattr(graph.store, "page_rows", _PAGE)
         if direction == "out":
-            return await _paged(partial(fetch, from_in=nodes)), []
+            return await _paged(partial(fetch, from_in=nodes), page), []
         if direction == "in":
-            return [], await _paged(partial(fetch, to_in=nodes))
-        out, inc = await asyncio.gather(_paged(partial(fetch, from_in=nodes)), _paged(partial(fetch, to_in=nodes)))
+            return [], await _paged(partial(fetch, to_in=nodes), page)
+        out, inc = await asyncio.gather(
+            _paged(partial(fetch, from_in=nodes), page), _paged(partial(fetch, to_in=nodes), page)
+        )
         return out, inc
     history = partial(_ops.relations_as_of, graph.store, ns, as_of, count_sources=True)
     if direction == "out":
@@ -3905,7 +4025,7 @@ def _decision_line(d: DecisionTrace, names: Mapping[str, str]) -> str:
     return "; ".join(parts)
 
 
-def _passage_cap(facts: list[ContextRecord], number: int | None, budget_tokens: int) -> int:
+def _passage_cap(facts: list[ContextRecord], number: int | None, budget_tokens: int, read: set[str]) -> int:
     """Work out the tokens passages may take: their share, and what the facts do not need of the rest.
 
     Each fact is counted with a separator and the highest citation number, so it never needs more than is kept for it.
@@ -3914,6 +4034,7 @@ def _passage_cap(facts: list[ContextRecord], number: int | None, budget_tokens: 
     @param facts (list[ContextRecord]): the graph records to keep space for.
     @param number (int | None): the highest citation number a fact can get, or None when records are not numbered.
     @param budget_tokens (int): the context's token budget.
+    @param read (set[str]): filled with the ids of the records counted.
     @return (int): the most tokens for passages.
     """
     share = budget_tokens - budget_tokens * _PASSAGE_BUDGET_PERCENT // 100
@@ -3921,6 +4042,7 @@ def _passage_cap(facts: list[ContextRecord], number: int | None, budget_tokens: 
     for fact in facts:
         if wanted >= share:
             break
+        read.add(fact.id)
         line = prompt_line(fact, number)
         wanted += max(context_tokens(line) + 1, context_tokens(line + "\n"))
     return budget_tokens - min(share, wanted)
@@ -3970,6 +4092,7 @@ async def _assemble(
     spare: set[str] | None = None,
     weights: Mapping[str, float] | None = None,
     chunks: dict[str, dict] | None = None,
+    read: set[str] | None = None,
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -4002,6 +4125,7 @@ async def _assemble(
     @param weights (Mapping[str, float] | None): each query stem's weight; with it, passages after the first
         _WHOLE_PERCENT of the budget are cut by _cut_passage, so more sources fit.
     @param chunks (dict[str, dict] | None): the chunks read, by id; a cut one gets the offsets of what is quoted.
+    @param read (set[str] | None): filled with the ids of the records that decided what fits.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -4123,7 +4247,8 @@ async def _assemble(
     if spare is not None:
         spare.update(r.id for r in (bare if rerank is not None else [*bare, *rest]))
     number = start + len(passages) + len(keep) - 1 if start and not passages_only else None
-    passage_cap = _passage_cap(keep, number, budget_tokens)
+    read = set() if read is None else read
+    passage_cap = _passage_cap(keep, number, budget_tokens, read)
     records = [*records[: len(passages)], *facts, *bare, *rest]
     if rerank is not None and records:
         loose = {r.id for r in bare}
@@ -4131,6 +4256,7 @@ async def _assemble(
     records = _hold_late(records, {d.id: _nearest(d, dist) for d in decisions})
     cut = False
     for record in records:
+        read.add(record.id)
         if record.kind == "passage":
             if not cut and weights and chunks and used >= budget_tokens * _WHOLE_PERCENT // 100:
                 _shorten(record, weights, chunks)
@@ -4161,6 +4287,10 @@ async def _evidence_sources(
     """
     rows_of, versions_of = read if read is not None else ({}, {})
     unread = [i for i in ids if i not in rows_of]
+    listed = getattr(graph.store, "evidence_sources", None)
+    if listed is not None and as_of is None and unread and len(unread) == len(ids):
+        marks = [record.source_version for record in (_ops.HAND, _ops.ENDED, _ops.KEPT, _ops.EDITED)]
+        return await listed(ns, unread, marks)
     rows = [row for i in ids if i in rows_of for row in rows_of[i]]
     rows += await _ops._nodes_where(graph.store, ns, L_EVIDENCE, "target_id", unread) if unread else []
     rows = [row for row in rows if not _ops.is_hand(row)]
@@ -4661,34 +4791,52 @@ async def retrieve(
             near,
         )
     )
-    facts = [x.id for group in (relations, preferences, decisions) for x in group]
     conflicts = await _conflicts(graph, ns, relations, as_of)
     conflicts = sorted([*conflicts, *_preference_conflicts(preferences)], key=lambda c: (c.endpoint, c.type, c.side))
-    sources = await _evidence_sources(graph, ns, facts, as_of, read)
-    spare: set[str] = set()
-    prompt, records = await _assemble(
-        passages,
-        entities,
-        relations,
-        preferences,
-        decisions,
-        names,
-        dist,
-        budget_tokens,
-        marked,
-        numbered,
-        order,
-        sorted(first, key=weak.__contains__) if first and first[0] in weak else first,
-        {rid for c in conflicts for rid in c.relations},
-        {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
-        terms,
-        late,
-        {cid for cid, late in judged.items() if late},
-        number_passages_only,
-        spare,
-        weights,
-        chunks,
-    )
+    checked = [x.id for group in (preferences, decisions) for x in group]
+    unread = {r.id for r in relations}
+    if order is not None:
+        checked, unread = [*checked, *(r.id for r in relations)], set()
+    sources = await _evidence_sources(graph, ns, checked, as_of, read)
+    unsourced = {i for i in checked if i not in sources}
+    tries = 0
+    while True:
+        spare: set[str] = set()
+        decided: set[str] = set()
+        cuts = dict(chunks)
+        prompt, records = await _assemble(
+            passages,
+            entities,
+            relations,
+            preferences,
+            decisions,
+            names,
+            dist,
+            budget_tokens,
+            marked,
+            numbered,
+            order,
+            sorted(first, key=weak.__contains__) if first and first[0] in weak else first,
+            {rid for c in conflicts for rid in c.relations},
+            unsourced,
+            terms,
+            late,
+            {cid for cid, late in judged.items() if late},
+            number_passages_only,
+            spare,
+            weights,
+            cuts,
+            decided,
+        )
+        checked = [r.id for r in relations if r.id in unread and (r.id in decided or tries == 2)]
+        found = await _evidence_sources(graph, ns, checked, as_of, read) if checked else {}
+        sources.update(found)
+        unread.difference_update(checked)
+        tries += 1
+        if len(found) == len(checked):
+            break
+        unsourced.update(i for i in checked if i not in found)
+    chunks = cuts
     shown_entities = [r.id for r in records if r.kind == "entity"]
     sources.update(await _evidence_sources(graph, ns, shown_entities, as_of, read))
     await _attach_sources(graph, ns, records, sources, read, chunks)

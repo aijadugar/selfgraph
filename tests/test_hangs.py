@@ -17,6 +17,7 @@ from helpers import run
 
 import selfgraph
 from selfgraph import FalkorDBStore, Neo4jStore, SelfGraph, SQLiteStore, StoreError, ValidationError
+from selfgraph.stores._cypher import lease_for
 from selfgraph.stores.hydradb import HydraDBStore
 from selfgraph.stores.kuzu import KuzuStore
 
@@ -363,14 +364,19 @@ def test_a_hydradb_write_that_gets_no_reply_fails_once_and_is_not_retried(monkey
         await tx.upsert_node("ns", "Source", "x:queued", {"id": "x:queued", "ns": "ns"})
         await tx.node_exists("ns", "Source", "x:other")
 
+    async def attempt():
+        with pytest.raises(StoreError) as raised:
+            await graph._run_tx(write, False)
+        assert store._queue() is None
+        assert lease_for(store._scope()) is None
+        return raised.value
+
     started = time.monotonic()
-    with pytest.raises(StoreError) as raised:
-        run(asyncio.wait_for(graph._run_tx(write, False), 10))
+    error = run(asyncio.wait_for(attempt(), 10))
     assert time.monotonic() - started < 3
-    assert (raised.value.code, raised.value.retryable) == ("store_unreachable", False)
+    assert (error.code, error.retryable) == ("store_unreachable", False)
     assert (len(attempts), len(session.sent)) == (1, 1) and "x:queued" not in str(session.sent)
     assert (session.lease["holder"] == "") is renews
-    assert (store._queued, store._lease_until) == ([], None)
 
 
 class _ResetsThenStalls(_StallsAfterLease):

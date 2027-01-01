@@ -420,7 +420,10 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
     and one of any source of an entity that holds an alias a source added;
   - an edit or a retirement that touches a relation, preference, or decision
     that many sources state, and a sync that moves a renamed source;
-  - `sources.erase`;
+  - `sources.erase` of a source that may be the only one that stated a value or
+    alias the entity holds. Erase first reads the evidence of a few other
+    sources, and reads all of it when those do not settle the question. It also
+    reads all the evidence of a relation, preference, or decision it stated;
   - the first write after the witness is missing or no longer matches, and one
     that goes back to an earlier text that now names the entity for the first
     time, which read all the evidence once.

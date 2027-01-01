@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
@@ -125,6 +126,45 @@ describe("HydraDBCloudStore", () => {
     await second.close();
   });
 
+  it("isolates graphs, stops joined writes on owner exit, and gives background tasks fresh leases", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+    const { sent, store } = await api(() => rows({ holder: "me" }));
+    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
+    const other = new HydraDBCloudStore("other", { api_key: KEY, uri: store.uri });
+    const events = new EventEmitter();
+    let [joined, bg] = [Promise.resolve(), Promise.resolve()];
+    await store.transaction(async () => {
+      vi.advanceTimersByTime(60_000);
+      await other.transaction(async (tx) => {
+        await tx.runCypher("CREATE (:Allowed)");
+        await expect(second.transaction((j) => j.runCypher("CREATE (:Expired)"))).rejects.toMatchObject({
+          code: "write_conflict",
+        });
+      });
+      const ready = once(events, "joined");
+      joined = second.transaction(async (tx) => {
+        events.emit("joined");
+        await once(events, "released");
+        await tx.runCypher("CREATE (:Late)");
+      });
+      bg = once(events, "released").then(async () => {
+        for (const client of [store, second]) await client.transaction((tx) => tx.runCypher("CREATE (:Fresh)"));
+      });
+      await ready;
+    });
+    events.emit("released");
+    await expect(joined).rejects.toMatchObject({ code: "write_conflict" });
+    await bg;
+    expect(sent.filter(({ query }) => !query.includes("_SgLease")).map(({ to, query }) => [to[2], query])).toEqual([
+      ["other", "CREATE (:Allowed)"],
+      ["acme", "CREATE (:Fresh)"],
+      ["acme", "CREATE (:Fresh)"],
+    ]);
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(4);
+    await second.close();
+    await other.close();
+  });
+
   it("fails a snapshot read that lost its lease", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
     const taken = [true];
@@ -197,7 +237,10 @@ describe("HydraDBCloudStore", () => {
       vi.advanceTimersByTime(10_000);
       await vi.waitFor(() => expect(renewed).toBe(1));
       await new Promise((settled) => setImmediate(settled));
-      await tx.upsertNode("default", "Chunk", "a-2", { id: "a-2" });
+      await expect(
+        b.transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" })),
+      ).rejects.toMatchObject({ code: "write_conflict" });
+      await a.transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" }));
     });
     await expect(first).rejects.toMatchObject({ code: "write_conflict" });
     expect(written.some(([who, p]) => who === "Bearer key-b" && p.includes("from-b"))).toBe(true);

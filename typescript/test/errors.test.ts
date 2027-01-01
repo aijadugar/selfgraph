@@ -1,11 +1,10 @@
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import neo4j, { type Driver } from "neo4j-driver";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 
 import { main } from "../src/cli.js";
@@ -51,6 +50,39 @@ import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVer
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
+const drainFailures = ["query_failed", "write_conflict", "no_reply"] as const;
+const drainOutcomes = ["ok", ...drainFailures, "mixed_write_conflict", "mixed_no_reply"] as const;
+const drainError = (kind: (typeof drainFailures)[number]) =>
+  ({
+    query_failed: new StoreError("boom", { code: "query_failed" }),
+    write_conflict: new TransientError("lost", { code: "write_conflict" }),
+    no_reply: new StoreError("the server sent no reply within 1 seconds", { code: "store_unreachable" }),
+  })[kind];
+
+function leaseClient(leaseMs?: number) {
+  const store = new HydraDBStore(CLOSED_PORT);
+  const setLease = vi.fn(async () => true);
+  const freeLease = vi.fn(async () => {});
+  const send = vi.fn(async () => ({ rows: [] }));
+  const sentIds: string[] = [];
+  const empty = Object.assign(Promise.resolve({ summary: { counters: { updates: () => ({}) } }, records: [] }), {
+    keys: async () => [],
+  });
+  const inSession = async (fn: (s: { run: (q: string, p: Record<string, unknown>) => unknown }) => unknown) => {
+    await fn({
+      run: (_q, p) => {
+        for (const r of (p.rows as { sid?: string }[] | undefined) ?? []) if (r.sid) sentIds.push(r.sid);
+        return empty;
+      },
+    });
+    return send();
+  };
+  if (leaseMs !== undefined) Object.assign(store, { leaseMs });
+  Object.assign(store, { lease: async () => null, setLease, freeLease, inSession });
+  onTestFinished(() => store.close());
+  return { store, setLease, freeLease, send, sentIds };
+}
+
 const CLOSED_PORT = "bolt://127.0.0.1:1";
 const PEOPLE = {
   entities: [
@@ -996,6 +1028,141 @@ it("logs a failed batch endpoint lookup at debug", async () => {
   ]);
 });
 
+it("handles joined writes and failures during the final HydraDB drain", async () => {
+  for (const outcome of drainOutcomes) {
+    const mixed = outcome.startsWith("mixed_");
+    const kind = outcome.replace(/^mixed_/, "") as "ok" | "query_failed" | "write_conflict" | "no_reply";
+    const { store, send, sentIds } = leaseClient();
+    const events = new EventEmitter();
+    let task!: Promise<void>;
+    if (mixed) send.mockRejectedValueOnce(drainError("query_failed"));
+    send.mockImplementationOnce(async () => {
+      events.emit("draining");
+      await task;
+      if (kind !== "ok") throw drainError(kind);
+      return { rows: [] };
+    });
+    const write = store.transaction(async (tx) => {
+      await tx.upsertNode("ns", "Source", "first", { id: "first" });
+      if (mixed) await tx.upsertNode("ns", "Source", "second", { id: "second" });
+      task = store.transaction(async (child) => {
+        await once(events, "draining");
+        await child.upsertNode("ns", "Source", "late", { id: "late" });
+      });
+    });
+    if (kind === "ok") await write;
+    else await expect(write).rejects.toMatchObject({ code: drainError(kind).code });
+    await task;
+    await store.transaction(async () => {});
+    expect(sentIds, outcome).toEqual(
+      mixed ? ["first", "second"] : kind === "ok" || kind === "query_failed" ? ["first", "late"] : ["first"],
+    );
+  }
+});
+
+it("only terminal read drain errors stop later HydraDB writes", async () => {
+  for (const outcome of drainFailures) {
+    const { store, send, sentIds } = leaseClient();
+    const events = new EventEmitter();
+    send.mockImplementationOnce(async () => {
+      events.emit("draining");
+      await once(events, "queued");
+      throw drainError(outcome);
+    });
+    const write = store.transaction(async (tx) => {
+      await tx.upsertNode("ns", "Source", "first", { id: "first" });
+      const draining = once(events, "draining");
+      const reader = store.nodeExists("ns", "Source", "first");
+      await draining;
+      await tx.upsertNode("ns", "Source", "second", { id: "second" });
+      events.emit("queued");
+      await expect(reader).rejects.toMatchObject({ code: drainError(outcome).code });
+    });
+    await expect(write).rejects.toMatchObject({ code: drainError(outcome).code });
+    expect(sentIds, outcome).toEqual(outcome === "query_failed" ? ["first", "second"] : ["first"]);
+  }
+});
+
+it("never loses a joined HydraDB write across finalization microtasks", async () => {
+  const defer = async (ticks: number, fn: () => void) => {
+    for (let i = 0; i < ticks; i++) await Promise.resolve();
+    fn();
+  };
+  for (const hasOwnerWrite of [false, true]) {
+    for (let ticks = 0; ticks <= 4; ticks++) {
+      const { store, send, sentIds } = leaseClient();
+      const events = new EventEmitter();
+      const wake = () => events.emit("go");
+      let [joined, bg] = [Promise.resolve(), Promise.resolve()];
+      if (hasOwnerWrite) {
+        send.mockImplementationOnce(async () => {
+          void defer(ticks, wake);
+          return { rows: [] };
+        });
+      }
+      await store.transaction(async (tx) => {
+        if (hasOwnerWrite) await tx.upsertNode("ns", "Source", "first", { id: "first" });
+        const ready = once(events, "go");
+        joined = store.transaction((c) => ready.then(() => c.upsertNode("ns", "Source", "second", { id: "second" })));
+        bg = ready.then(() => store.transaction((n) => n.upsertNode("ns", "Source", "fresh", { id: "fresh" })));
+        if (!hasOwnerWrite) void defer(ticks, wake);
+      });
+      const res = await joined.then(
+        () => "ok",
+        (e: unknown) => (e instanceof StoreError ? e.code : e),
+      );
+      await bg;
+      if (hasOwnerWrite) expect(sentIds).toContain("first");
+      expect(res === "ok" ? sentIds.includes("second") : res === "write_conflict" && !sentIds.includes("second")).toBe(
+        true,
+      );
+      expect(sentIds).toContain("fresh");
+    }
+  }
+});
+
+it.each(["same client", "second client", "queued before release"])(
+  "keeps a joined HydraDB write on its lease (%s)",
+  async (scenario) => {
+    const owner = leaseClient();
+    const { store, setLease, send, sentIds } = scenario === "same client" ? owner : leaseClient();
+    const queuedBefore = scenario === "queued before release";
+    const events = new EventEmitter();
+    let [task, bg] = [Promise.resolve(), Promise.resolve()];
+    await owner.store.transaction(async () => {
+      const ready = once(events, "joined");
+      task = store.transaction(async (tx) => {
+        if (queuedBefore) await tx.upsertNode("ns", "Source", "x", { id: "x" });
+        events.emit("joined");
+        await once(events, "released");
+        await expect(store.readSnapshot((r) => r.runCypher("MATCH (n) RETURN n"))).rejects.toMatchObject({
+          code: "inconsistent_snapshot",
+        });
+        if (!queuedBefore) await tx.upsertNode("ns", "Source", "x", { id: "x" });
+      });
+      bg = once(events, "released").then(() =>
+        store.transaction((tx) => tx.upsertNode("ns", "Source", "fresh", { id: "fresh" })),
+      );
+      await ready;
+    });
+    if (queuedBefore) await store.transaction(async () => {});
+    events.emit("released");
+    await expect(task).rejects.toMatchObject({ code: "write_conflict" });
+    await bg;
+    expect(sentIds).toEqual(["fresh"]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(setLease).toHaveBeenCalledTimes(scenario === "second client" ? 1 : 2);
+  },
+);
+
+it("stops a second HydraDB client when the write lease expires", async () => {
+  const { store: first } = leaseClient(0);
+  const { store: second, send } = leaseClient();
+  const write = first.transaction(() => second.transaction((tx) => tx.runCypher("CREATE (:Late)")));
+  await expect(write).rejects.toMatchObject({ code: "write_conflict" });
+  expect(send).not.toHaveBeenCalled();
+});
+
 it("stops a FalkorDB write once its lease is not renewed", async () => {
   for (const renewal of [0, new Error("down"), 1]) {
     const sent: string[] = [];
@@ -1020,12 +1187,17 @@ it("stops a FalkorDB write once its lease is not renewed", async () => {
       const write = store.transaction(async (tx) => {
         await tx.runCypher("CREATE (:First)");
         await wait();
+        const second = new FalkorDBStore();
+        Object.assign(second, { connection: new Lazy(async () => ({ graph: { query }, client: {} })) });
+        const joined = second.transaction((next) => next.runCypher("CREATE (:Joined)"));
+        if (renewal === 1) await joined;
+        else await expect(joined).rejects.toMatchObject({ code: "write_conflict" });
         await tx.runCypher("CREATE (:Late)");
       });
       if (renewal === 1) {
         await write;
         await store.readSnapshot(wait);
-        expect(sent).toEqual(["CREATE (:First)", "CREATE (:Late)"]);
+        expect(sent).toEqual(["CREATE (:First)", "CREATE (:Joined)", "CREATE (:Late)"]);
         continue;
       }
       await expect(write).rejects.toMatchObject({

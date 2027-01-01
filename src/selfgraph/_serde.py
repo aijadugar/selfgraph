@@ -297,6 +297,9 @@ def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"non-standard JSON constant: {value}")
 
 
+_decode_stored = json.JSONDecoder(parse_constant=_reject_json_constant).decode
+
+
 def _stored_json(props: Mapping[str, Any], key: str, fallback: _T, expect: type | None = None) -> _T:
     """Decode a persisted *_json field, taking the fallback only when the field is absent or null.
 
@@ -314,10 +317,12 @@ def _stored_json(props: Mapping[str, Any], key: str, fallback: _T, expect: type 
     value = props[key]
     if value is None:
         return fallback
+    if value == "{}" and expect is dict:
+        return cast(_T, {})
     holds = "a JSON value" if expect is None else _JSON_SHAPES[expect]
     if isinstance(value, str):
         try:
-            value = json.loads(value, parse_constant=_reject_json_constant)
+            value = _decode_stored(value)
         except (ValueError, RecursionError) as exc:
             raise stored_data_error(props, key, holds) from exc
     elif not isinstance(value, dict | list):

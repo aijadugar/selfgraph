@@ -7,7 +7,6 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from typing import Any
 
@@ -33,6 +32,7 @@ from ._cypher import (
     CypherPrimitives,
     check_lease,
     graph_properties,
+    with_lease,
 )
 
 __all__ = ["HydraDBCloudStore"]
@@ -58,7 +58,6 @@ _ERROR_CODES: dict[int, ErrorCode] = {
     404: "database_not_found",
     413: "write_too_large",
 }
-_HELD: ContextVar[tuple[HydraDBCloudStore, dict[str, float]] | None] = ContextVar("hydradb_cloud_lease", default=None)
 
 
 def _address(uri: str) -> tuple[type[HTTPConnection], str, str]:
@@ -251,7 +250,7 @@ class HydraDBCloudStore(AutoCommitStore, CypherPrimitives):
 
         @return (None): nothing; raises TransientError with code write_conflict.
         """
-        check_lease(_HELD.get(), self, f"HydraDB database {self._target['database']}")
+        check_lease(self._scope(), f"HydraDB database {self._target['database']}")
 
     @asynccontextmanager
     async def _hold_writers(self) -> AsyncIterator[None]:
@@ -272,14 +271,13 @@ class HydraDBCloudStore(AutoCommitStore, CypherPrimitives):
             await asyncio.sleep(pause)
             pause = min(pause * 2, 1.0)
         state = {"until": sent + _WRITE_LEASE_MS / 1000}
-        held = _HELD.set((self, state))
         done = asyncio.Event()
         renew = asyncio.create_task(self._renew_lease(lease, state, done))
         try:
-            yield
+            with with_lease(self._scope(), state):
+                yield
         finally:
             done.set()
-            _HELD.reset(held)
             await self._release_writers(lease, renew)
 
     async def _release_writers(self, lease: dict[str, Any], renew: asyncio.Task[None]) -> None:

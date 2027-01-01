@@ -369,6 +369,24 @@ export interface GraphPrimitives {
    */
   passageIndex?(ns: string, words: readonly string[]): Promise<PassageIndex | null>;
   /**
+   * List the sources of some facts and entities whose evidence is current or outlived its source version, for a store that can answer without returning the evidence.
+   *
+   * @param ns (string): the namespace.
+   * @param ids (readonly string[]): the entity, relation, preference, and decision ids.
+   * @param unlisted (readonly string[]): the source versions that mark evidence without a source.
+   * @return (Map<string, Set<string>>): the source ids of each id that has such evidence.
+   */
+  evidenceSources?(ns: string, ids: readonly string[], unlisted: readonly string[]): Promise<Map<string, Set<string>>>;
+  /**
+   * Count the current relations of some entities, for a store that can stop at a limit.
+   *
+   * @param ns (string): the namespace.
+   * @param ids (readonly string[]): the entity ids.
+   * @param most (number): stop counting an entity's outgoing or incoming relations here.
+   * @return (Map<string, number>): the count of each entity, exact when it is below most.
+   */
+  relationCounts?(ns: string, ids: readonly string[], most: number): Promise<Map<string, number>>;
+  /**
    * Read the stem order of some chunks, for a store that has passageIndex.
    *
    * @param chunks (readonly number[]): the chunk numbers, from passageIndex.

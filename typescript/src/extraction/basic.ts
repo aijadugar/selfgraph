@@ -21,17 +21,37 @@ import {
   WarningSink,
 } from "./extractor.js";
 
-const WORD = `[${WORD_CLASS}${MARK_CLASS}&.'\\-]`;
-const UPPER = `[${UPPERCASE_CLASS}]`;
 const DOT = ".\u2024\ufe52\uff0e";
 const ENDS_IN_DOT = `${DOT}\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30`;
-const DOT_START = `(?<![${WORD_CLASS}${MARK_CLASS}${ENDS_IN_DOT}])[${DOT}]`;
-const NAME = `(?:${DOT_START})?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
-const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
-const CAP = new RegExp(
-  `(${NAME}(?:[${PY_WS_CLASS}]+(?:of[${PY_WS_CLASS}]+)?${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`,
-  "gu",
-);
+
+/**
+ * Build the pattern of a run of capitalized words, from the classes of characters a text can hold.
+ *
+ * @param of ((cls: string) => string): the characters of a class to look for.
+ * @return (RegExp): the pattern.
+ */
+function capPattern(of: (cls: string) => string): RegExp {
+  const word = `[${of(`${WORD_CLASS}${MARK_CLASS}`)}&.'\\-]`;
+  const start = `(?<![${of(`${WORD_CLASS}${MARK_CLASS}${ENDS_IN_DOT}`)}])[${of(DOT)}]`;
+  const name = `(?:${start})?[${of(UPPERCASE_CLASS)}]${word}*(?:[+#]+(?![${of(LETTER_CLASS)}+#])${word}*)?`;
+  const space = `[${of(PY_WS_CLASS)}]+`;
+  return new RegExp(`(${name}(?:${space}(?:of${space})?${name})*)(?:${space}[${of(DECIMAL_CLASS)}]${word}*)*`, "gu");
+}
+
+/**
+ * List the ASCII characters of a class, since a small class matches much faster than one with every script.
+ *
+ * @param cls (string): the class, without its brackets.
+ * @return (string): its ASCII characters, escaped.
+ */
+function asciiOf(cls: string): string {
+  const held = new RegExp(`[${cls}]`, "u");
+  const codes = Array.from({ length: 128 }, (_, code) => code).filter((code) => held.test(String.fromCharCode(code)));
+  return codes.map((code) => `\\u{${code.toString(16)}}`).join("");
+}
+
+const CAP = capPattern((cls) => cls);
+const ASCII_CAP = capPattern(asciiOf);
 const ITEM = new RegExp(
   `^[${PY_WS_CLASS}]*(?:[-*+\u2022][${PY_WS_CLASS}]|[0-9]+[.)][${PY_WS_CLASS}]|[^${PY_WS_CLASS}:]+:(?:[${PY_WS_CLASS}]|$))`,
   "u",
@@ -177,7 +197,7 @@ function bare(name: string, names: Set<string>): string {
  */
 export function capitalizedNames(text: string): string[] {
   const lines = text.split(SENT).flatMap((part) => pySplitLines(part));
-  const found = lines.flatMap((line) => Array.from(line.matchAll(CAP)));
+  const found = lines.flatMap((line) => Array.from(line.matchAll(NON_ASCII.test(line) ? CAP : ASCII_CAP)));
   return [...new Set(found.flatMap((match) => nameOf(match).split(" of ")).filter((n) => n))];
 }
 
@@ -191,7 +211,7 @@ function regexExtract(text: string): { entities: RawEntity[]; relations: RawRela
   const entities: RawEntity[] = [];
   const relations: RawRelation[] = [];
   const found = units(text).map((unit) =>
-    unit.flatMap((line) => Array.from(line.matchAll(CAP), nameOf)).filter((n) => n),
+    unit.flatMap((line) => Array.from(line.matchAll(NON_ASCII.test(line) ? CAP : ASCII_CAP), nameOf)).filter((n) => n),
   );
   const every = new Set(found.flat());
   for (const unit of found) {

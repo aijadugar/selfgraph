@@ -6461,7 +6461,7 @@ async def placeholders(graph):
 
 
 async def source_edits(graph):
-    """Edit and retire sources of an entity 18 sources state, and read its count and witness after each write.
+    """Erase, edit, and retire sources of an entity 19 sources state, and read its count and witness after each write.
 
     @param graph (SelfGraph): an open graph.
     @return (list): the stored count, and the count and evidence of each witness, after each write.
@@ -6472,10 +6472,11 @@ async def source_edits(graph):
         options = {"replace_source": True, **options}
         return graph.insert.text(f"T{i} {text}", source_id=f"n{i}", facts=facts, **options)
 
-    for i in range(18):
+    for i in range(19):
         await save(i)
     out = []
     for work in (
+        lambda: graph.sources.erase("n18"),
         lambda: save(1, "edited."),
         lambda: save(1),
         lambda: save(2, "alone.", ("Globex",)),

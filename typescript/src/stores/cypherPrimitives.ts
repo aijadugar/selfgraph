@@ -442,15 +442,60 @@ interface Hold {
 const inWrite = new AsyncLocalStorage<readonly Hold[]>();
 const writeQueues = new WeakMap<object, Promise<unknown>>();
 
+type LeaseState = { until: number; closed?: boolean };
+type HeldLease = { scope: unknown; state?: LeaseState; owner?: boolean };
+const leases = new AsyncLocalStorage<readonly HeldLease[]>();
+
+/**
+ * Share the lease deadline with clients that join this write.
+ * @param scope (unknown): the server graph that owns the lease.
+ * @param state (LeaseState): the deadline updated by lease renewals.
+ * @param fn (() => Promise<T>): the write to run.
+ * @param owner (boolean): only the acquiring transaction closes the lease for all joined writes.
+ * @return (Promise<T>): the result of the write.
+ */
+export async function withLease<T>(scope: unknown, state: LeaseState, fn: () => Promise<T>, owner = true): Promise<T> {
+  const held: HeldLease = { scope, state, owner };
+  try {
+    return await leases.run([...(leases.getStore() ?? []), held], fn);
+  } finally {
+    if (owner) state.closed = true;
+    delete held.state;
+  }
+}
+
+/**
+ * Close the active owner lease and write hold for a scope synchronously before async unwinding.
+ * @param scope (unknown): the server graph whose owning write is finishing.
+ * @return (void): nothing.
+ */
+export function closeLease(scope: unknown): void {
+  const held = leases.getStore()?.findLast((entry) => entry.scope === scope && entry.state !== undefined);
+  if (!held?.owner || !held.state) return;
+  held.state.closed = true;
+  delete held.state;
+  const hold = inWrite.getStore()?.findLast((entry) => entry.open && entry.scope === scope);
+  if (hold) hold.open = false;
+}
+
+/**
+ * Find the active write lease for a server graph.
+ * @param scope (unknown): the server graph shared by the clients.
+ * @return (LeaseState | undefined): the lease state, if this write holds the graph.
+ */
+export function leaseFor(scope: unknown): LeaseState | undefined {
+  return leases.getStore()?.findLast((held) => held.scope === scope && held.state !== undefined)?.state;
+}
+
 /**
  * Refuse the next statement of a write whose lease has expired or passed to another writer.
- * @param lease ({ store: object; until: number } | undefined): the store and lease end of the write in progress.
- * @param store (object): the store about to run a statement.
+ * @param scope (unknown): the server graph shared by clients of this write.
  * @param target (string): the leased graph, as the message names it.
  * @return (void): nothing.
  */
-export function checkLease(lease: { store: object; until: number } | undefined, store: object, target: string): void {
-  if (lease?.store === store && performance.now() >= lease.until) {
+export function checkLease(scope: unknown, target: string): void {
+  const lease = leaseFor(scope);
+  if (lease && (lease.closed || performance.now() >= lease.until)) {
     throw new TransientError(`lost the write lease on ${target}, so another writer may hold it; retry the write`, {
       code: "write_conflict",
     });
@@ -465,7 +510,7 @@ export function checkLease(lease: { store: object; until: number } | undefined, 
  */
 export function joinsWrite(store: AutoCommit): boolean {
   const scope = store.writeScope();
-  return (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
+  return leaseFor(scope) !== undefined || (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
 }
 
 /**
@@ -476,18 +521,23 @@ export function joinsWrite(store: AutoCommit): boolean {
  * @return (Promise<T>): its result, or a write_conflict TransientError when that time runs out.
  */
 export function takeTurn<T>(store: AutoCommit, fn: () => Promise<T>): Promise<T> {
+  const scope = store.writeScope();
+  const state = leaseFor(scope);
+  if (state) return withLease(scope, state, fn, false);
   if (joinsWrite(store)) return fn();
-  const [key, scope, held] = [store.writeQueueKey(), store.writeScope(), inWrite.getStore() ?? []];
+  const [key, held] = [store.writeQueueKey(), inWrite.getStore() ?? []];
   let [timer, late]: [NodeJS.Timeout | undefined, boolean] = [undefined, false];
   const run = (writeQueues.get(key) ?? Promise.resolve()).then(async () => {
     clearTimeout(timer);
     if (late) return undefined as never;
-    const hold: Hold = { scope, open: true };
-    try {
-      return await inWrite.run([...held, hold], () => store.holdWriters(fn));
-    } finally {
-      hold.open = false;
-    }
+    return store.holdWriters(async () => {
+      const hold: Hold = { scope, open: true };
+      try {
+        return await inWrite.run([...held, hold], fn);
+      } finally {
+        hold.open = false;
+      }
+    });
   });
   writeQueues.set(
     key,

@@ -1615,8 +1615,12 @@ export class Offers {
    * Index the stored and batch entities a candidate may merge into, by type, match key, word, and character.
    *
    * @param key ((etype: string) => string): the batch's cached entity type key.
+   * @param similarNames (boolean): false leaves out the word and character indexes, for a resolver that scores no names.
    */
-  constructor(private readonly key: (etype: string) => string) {}
+  constructor(
+    private readonly key: (etype: string) => string,
+    private readonly similarNames = true,
+  ) {}
 
   /**
    * Index an entity, or index it again under the aliases and external ids a fold added to it.
@@ -1633,6 +1637,7 @@ export class Offers {
       if (pooled) this.pooled.add(ent.id);
       add(this.byType, this.types.get(ent.id)!, ent.id);
     }
+    if (!this.similarNames) return;
     const tkey = this.types.get(ent.id)!;
     for (const surface of [ent.name, ...ent.aliases]) {
       const at = `${ent.id}\u0000${surface}`;
@@ -1883,9 +1888,9 @@ export async function planResolution(
   for await (const rows of candidates()) {
     for (const ent of rows.filter(keep).map(decodeEntity)) pool.set(ent.id, ent);
   }
-  const offers = new Offers(key);
-  for (const ent of pool.values()) offers.add(ent, true);
   const floor = shortlistFloor(resolver);
+  const offers = new Offers(key, floor !== Number.POSITIVE_INFINITY);
+  for (const ent of pool.values()) offers.add(ent, true);
 
   const within = resolver.within_batch ?? true;
   const linking = resolver instanceof DefaultResolver && resolver.fuzzy;

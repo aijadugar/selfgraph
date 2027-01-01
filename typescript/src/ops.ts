@@ -981,6 +981,8 @@ const KEPT: Evidence = evidenceOf({ source_id: "", source_version: ":kept" });
 /** The record of a hand update to a preference or decision that only sources state. */
 export const EDITED: Evidence = evidenceOf({ source_id: "", source_version: ":edited" });
 
+export const UNLISTED: readonly string[] = [HAND, ENDED, KEPT, EDITED].map((record) => record.source_version);
+
 /**
  * Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
  * relations.end ended what the hand write stated, which keeps the relation only until that end, KEPT for an
@@ -1648,6 +1650,7 @@ function valuesProps(values: StatedValues): Props {
 
 const WITNESS_FROM = 16;
 const WITNESS_EVIDENCE = 256;
+const ERASE_SAMPLE = 32;
 
 /**
  * The id of a target's source count witness (see witnessed).
@@ -1715,6 +1718,7 @@ export interface SourceCounts {
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param ids (Iterable<string>): the candidate ids, of any kind.
+ * @param lock (boolean): take the locks; false only reads, for a dry run.
  * @return (Promise<[SourceCounts, Set<string>]>): the whole counts with the evidence their witnesses name, and the
  *   ids of every such entity, whole or not.
  */
@@ -1722,11 +1726,12 @@ export async function lockHubs(
   runner: Runner,
   ns: string,
   ids: Iterable<string>,
+  lock = true,
 ): Promise<[SourceCounts, Set<string>]> {
   const countOf = (node: Props | undefined) => (node?.source_count as number | null | undefined) ?? 0;
   let nodes = await nodesById(runner, ns, L_ENTITY, [...new Set(ids)].sort(comparePy));
   const hubs = [...nodes.keys()].filter((eid) => countOf(nodes.get(eid)) >= WITNESS_FROM).sort(comparePy);
-  if (hubs.length) {
+  if (hubs.length && lock) {
     await lockNodes(runner, ns, L_ENTITY, hubs);
     if (runner.lockRefreshesReads !== false) nodes = await nodesById(runner, ns, L_ENTITY, hubs);
   }
@@ -6389,7 +6394,7 @@ export async function resettleEndpoints(
   }
   if (withdrawn.length && deleting !== null) {
     const stated = (ids: string[]) => statedElsewhere(runner, ns, deleting, ids);
-    restored += await resettleRetired(runner, ns, withdrawn, caps, at, stated);
+    restored += await resettleRetired(runner, ns, withdrawn, caps, at, stated, undefined, undefined, deleting !== "");
   }
   if (deleting !== null && restored) await recountSources(runner, ns, candidates);
   return restored;
@@ -6442,6 +6447,7 @@ export async function restoreStated(
  * @param only ((ids: string[]) => Promise<ReadonlySet<string>>): given the ids that would come back, reads those that may.
  * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
  * @param overrides (ReadonlyMap<string, Props> | undefined): pending source version rows keyed by id.
+ * @param ended (boolean): read only ended versions (see retiredBy).
  * @return (number): how many relations came back.
  */
 async function resettleRetired(
@@ -6453,13 +6459,14 @@ async function resettleRetired(
   only: (ids: string[]) => Promise<ReadonlySet<string>>,
   keep: ReadonlySet<string> = new Set(),
   overrides?: ReadonlyMap<string, Props>,
+  ended = false,
 ): Promise<number> {
   if (!caps) return 0;
   const edges = [...(await relationVersions(runner, ns, retired)).values()].map((found) => newestEdge(found)!);
   for (const eid of [...new Set(edges.map((e) => e.from_id))].sort(comparePy)) {
     await runner.lockNode(ns, L_ENTITY, eid);
   }
-  const back = await freedBy(runner, ns, edges, only);
+  const back = await freedBy(runner, ns, edges, only, ended);
   return resettleEndpoints(runner, ns, edges, caps, at, false, only, keep, true, back, null, overrides);
 }
 
@@ -6470,6 +6477,7 @@ async function resettleRetired(
  * @param ns (string): the namespace.
  * @param withdrawn (readonly EdgeRow[]): the edge rows of the withdrawn relations.
  * @param only ((ids: string[]) => Promise<ReadonlySet<string>>): given the ids that would come back, reads those that may.
+ * @param ended (boolean): read only ended versions (see retiredBy).
  * @return (EdgeRow[]): the newest edge rows of the retired relations, with those that may not come back.
  */
 async function freedBy(
@@ -6477,13 +6485,14 @@ async function freedBy(
   ns: string,
   withdrawn: readonly EdgeRow[],
   only: (ids: string[]) => Promise<ReadonlySet<string>>,
+  ended = false,
 ): Promise<EdgeRow[]> {
   const roots = new Map(withdrawn.map((e) => [idOf(e.props), idOf(e.props)]));
   const back: EdgeRow[] = [];
   let gone = withdrawn;
   while (gone.length) {
     const found: EdgeRow[] = [];
-    for (const edge of await retiredBy(runner, ns, gone, new Set(gone.map((e) => idOf(e.props))))) {
+    for (const edge of await retiredBy(runner, ns, gone, new Set(gone.map((e) => idOf(e.props))), ended)) {
       if (roots.has(idOf(edge.props))) continue;
       const root = roots.get(edge.props.invalidated_by as string)!;
       roots.set(idOf(edge.props), root);
@@ -6556,6 +6565,7 @@ export async function retiredSince(
  * @param ns (string): the namespace.
  * @param deleted (readonly EdgeRow[]): the edge rows of the deleted relations, each with its id, type, and endpoints.
  * @param ids (ReadonlySet<string>): the relation ids whose retirements to find.
+ * @param ended (boolean): read only the ended versions at the endpoints, then the newest of the relations found.
  * @return (EdgeRow[]): the retired edge rows, by id.
  */
 export async function retiredBy(
@@ -6563,21 +6573,30 @@ export async function retiredBy(
   ns: string,
   deleted: readonly EdgeRow[],
   ids: ReadonlySet<string>,
+  ended = false,
 ): Promise<EdgeRow[]> {
+  const filter = { from_label: L_ENTITY, to_label: L_ENTITY, ...(ended ? { equals: { is_current: false } } : {}) };
   const found = new Map<string, EdgeRow>();
   for (const [side, end] of [
     ["from_in", "from_id"],
     ["to_in", "to_id"],
   ] as const) {
     const anchors = dedupList(deleted.map((e) => e[end]));
-    for (const edge of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, anchors)) {
+    for (const edge of await edgesAt(runner, ns, filter, side, anchors)) {
       if (isRelationType(edge.type)) keepNewest(found, edge);
     }
   }
-  return [...found]
+  const retired = [...found]
     .sort((a, b) => comparePy(a[0], b[0]))
     .map(([, e]) => e)
     .filter((e) => !ids.has(idOf(e.props)) && !e.props.is_current && ids.has(e.props.invalidated_by as string));
+  if (!ended || !retired.length) return retired;
+  const versions = await relationVersions(
+    runner,
+    ns,
+    retired.map((e) => idOf(e.props)),
+  );
+  return retired.filter((e) => revisionOf(e) === revisionOf(newestEdge(versions.get(idOf(e.props))!)!));
 }
 
 /**
@@ -6587,14 +6606,16 @@ export async function retiredBy(
  * @param ns (string): the namespace.
  * @param deleted (readonly EdgeRow[]): the edge rows of the deleted relations, each with its id, type, and endpoints.
  * @param moved (ReadonlyMap<string, string>): each deleted relation id to the id it moved to.
+ * @param ended (boolean): read only ended versions (see retiredBy).
  */
 export async function repointRetired(
   runner: Runner,
   ns: string,
   deleted: readonly EdgeRow[],
   moved: ReadonlyMap<string, string>,
+  ended = false,
 ): Promise<void> {
-  const rows: EdgeWrite[] = (await retiredBy(runner, ns, deleted, new Set(moved.keys()))).map((e) => [
+  const rows: EdgeWrite[] = (await retiredBy(runner, ns, deleted, new Set(moved.keys()), ended)).map((e) => [
     e.type,
     e.from_id,
     e.to_id,
@@ -10646,6 +10667,79 @@ async function unstate(
 }
 
 /**
+ * Whether an entity loses nothing with an erased source, judged by the evidence of some of its other sources.
+ *
+ * Evidence of more sources never turns a yes into a no, as long as every record of a source is given at once. The
+ * newest properties must stand by every record and by the current ones alone, since unstate may use either.
+ *
+ * @param node (Props): the stored entity.
+ * @param gone (readonly Props[]): what the erased source stated of it, from statementsOf.
+ * @param kept (readonly Props[]): what the other sources given stated of it.
+ * @param current (readonly Props[]): the part of kept from versions not replaced.
+ * @return (boolean): true when no value or alias has to go.
+ */
+function keepsAll(
+  node: Props,
+  gone: readonly Props[],
+  kept: readonly Props[] = [],
+  current: readonly Props[] = [],
+): boolean {
+  const restated = namedBy(kept);
+  const dropped = new Set([...namedBy(gone)].filter((a) => !restated.has(a)));
+  const marks = aliasMarks(node);
+  if ([...folded((node.aliases as string[] | null) ?? [])].some((a) => dropped.has(a))) return false;
+  if (!deepEqual(trimMarks(marks, dropped), trimMarks(marks, new Set()))) return false;
+  const history = loadsStored<PropertyVersion[]>(node, "history_json", [], "array");
+  const sets = [...history.map((h) => h.properties), loadsStored<JsonObject>(node, "properties_json", {}, "object")];
+  const starts = ["", ...history.map((h) => h.until)];
+  const values = statedUntil(gone, sets, starts, handSets(history));
+  const [also, left] = [kept, current].map((rows) => statedUntil(rows, sets, starts));
+  const stands = (i: number, by: StatedUntil) =>
+    Object.keys(unstated(sets[i]!, i, values, by)).length === Object.keys(sets[i]!).length;
+  return sets.every((_, i) => stands(i, also!)) && stands(history.length, left!);
+}
+
+/**
+ * List the entities that lose nothing with an erased source, reading the evidence of a few other sources only for
+ * those that hold something it stated. Any other entity needs all its evidence read.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the erased source.
+ * @param erased (readonly Props[]): its evidence rows.
+ * @param hubs (ReadonlySet<string>): the ids of stored entities.
+ * @return (Promise<Set<string>>): the ids of those that stay as they are.
+ */
+async function unchangedHubs(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  erased: readonly Props[],
+  hubs: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const gone = statementsOf(erased.filter((row) => hubs.has(row.target_id as string)));
+  const nodes = await nodesById(runner, ns, L_ENTITY, [...gone.keys()].sort(comparePy));
+  const unsure = [...nodes.keys()].filter((eid) => !keepsAll(nodes.get(eid)!, gone.get(eid)!));
+  const pages = await independentReads<Props[][]>(
+    runner,
+    ...unsure.map((id) => () => runner.matchNodes(ns, L_EVIDENCE, { equals: { target_id: id }, limit: ERASE_SAMPLE })),
+  );
+  const sources = dedupList(pages.flat().map((row) => row.source_id as string)).filter((id) => id !== sourceId);
+  const rows: Props[] = [];
+  for (const batch of batches(unsure)) {
+    for (const of of batches(sources)) {
+      const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
+      rows.push(...(await scan(listing, BATCH)));
+    }
+  }
+  const versions = await evidenceVersions(runner, ns, rows);
+  const kept = statementsOf(rows);
+  const current = statementsOf(rows.filter((row) => !versions.get(row.source_version as string)?.replaced_by));
+  const changed = unsure.filter((e) => !keepsAll(nodes.get(e)!, gone.get(e)!, kept.get(e), current.get(e)));
+  return new Set([...hubs].filter((eid) => !changed.includes(eid)));
+}
+
+/**
  * Take the values only an erased source stated off the relation versions that tombstones keep.
  *
  * @param runner (Runner): the graph runner.
@@ -10892,6 +10986,9 @@ async function unstateFacts(
  * a preference or decision that stays is recorded, as HAND or in the sourced_from of its other evidence, since erasing
  * the source takes the proof away.
  *
+ * An entity with a whole source count (see lockHubs) has other sources, so all its evidence is read only when the
+ * source may be the only one that stated something it holds, or still counts once retired.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the source id.
@@ -10907,19 +11004,25 @@ export async function eraseSource(
   dryRun = false,
 ): Promise<SourceErased> {
   const nodeId = ids.sourceNodeId(sourceId);
+  if (!dryRun) await lockKeys(runner, ns, [nodeId]);
   if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
   const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const evidence = rows.map(idOf);
   const targets = dedupList(rows.map((row) => row.target_id as string));
-  const support = await evidenceRowsOf(runner, ns, targets);
+  const hubs = new Set((await lockHubs(runner, ns, targets, !dryRun))[0].counts.keys());
+  const support = await evidenceRowsOf(
+    runner,
+    ns,
+    targets.filter((target) => !hubs.has(target)),
+  );
   const others = [...support.values()]
     .flat()
     .filter((row) => (row.source_id ?? null) !== sourceId && row.source_version !== KEPT.source_version);
   const hand = await writtenByHand(runner, ns, targets, support);
   const backing = others.filter((row) => row.source_version !== EDITED.source_version);
-  const shared = new Set([...hand, ...backing.map((row) => row.target_id as string)]);
+  const shared = new Set([...hand, ...hubs, ...backing.map((row) => row.target_id as string)]);
   const kinds = new Map<string, string[]>([
     ["relation", []],
     ["preference", []],
@@ -10991,10 +11094,10 @@ export async function eraseSource(
   const heirs = successors(newest);
   const moved = new Map([...heirs].filter((heir): heir is [string, string] => heir[1] !== null));
   const repointed = newest.filter((e) => moved.has(idOf(e.props)));
-  await repointRetired(runner, ns, repointed, moved);
-  counts.restored_relations += await resettleRetired(runner, ns, kept, caps, known, stated);
+  await repointRetired(runner, ns, repointed, moved, true);
+  counts.restored_relations += await resettleRetired(runner, ns, kept, caps, known, stated, undefined, undefined, true);
   const withdrawn = newest.filter((e) => heirs.get(idOf(e.props)) === null);
-  const back = await freedBy(runner, ns, withdrawn, stated);
+  const back = await freedBy(runner, ns, withdrawn, stated, true);
   counts.restored_relations += await resettleEndpoints(
     runner,
     ns,
@@ -11021,12 +11124,19 @@ export async function eraseSource(
     }
     counts.warnings.push(...result.warnings);
   }
-  await unstate(runner, ns, sourceId, rows, others, new Set([...shared, ...held]), stored);
-  await unstateDeleted(runner, ns, sourceId);
-  await dropMerges(runner, ns, merges, new Set(evidence), shared);
-  await dropWitnesses(runner, ns, [...new Set([...shared, ...held])].sort(comparePy));
   const cited = rows.filter((row) => shared.has(row.target_id as string));
   const counted = await liveSources(runner, ns, cited);
+  const unchanged = await unchangedHubs(runner, ns, sourceId, rows, hubs);
+  const unread = [...hubs].filter((eid) => !unchanged.has(eid) || counted.has(eid)).sort(comparePy);
+  const late = [...(await evidenceRowsOf(runner, ns, unread)).values()].flat();
+  others.push(...late.filter((row) => (row.source_id ?? null) !== sourceId));
+  const changing = new Set([...shared, ...held].filter((target) => !unchanged.has(target)));
+  await unstate(runner, ns, sourceId, rows, others, changing, stored);
+  await unstateDeleted(runner, ns, sourceId);
+  await dropMerges(runner, ns, merges, new Set(evidence), shared);
+  const [whole] = await lockHubs(runner, ns, shared);
+  const uncounted = [...new Set([...shared, ...held])].filter((target) => !whole.counts.has(target));
+  await dropWitnesses(runner, ns, uncounted.sort(comparePy));
   const remaining = others.filter((row) => counted.has(row.target_id as string));
   const left = await liveSources(runner, ns, remaining);
   const sizes = [...counted.keys()].map((target) => [target, left.get(target)?.size ?? 0] as const);

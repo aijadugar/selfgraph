@@ -142,6 +142,57 @@ def test_a_write_through_a_second_client_of_the_graph_joins_the_running_one(api)
     assert len([r for r in sent if r["query"].startswith("MERGE (l:_SgLease")]) == 1
 
 
+def test_joined_write_stops_on_owner_exit_while_other_graphs_and_background_writes_proceed(api, monkeypatch):
+    sent, _, store = api(lambda: rows({"holder": "me"}))
+    second = HydraDBCloudStore("acme", api_key=KEY, uri=store.uri)
+    other = HydraDBCloudStore("other", api_key=KEY, uri=store.uri)
+
+    async def write():
+        joined, released = asyncio.Event(), asyncio.Event()
+
+        async def child():
+            async with second.transaction() as tx:
+                joined.set()
+                await released.wait()
+                await tx.run_cypher("CREATE (:Late)")
+
+        async def later():
+            await released.wait()
+            for client in (store, second):
+                async with client.transaction() as tx:
+                    await tx.run_cypher("CREATE (:Fresh)")
+
+        term = hydradb_cloud._WRITE_LEASE_MS
+        monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 0)
+        async with store.transaction():
+            monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", term)
+            async with other.transaction() as tx:
+                await tx.run_cypher("CREATE (:Allowed)")
+                with pytest.raises(TransientError) as expired:
+                    async with second.transaction() as bad:
+                        await bad.run_cypher("CREATE (:Expired)")
+                assert expired.value.code == "write_conflict"
+            child_task, bg_task = asyncio.create_task(child()), asyncio.create_task(later())
+            await asyncio.wait_for(joined.wait(), 5)
+        released.set()
+        with pytest.raises(TransientError) as closed:
+            await child_task
+        assert closed.value.code == "write_conflict"
+        await bg_task
+
+    try:
+        run(write())
+        assert [(r["database"], r["query"]) for r in sent if "_SgLease" not in r["query"]] == [
+            ("other", "CREATE (:Allowed)"),
+            ("acme", "CREATE (:Fresh)"),
+            ("acme", "CREATE (:Fresh)"),
+        ]
+        assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 4
+    finally:
+        run(second.close())
+        run(other.close())
+
+
 def test_a_snapshot_read_that_lost_its_lease_fails(api, monkeypatch):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
     taken = [True]
@@ -355,7 +406,10 @@ def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, c
             paused.set()
             await asyncio.to_thread(other.join, 5)
             failing.discard("Bearer key-a")
-            await a.upsert_node("default", "Chunk", "a-2", {"id": "a-2"})
+            with pytest.raises(TransientError) as lost:
+                await write(b, "a-2")
+            assert lost.value.code == "write_conflict"
+            await write(a, "a-2")
 
     try:
         with pytest.raises(TransientError) as raised:

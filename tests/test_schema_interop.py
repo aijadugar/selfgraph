@@ -725,29 +725,36 @@ def _ogs_deep(size):
     return _ogs(nodes={name: {"labels": {"identifier": name, "implied": names[:i]}} for i, name in enumerate(names)})
 
 
-def _ogs_map_seconds(document):
+def _ogs_map_seconds(document, runs=1):
+    """Measure the CPU time of an import; runs makes a small one outlast the 16 ms clock ticks of Windows.
+
+    @param document (dict): the OGS document.
+    @param runs (int): how many times to import it.
+    @return (float): the CPU seconds per import.
+    """
     from selfgraph._ogs import from_ogs
 
-    started = time.perf_counter()
-    from_ogs(document)
-    return time.perf_counter() - started
+    started = time.process_time()
+    for _ in range(runs):
+        from_ogs(document)
+    return (time.process_time() - started) / runs
 
 
 def test_ogs_import_join_grows_with_the_number_of_relationships():
     for one_type in (False, True):
-        small = min(_ogs_map_seconds(_ogs_timed(400, one_type)) for _ in range(3))
+        small = min(_ogs_map_seconds(_ogs_timed(400, one_type), runs=20) for _ in range(3))
         large = min(_ogs_map_seconds(_ogs_timed(4000, one_type)) for _ in range(3))
         assert large < small * 40
 
 
 def test_ogs_import_grows_with_the_types_at_an_end():
-    small = min(_ogs_map_seconds(_ogs_wide(400)) for _ in range(3))
+    small = min(_ogs_map_seconds(_ogs_wide(400), runs=20) for _ in range(3))
     large = min(_ogs_map_seconds(_ogs_wide(4000)) for _ in range(3))
-    assert large < small * 60
+    assert large < small * 40
 
 
 def test_ogs_import_grows_with_the_labels_of_a_deep_hierarchy():
-    small = min(_ogs_map_seconds(_ogs_deep(50)) for _ in range(3))
+    small = min(_ogs_map_seconds(_ogs_deep(50), runs=20) for _ in range(3))
     large = min(_ogs_map_seconds(_ogs_deep(200)) for _ in range(3))
     assert large < small * 90
 

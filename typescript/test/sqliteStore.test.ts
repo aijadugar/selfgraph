@@ -278,7 +278,13 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       if (label === "Evidence") seen.push(...found.map((row) => row.id as string));
       return found;
     });
-    const reads = new Map<string, [number, number]>();
+    const asked: string[] = [];
+    const sources = g.store.evidenceSources!.bind(g.store);
+    vi.spyOn(g.store, "evidenceSources").mockImplementation((ns, ids, unlisted) => {
+      asked.push(...ids);
+      return sources(ns, ids, unlisted);
+    });
+    const reads = new Map<string, number>();
     let written = 0;
     for (const mentions of [270, 400]) {
       for (; written < mentions; written++) {
@@ -298,14 +304,15 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
         ["retrieve", () => g.retrieve("Who works at Acme?")],
       ] as const) {
         seen.length = 0;
+        asked.length = 0;
         await call();
-        reads.set(`${name} ${mentions}`, [seen.length, new Set(seen).size]);
+        expect([seen.length, asked.length]).toEqual([new Set(seen).size, new Set(asked).size]);
+        reads.set(`${name} ${mentions}`, seen.length);
       }
+      expect(asked).toContain("company:acme");
     }
     expect(reads.get("search 400")).toEqual(reads.get("search 270"));
-    const [before, after] = [reads.get("retrieve 270")!, reads.get("retrieve 400")!];
-    expect(after[0] - before[0]).toBe(after[1] - before[1]);
-    expect(after[1]).toBeGreaterThan(before[1]);
+    expect(reads.get("retrieve 400")).toEqual(reads.get("retrieve 270"));
     await g.close();
   });
 
@@ -1069,6 +1076,30 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     expect((await listed).items).toEqual([]);
     await g.close();
     await other.end();
+  });
+
+  it("writes only the name rows that differ when an entity changes", async () => {
+    const at = "2024-01-01T00:00:00+00:00";
+    const ann = { id: "person:ann-lee", ns: "sq", type: "Person", name: "Ann Lee", created_at: at, updated_at: at };
+    const [store, fresh] = [new SQLiteStore(":memory:"), new SQLiteStore(":memory:")];
+    await Promise.all([store.initialize(), fresh.initialize()]);
+    const write = (to: SQLiteStore, props: object) =>
+      to.upsertNodes("sq", "Entity", [["person:ann-lee", { ...ann, ...props }]]);
+    const changes = async (props: object) =>
+      (await recorded(store, () => write(store, props)))
+        .map(([sql]) => sql)
+        .filter((sql) => /^(INSERT INTO|DELETE FROM) entity_/.test(sql) && !sql.includes("_dirty"));
+    const rows = (of: SQLiteStore) =>
+      ["entity_keys", "entity_terms_v5"].map((table) =>
+        (of as unknown as RawSqlite).db.prepare(`SELECT ns, key, id FROM ${table}`).all(),
+      );
+    await write(store, { aliases: ["Annie Lee", "Bo"] });
+    expect(await changes({ aliases: ["Annie Lee", "Bo"], source_count: 2 })).toEqual([]);
+    expect(await changes({ aliases: ["Annie Lee", "Nan"] })).toHaveLength(4);
+    await write(fresh, { aliases: ["Annie Lee", "Nan"] });
+    expect(rows(store)).toEqual(rows(fresh));
+    await store.close();
+    await fresh.close();
   });
 
   it("raises a retryable write_conflict once the wait for a writer runs out", async () => {

@@ -10078,9 +10078,10 @@ export async function sourceEdits(graph: SelfGraph): Promise<unknown[]> {
     const facts = { entities: [{ type: "Company", name }] };
     return graph.insert.text(`T${i} ${text}`, { source_id: `n${i}`, facts, replace_source: true, ...options });
   };
-  for (let i = 0; i < 18; i++) await save(i);
+  for (let i = 0; i < 19; i++) await save(i);
   const out: unknown[] = [];
   for (const work of [
+    () => graph.sources.erase("n18"),
     () => save(1, "edited."),
     () => save(1),
     () => save(2, "alone.", "Globex"),

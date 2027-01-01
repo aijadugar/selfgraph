@@ -610,8 +610,8 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     it.skipIf(!live.get(store))(`${store}: edits of a widely stated entity's sources count the same`, async () => {
       const fromTs = (await ts(store, uniqueNs("conf_se_ts"), sourceEdits)) as [number, unknown[]][];
       expect(fromTs).toEqual(py("source_edits", store, uniqueNs("conf_se_py")));
-      expect(fromTs.map(([count]) => count)).toEqual([18, 18, 17, 17, 16, 17, 17, 17, 18, 17, 16]);
-      expect(fromTs.map(([, marks]) => marks.length)).toEqual([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+      expect(fromTs.map(([count]) => count)).toEqual([18, 18, 18, 17, 17, 16, 17, 17, 17, 18, 17, 16]);
+      expect(fromTs.map(([, marks]) => marks.length)).toEqual(Array(12).fill(1));
     });
   }
 

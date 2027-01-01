@@ -125,6 +125,9 @@ def _encode(enc: Encoding, text: str) -> list[int]:
     return enc.encode(text if text.isascii() else text.translate(_AS_SPACE), disallowed_special=())
 
 
+_CONTINUATION = bytes(range(0x80, 0xC0))
+
+
 def _char_bounds(enc: Encoding, tokens: list[int], text: str) -> list[int]:
     """Map each token boundary to a character offset in text, moving a boundary inside a character to its start.
 
@@ -141,7 +144,7 @@ def _char_bounds(enc: Encoding, tokens: list[int], text: str) -> list[int]:
     bounds = [0]
     chars = 0
     for piece, after in zip(pieces, pieces[1:], strict=False):
-        chars += sum(1 for byte in piece if byte & 0xC0 != 0x80)
+        chars += len(piece.translate(None, _CONTINUATION))
         bounds.append(chars - 1 if after and after[0] & 0xC0 == 0x80 else chars)
     bounds.append(len(text))
     return bounds
