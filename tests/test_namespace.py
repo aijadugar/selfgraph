@@ -238,8 +238,13 @@ def test_a_second_close_waits_for_the_same_shutdown(monkeypatch):
         await asyncio.sleep(0.05)
         second = asyncio.create_task(g.close())
         await asyncio.sleep(0.05)
-        assert not first.done()
-        assert not second.done()
+        try:
+            assert not first.done()
+            assert not second.done()
+        except AssertionError:
+            gate.set()
+            await asyncio.gather(write, first, second, return_exceptions=True)
+            raise
         with pytest.raises(StoreError) as err:
             await g.entities.create("Bo", "Person")
         assert (err.value.code, str(err.value)) == ("graph_closed", CLOSED_MESSAGE)
