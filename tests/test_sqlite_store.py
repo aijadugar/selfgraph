@@ -137,6 +137,27 @@ def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path)
     run(g.close())
 
 
+def test_a_waiting_sqlite_writer_looks_for_a_free_file_often(tmp_path):
+    store = SQLiteStore(str(tmp_path / "graph.sqlite"), busy_timeout=1.5)
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    holder, tries, call = _lock(store, 1500), [], store._sqlite
+
+    def counted(fn, *args):
+        if args == ("BEGIN IMMEDIATE",):
+            tries.append(1)
+            if len(tries) == 40:
+                holder.rollback()
+        return call(fn, *args)
+
+    store._sqlite = counted
+    run(g.insert.facts(AB_FACTS))
+    assert len(tries) >= 40
+    assert store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1500
+    holder.close()
+    run(g.close())
+
+
 def test_sqlite_relation_inserts_batch_their_endpoint_probes(tmp_path):
     path = str(tmp_path / "graph.sqlite")
     g = SelfGraph(store=SQLiteStore(path), namespace="sq")
@@ -967,6 +988,12 @@ def test_many_entities_are_written_and_keyed_in_blocks(tmp_path):
     assert rows == {"entity_keys": 600, "entity_terms_v5": 600, "entity_terms_v5_dirty": 0}
     assert [m.entity.id for m in run(g.entities.find("Company 299", limit=1))] == ["company:company-299"]
     run(g.close())
+
+
+def test_a_new_file_has_small_pages_so_a_change_rewrites_little(tmp_path):
+    store = SQLiteStore(str(tmp_path / "new.sqlite"))
+    assert run(store._rows("PRAGMA page_size"))[0]["page_size"] == 4096
+    run(store.close())
 
 
 @pytest.mark.parametrize("page_size", [4096, 16384])

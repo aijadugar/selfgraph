@@ -171,7 +171,7 @@ const BATCH = 500;
 const LOAD_BATCH = 125;
 const ROWS = 200;
 const BUSY_MS = 5000;
-const MAX_BACKOFF_MS = 100;
+const MAX_PAUSE_MS = 20;
 const NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls";
 const KUZU_INSTEAD = `use new KuzuStore(path), or ${STORE_KUZU_HINT}`;
 const NO_SQLITE = `SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it, or ${KUZU_INSTEAD}`;
@@ -344,7 +344,7 @@ function whileLocked<T>(call: () => T, timeoutMs: number = BUSY_MS): T {
     } catch (exc) {
       if (!errorMessage(exc).includes("database is locked") || Date.now() >= deadline) throw exc;
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 19);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * (MAX_PAUSE_MS - 1));
   }
 }
 
@@ -402,7 +402,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
       this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);
       if (this.path !== ":memory:" && !readOnly) {
-        this.db.exec("PRAGMA page_size = 16384");
+        this.db.exec("PRAGMA page_size = 4096");
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
         this.checkpointEvery(32);
@@ -469,20 +469,20 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Run one SQLite call, retrying a locked database with backoff off the event loop until the busy timeout runs out.
+   * Run one SQLite call, retrying a locked database after a short random pause off the event loop until the busy timeout runs out. A writer that saves many texts frees the file only for a few milliseconds between two, which a longer pause misses.
    *
    * @param call (() => T): the call.
    * @return (Promise<T>): its result, or a write_conflict TransientError once the wait runs out.
    */
   private async retry<T>(call: () => T): Promise<T> {
     const deadline = Date.now() + this.busyMs;
-    for (let wait = 1; ; wait = Math.min(wait * 2, MAX_BACKOFF_MS)) {
+    for (;;) {
       try {
         return this.sqlite(call);
       } catch (exc) {
         const left = deadline - Date.now();
         if (!(exc instanceof TransientError) || left <= 0) throw exc;
-        await sleep(Math.min(wait, left));
+        await sleep(Math.min(1 + Math.random() * (MAX_PAUSE_MS - 1), left));
       }
       this.requireOpen();
     }

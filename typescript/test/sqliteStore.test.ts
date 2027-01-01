@@ -1096,6 +1096,26 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await store.close();
   });
 
+  it("looks for a free file often while another writer holds it", async () => {
+    const path = join(dir, "often.sqlite");
+    const store = new SQLiteStore(path, { busyTimeout: 1.5 });
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const db = (store as unknown as { db: { exec(sql: string): void } }).db;
+    const exec = db.exec.bind(db);
+    let tries = 0;
+    vi.spyOn(db, "exec").mockImplementation((sql) => {
+      if (sql === "BEGIN IMMEDIATE" && ++tries === 40) holder.exec("ROLLBACK");
+      exec(sql);
+    });
+    await g.entities.create("Bob", "Person");
+    expect(tries).toBeGreaterThanOrEqual(40);
+    holder.close();
+    await g.close();
+  });
+
   it("names the file in a write_conflict without repeating the wait", async () => {
     const path = join(dir, "conflict.sqlite");
     const store = new SQLiteStore(path);

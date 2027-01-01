@@ -25,6 +25,13 @@ it.skipIf(!sqlite)("writes and keys many entities in blocks", async () => {
   expect((await g.entities.find("Company 299", { limit: 1 })).map((m) => m.entity.id)).toEqual(["company:company-299"]);
 });
 
+it.skipIf(!sqlite)("gives a new file small pages, so a change rewrites little", async () => {
+  const store = new SQLiteStore(freshFile());
+  const internal = store as unknown as { execute(sql: string): Record<string, number>[] };
+  expect(internal.execute("PRAGMA page_size")[0]!.page_size).toBe(4096);
+  await store.close();
+});
+
 it.skipIf(!sqlite).each([4096, 16384])("copies the log at the same size with %i byte pages", async (pageSize) => {
   const path = freshFile();
   const older = new sqlite!.DatabaseSync(path);

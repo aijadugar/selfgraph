@@ -355,7 +355,7 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
     conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
-        conn.execute("PRAGMA page_size = 16384")
+        conn.execute("PRAGMA page_size = 4096")
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
         conn.execute("PRAGMA synchronous = NORMAL")
         _checkpoint_every(conn.execute, 32)
@@ -542,12 +542,20 @@ class SQLiteStore(AutoCommitStore):
     def _begin(self) -> bool:
         """Open a SQLite transaction unless one is already open, which the caller then joins.
 
+        A writer that saves many texts frees the file only for a few milliseconds between two, which SQLite's own wait
+        misses, since it looks every 100 ms. So this looks more often.
+
         @return (bool): True when this call opened it.
         """
         self._require_open()
         if self._conn.in_transaction:
             return False
-        self._sqlite(self._conn.execute, "BEGIN IMMEDIATE")
+        wait = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self._conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            _while_locked(partial(self._sqlite, self._conn.execute, "BEGIN IMMEDIATE"), wait)
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout = {wait}")
         return True
 
     def _end(self, commit: bool) -> None:
