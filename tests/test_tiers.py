@@ -1013,9 +1013,15 @@ def test_from_tables_maps_only_integer_sql_types_to_integer():
         "_int8",
         "ARRAY",
         "tstzrange",
+        "map<string,int>",
+        "MAP(VARCHAR, DOUBLE)",
+        "struct<id: bigint, ok: boolean>",
+        "ROW(created_at timestamp)",
+        "Tuple(String, Int64)",
+        "List (Int64)",
     ]
     schema = Schema.from_tables([{"name": "t", "columns": [{"name": f"c{i}", "type": t} for i, t in enumerate(types)]}])
-    assert [p.type for p in schema.entities[0].properties] == ["integer"] * 3 + ["string"] * 7
+    assert [p.type for p in schema.entities[0].properties] == ["integer"] * 3 + ["string"] * 13
 
 
 def test_cli_mcp_and_settings_carry_the_level(capsys):

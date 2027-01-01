@@ -36,6 +36,7 @@ from ._serde import (
     _stored_json,
     decode_entity,
     decode_evidence,
+    encode_evidence_props,
     from_iso,
     json_iso,
     now,
@@ -2165,7 +2166,7 @@ def _rewrite_key(rw: MergeRewrite) -> tuple[Any, ...]:
 
 
 def _fold_rewrites(prev: list[MergeRewrite], fresh: list[MergeRewrite]) -> list[MergeRewrite]:
-    """Add the rewrites a repeat of a merge brings, and the evidence it gives each dropped one already recorded.
+    """Add the rewrites a repeat of a merge brings, and the evidence it gives a relation or decision already recorded.
 
     @param prev (list[MergeRewrite]): the rewrites recorded so far.
     @param fresh (list[MergeRewrite]): the repeat's rewrites.
@@ -2177,7 +2178,7 @@ def _fold_rewrites(prev: list[MergeRewrite], fresh: list[MergeRewrite]) -> list[
         i = where.get(_rewrite_key(rw))
         if i is None:
             out.append(rw)
-        elif rw.dropped:
+        elif rw.dropped or rw.kind == "decision":
             pairs = [*_evidence_with_via(out[i]), *_evidence_with_via(rw)]
             kept = {_dumps(_dump(ev)): (ev, via) for ev, via in pairs}
             vias = [via for _, via in kept.values()]
@@ -2236,6 +2237,41 @@ def _without_hand(rec: MergeRecord) -> MergeRecord:
             rw = rw.model_copy(update={"evidence": [ev for ev, _ in kept], "evidence_via": vias})
         rewrites.append(rw)
     return rec.model_copy(update={"rewrites": rewrites})
+
+
+def note_decision_evidence(resolution: Resolution, stated: Collection[str], evidence: Sequence[Evidence]) -> None:
+    """Keep who stated each decision a merge moves onto another id, so unmerge gives the restored decision its evidence.
+
+    @param resolution (Resolution): the planned merges, whose rewrites receive the evidence.
+    @param stated (Collection[str]): the ids of the decisions the insert wrote.
+    @param evidence (Sequence[Evidence]): the evidence they were stated with.
+    @return (None): nothing.
+    """
+    for rw in (rw for merge in resolution.merges for rw in merge.rewrites if rw.kind == "decision"):
+        if rw.id in stated and _rewrite_key(rw)[2] != rw.id:
+            rw.evidence = list(evidence)
+
+
+async def _copy_decision_evidence(runner: GraphPrimitives, ns: str, rw: MergeRewrite, tid: str, at: datetime) -> None:
+    """Give a decision an unmerge restores beside the survivor's the evidence that stated it and is still stored.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param rw (MergeRewrite): the decision's rewrite.
+    @param tid (str): the id of the decision restored from it, not stored yet.
+    @param at (datetime): the unmerge's timestamp, for the record of a hand write that had none.
+    @return (None): nothing.
+    """
+    stored = {row["id"]: row for row in await _evidence_rows(runner, ns, rw.id)}
+    said = [encode_evidence_props(ns=ns, id="", target_id=rw.id, evidence=ev) for ev in rw.evidence]
+    found = [row for one in said if (row := stored.get(evidence_at(one, rw.id)[0])) is not None]
+    if all(_ops.is_hand(row) for row in found):
+        return
+    found += [{**one, "created_at": to_iso(at)} for one in said if one["source_version"] == _ops.HAND.source_version]
+    fresh: dict[str, dict[str, Any]] = {}
+    for row in found:
+        fresh.setdefault(*evidence_at(row, tid))
+    await runner.upsert_nodes(ns, L_EVIDENCE, await _ops.join_said(runner, ns, list(fresh.items())))
 
 
 async def save_merges(
@@ -2503,6 +2539,12 @@ async def merge_entities(
         rw.evidence_via = vias if any(v != [_ops.DIRECT] for v in vias) else []
     merge.rewrites.extend(rw for rw, _ in [*retired, *stances_retired])
     begun = _ops.begin_move(found[absorbed_id], "merge_to", survivor_id)
+    saved = await runner.get_node(ns, L_MERGE, _ids.entity_merge_id(survivor_id, absorbed_id)) or {}
+    bare = [] if saved.get("move_id") == begun["move_id"] else [_ops.HAND]
+    backing = await _ops._evidence_of(runner, ns, [d.id for d in traces])
+    for rw in (rw for rw in merge.rewrites if rw.kind == "decision"):
+        if (did := _rewrite_key(rw)[2]) != rw.id:
+            rw.evidence = [decode_evidence(row) for row in backing.get(did, [])] or bare
     await runner.upsert_nodes(ns, L_ENTITY, [(absorbed_id, begun)])
     records = await save_merges(
         runner,
@@ -4396,6 +4438,8 @@ async def unmerge(
         tid = back.id or _ids.decision_id(back.actor_entity, back.title)
         replaced = not rw.existed and (rw.kind, rw.id) not in handed
         existed = not (replaced and current is not None and tid == rw.id) and await runner.node_exists(ns, L_TRACE, tid)
+        if not existed and not replaced:
+            await _copy_decision_evidence(runner, ns, rw, tid, at)
         trace = await _ops.upsert_trace(
             runner,
             ns,

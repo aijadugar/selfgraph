@@ -47,6 +47,32 @@ def test_id_helpers_address_inserted_facts_with_noncanonical_references(kind):
     assert run(getters[kind]()) is not None
 
 
+@pytest.mark.parametrize("delete_after_scan", [False, True])
+def test_retrieve_reuses_scanned_decisions(monkeypatch, delete_after_scan):
+    g = fresh_graph()
+    keep = run(g.decisions.create("Approve invoice"))
+    other = run(g.decisions.create("Reject invoice"))
+    monkeypatch.setattr(g.store, "iter_nodes", None, raising=False)
+    match = g.store.match_nodes
+    decision_read_sizes = []
+
+    async def counted(ns, label, **options):
+        rows = await match(ns, label, **options)
+        if label == L_TRACE and rows:
+            decision_read_sizes.append(len(rows))
+            if delete_after_scan and len(decision_read_sizes) == 1:
+                await g.decisions.delete(other.id)
+        return rows
+
+    monkeypatch.setattr(g.store, "match_nodes", counted)
+    result = run(g.retrieve("invoice"))
+    assert decision_read_sizes == [2]
+    ids = {d.id for d in result.subgraph.decisions}
+    assert keep.id in ids
+    if not delete_after_scan:
+        assert other.id in ids
+
+
 def test_create_decision_with_steps():
     g = new_graph()
     r1, r2 = seed(g)

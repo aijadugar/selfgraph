@@ -217,6 +217,16 @@ export function claim(options: string[], taken: Set<string>): string {
 }
 
 /**
+ * Indent the lines after the first, so the whole text stays inside its list item.
+ *
+ * @param text (string): the text.
+ * @return (string): the text with two spaces before each later line that is not blank.
+ */
+function indented(text: string): string {
+  return text.replace(/(?:\r\n|[\r\n])(?=([^\r\n]?))/g, (_, next: string) => (next ? "\n  " : "\n"));
+}
+
+/**
  * Format properties as one JSON object, or nothing when there are none.
  *
  * @param properties (JsonObject): the properties.
@@ -303,7 +313,7 @@ export function obsidianVault(
     ] as const) {
       if (text) facts.push([label, text]);
     }
-    if (facts.length) lines.push("", ...facts.map(([label, text]) => `- ${label}: ${text}`));
+    if (facts.length) lines.push("", ...facts.map(([label, text]) => `- ${label}: ${indented(text)}`));
     if (d.steps.length) {
       const ordered = [...d.steps].sort((a, b) => a.order - b.order);
       const steps = ordered.map(

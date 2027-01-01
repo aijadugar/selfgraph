@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { SelfGraph, SQLiteStore } from "../src/index.js";
@@ -28,6 +29,22 @@ const text = (i: number): string => {
 /** Open a graph on a file. @param path (string): the file. @return (SelfGraph): the graph. */
 const open = (path: string): SelfGraph =>
   new SelfGraph(new SQLiteStore(path), { namespace: "turns", extraction: "off" });
+
+/** Open a file without a graph. @param path (string): the file. @return (DatabaseSync): the connection. */
+const database = (path: string): DatabaseSync =>
+  new (process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite")).DatabaseSync(path);
+
+/** Make an empty graph file whose word index has a fixed salt. @param name (string): the file's name. @return (Promise<string>): its path. */
+const salted = async (name: string): Promise<string> => {
+  const path = join(DIR, `${name}-${Date.now()}.sqlite`);
+  const g = open(path);
+  await g.initialize();
+  await g.close();
+  const db = database(path);
+  db.prepare("UPDATE passage_salt_v3 SET salt = ?").run(new Uint8Array(16).fill(7));
+  db.close();
+  return path;
+};
 
 /**
  * Start a Python process that keeps a graph open on a file and takes one step per line.
@@ -57,17 +74,7 @@ describe.skipIf(!PY || !live.get("sqlite"))("the word index of a file both SDKs 
   afterAll(() => rmSync(DIR, { recursive: true, force: true }));
 
   it("is the same whichever SDK builds it", async () => {
-    const stamp = Date.now();
-    const [tsPath, pyPath] = [join(DIR, `ts-${stamp}.sqlite`), join(DIR, `py-${stamp}.sqlite`)];
-    const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
-    for (const path of [tsPath, pyPath]) {
-      const g = open(path);
-      await g.initialize();
-      await g.close();
-      const db = new DatabaseSync(path);
-      db.prepare("UPDATE passage_salt_v2 SET salt = ?").run(new Uint8Array(16).fill(7));
-      db.close();
-    }
+    const [tsPath, pyPath] = [await salted("ts"), await salted("py")];
     const g = open(tsPath);
     const other = python(pyPath);
     for (let i = 0; i < 12; i++) {
@@ -78,6 +85,24 @@ describe.skipIf(!PY || !live.get("sqlite"))("the word index of a file both SDKs 
     await g.close();
     const index = sqliteIndex(tsPath) as unknown[][];
     expect(index.map((rows) => rows.length > 5)).toEqual([true, true, true]);
+    expect(index).toEqual(sqliteIndex(pyPath));
+  }, 60_000);
+
+  it("is the same after a load no question has read yet", async () => {
+    const [tsPath, pyPath] = [await salted("ts-load"), await salted("py-load")];
+    const g = open(tsPath);
+    const other = python(pyPath);
+    for (let i = 0; i < 140; i++) {
+      const turn: Turn = ["write", `s${i}`, text(i), []];
+      expect(await sqliteTurn(g, turn)).toEqual(await other.turn(turn));
+      const waiting = await sqliteTurn(g, ["waits", "", tsPath, []]);
+      expect(waiting.length).toBeLessThan(125);
+      expect(waiting).toEqual(await other.turn(["waits", "", pyPath, []]));
+    }
+    await other.close();
+    await g.close();
+    const index = sqliteIndex(tsPath) as unknown[][];
+    expect(index.map((rows) => rows.length >= 125)).toEqual([true, true, true]);
     expect(index).toEqual(sqliteIndex(pyPath));
   }, 60_000);
 

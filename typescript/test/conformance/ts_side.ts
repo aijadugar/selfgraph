@@ -3515,7 +3515,12 @@ export function sqliteRows(path: string): Record<string, unknown[]> {
 }
 
 /** One step of a file two SDKs take turns on: what to do, the source, its text, and the queries to answer after it. */
-export type Turn = [op: "write" | "retire" | "erase" | "read", source: string, text: string, queries: string[]];
+export type Turn = [
+  op: "write" | "retire" | "erase" | "read" | "waits",
+  source: string,
+  text: string,
+  queries: string[],
+];
 
 /**
  * Apply one step to a graph as the Python side's sqlite_turns does, then answer.
@@ -3525,6 +3530,7 @@ export type Turn = [op: "write" | "retire" | "erase" | "read", source: string, t
  * @return (Promise<unknown[]>): the hits and contexts of each query.
  */
 export async function sqliteTurn(g: SelfGraph, [op, source, text, queries]: Turn): Promise<unknown[]> {
+  if (op === "waits") return sqliteWaiting(text);
   if (op === "write") await g.insert.text(text, { source_id: source, replace_source: true });
   else if (op !== "read") await g.sources[op](source);
   const out: unknown[] = [];
@@ -3537,6 +3543,20 @@ export async function sqliteTurn(g: SelfGraph, [op, source, text, queries]: Turn
 }
 
 /**
+ * Read the chunks of a SQLite file that its word index does not hold yet.
+ *
+ * @param path (string): the database file.
+ * @return (unknown[]): each chunk's namespace and id.
+ */
+function sqliteWaiting(path: string): unknown[] {
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const db = new sqlite.DatabaseSync(path);
+  const rows = db.prepare("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id").all();
+  db.close();
+  return rows.map((r) => [r.ns, r.id]);
+}
+
+/**
  * Dump the word index of a SQLite file, each chunk by its id.
  *
  * @param path (string): the database file.
@@ -3546,9 +3566,9 @@ export function sqliteIndex(path: string): unknown[] {
   const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const db = new sqlite.DatabaseSync(path);
   const out = [
-    "SELECT c.*, o.words, o.stems FROM passage_chunks_v2 c JOIN passage_orders_v2 o ON o.chunk = c.no ORDER BY c.no",
-    "SELECT * FROM passage_words_v2 ORDER BY word, chunk",
-    "SELECT * FROM passage_vocabulary_v2 ORDER BY no",
+    "SELECT c.*, o.words, o.stems FROM passage_chunks_v3 c JOIN passage_orders_v3 o ON o.chunk = c.no ORDER BY c.no",
+    "SELECT * FROM passage_words_v3 ORDER BY part, word, chunk",
+    "SELECT * FROM passage_vocabulary_v3 ORDER BY no",
   ].map((sql) => db.prepare(sql).all());
   db.close();
   return out;
@@ -4354,6 +4374,32 @@ async function unmergedByHand(graph: SelfGraph): Promise<unknown> {
     out.push((await g.relations.list()).items.map((r) => [r.from_entity, r.to_entity]));
   }
   return out;
+}
+
+/**
+ * Unmerge two people who both have a decision, and compare the evidence each decision then has.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown[]>): the evidence the merge keeps, and each decision's evidence ids and sources after the unmerge.
+ */
+async function unmergedDecisions(graph: SelfGraph): Promise<unknown[]> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unmerged_decisions` });
+  for (const name of ["Ann", "Anne"]) await g.entities.create(name, "Person");
+  const state = async (source_id: string, name: string): Promise<void> => {
+    const pick = { title: "Pick", actor_entity: `person:${name.toLowerCase()}`, rationale: source_id };
+    await g.insert.facts({ entities: [{ type: "Person", name }], decisions: [pick] }, { source_id });
+  };
+  await state("a", "Ann");
+  await state("b", "Anne");
+  const [merge] = (await g.entities.merge("person:ann", "person:anne")).merges;
+  await state("c", "Anne");
+  const [kept] = (await g.entities.merges("person:ann")).items;
+  await g.entities.unmerge(merge!.id);
+  const found = (await g.store.matchNodes(g.namespace, "Evidence"))
+    .filter((row) => (row.target_id as string).startsWith("decision:"))
+    .map((row) => [row.target_id, row.id, row.source_id] as string[])
+    .sort((x, y) => comparePy(x.join(" "), y.join(" ")));
+  return [kept!.rewrites.map((rw) => rw.evidence.map((ev) => ev.source_id)), found];
 }
 
 /**
@@ -6371,6 +6417,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.sources_check_quotes = await sourcesCheckQuotes(graph);
   out.sources_erase = await sourcesErase(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);
+  out.unmerged_decisions = await unmergedDecisions(graph);
   out.merge_counts = await mergeCounts(graph);
   out.merge_live_sources = await mergeLiveSources(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
@@ -8199,6 +8246,13 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
   const seeded = await g.retrieve("charge card", { rerank: "lexical", explain: true });
   out.explained_seeds = seeded.seeds.map((s) => [s.id, s.parts ?? null]);
   out.rerank_scores = seeded.context_records.map((r) => [r.id, r.score, r.start_offset, r.metadata]);
+  for (const id of ["place:b", "place:a"]) await g.entities.create("North depot", "Place", { id });
+  await g.relations.create("place:b", "KNOWS", "person:ann");
+  await g.maintenance.decay({ dry_run: false });
+  for (const k of [1, 2]) {
+    const result = await g.search("North depot", { k, kinds: ["entity"], seeds: "bm25", rerank: "off" });
+    out[`entity_tie_${k}`] = result.hits.map((h) => [h.id, h.score]);
+  }
   const acc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_acc` });
   const corpus = [
     "kappa beta epsilon beta theta theta theta.",
@@ -10012,6 +10066,40 @@ export const SUPERSEDE_SCHEMA: Schema = {
     { type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"], max_count: 1 } },
   ],
 };
+
+/**
+ * Edit and retire sources of an entity 18 sources state, and read its count and witness after each write.
+ *
+ * @param graph (SelfGraph): an open graph.
+ * @return (Promise<unknown[]>): the stored count, and the count and evidence of each witness, after each write.
+ */
+export async function sourceEdits(graph: SelfGraph): Promise<unknown[]> {
+  const save = (i: number, text = "about Acme.", name = "Acme", options: object = {}) => {
+    const facts = { entities: [{ type: "Company", name }] };
+    return graph.insert.text(`T${i} ${text}`, { source_id: `n${i}`, facts, replace_source: true, ...options });
+  };
+  for (let i = 0; i < 18; i++) await save(i);
+  const out: unknown[] = [];
+  for (const work of [
+    () => save(1, "edited."),
+    () => save(1),
+    () => save(2, "alone.", "Globex"),
+    () => save(2, "long ago.", "Acme", { event_time: "2001-01-01" }),
+    () => graph.sources.retire("n5"),
+    () => save(5),
+    () => save(8, "long ago.", "Acme", { replace_source: false, event_time: "2001-01-01" }),
+    () => save(8, "older.", "Globex", { event_time: "2001-01-01" }),
+    () => save(2, "alone."),
+    () => graph.sources.retire("n6"),
+    () => graph.sources.retire("n7"),
+  ]) {
+    await work();
+    const hub = await graph.entities.get("company:acme");
+    const marks = await graph.store.matchNodes(graph.namespace, "SourceCountWitness");
+    out.push([hub!.source_count, marks.map((m) => [m.target_id, m.count, m.evidence])]);
+  }
+  return out;
+}
 
 /**
  * Unmerge a merge with no source while another merge with a source shares the survivor's relation.

@@ -883,6 +883,14 @@ function suite(spec: StoreSpec): void {
     ).toEqual(["Ship now", "Use SQLite"]);
   });
 
+  it("keeps a multi-line summary in its list item in an Obsidian vault", async () => {
+    const g = open();
+    await g.decisions.create("Move", { summary: "Faster\n\n# Risks\n- cost", rationale: "First\r\nSecond" });
+    expect((await g.exportObsidian())["decisions/Move.md"]).toMatch(
+      /# Move\n\n- Summary: Faster\n\n {2}# Risks\n {2}- cost\n- Rationale: First\n {2}Second\n$/,
+    );
+  });
+
   it("renders an Obsidian vault", async () => {
     const g = open();
     await g.insert.facts({

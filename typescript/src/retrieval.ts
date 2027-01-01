@@ -1067,18 +1067,22 @@ function seedScores(
   return scored;
 }
 
+type SeedTies = "relevance" | "id";
+
 /**
- * Keep the best k seeds: higher score, then higher stored relevance, then lower id.
+ * Keep the best k seeds by score, breaking ties by id after any stored relevance preference.
  *
  * @param scored (Array<[Entity, number]>): entities with their seed scores.
  * @param k (number): the maximum number of seeds.
  * @param favored (((e: Entity) => boolean) | null): keep the entities it accepts before the others, or null.
+ * @param ties (SeedTies): whether to prefer higher relevance before comparing ids.
  * @return (Array<[Entity, number]>): the best k, best first.
  */
 function bestSeeds(
   scored: Array<[Entity, number]>,
   k: number,
   favored: ((e: Entity) => boolean) | null = null,
+  ties: SeedTies = "relevance",
 ): Array<[Entity, number]> {
   const last = favored === null ? null : new Map(scored.map(([e]) => [e.id, favored(e) ? 0 : 1]));
   const lastOf = ([e]: [Entity, number]): number => last?.get(e.id) ?? 0;
@@ -1086,7 +1090,7 @@ function bestSeeds(
     (a, b) =>
       lastOf(a) - lastOf(b) ||
       b[1] - a[1] ||
-      (b[0].relevance ?? 0) - (a[0].relevance ?? 0) ||
+      (ties === "relevance" && (b[0].relevance ?? 0) - (a[0].relevance ?? 0)) ||
       comparePy(a[0].id, b[0].id),
   );
   return scored.slice(0, k);
@@ -1136,6 +1140,7 @@ export function selectSeeds(entities: Entity[], queryTokens: Set<string>, k: num
  * @param index (Map | null): the graph's seed index cache by namespace, or null to stream every page.
  * @param accented (Set<string>): the query's accented runs as written, also sent to seedCandidates.
  * @param favored (((e: Entity) => boolean) | null): keep the entities it accepts before the others, or null.
+ * @param ties (SeedTies): how to break ties before applying k.
  * @return (Array<[Entity, number]>): seed entities with their scores, best first.
  */
 async function scanSeeds(
@@ -1150,6 +1155,7 @@ async function scanSeeds(
   index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
   accented: Set<string> = new Set(),
   favored: ((e: Entity) => boolean) | null = null,
+  ties: SeedTies = "relevance",
 ): Promise<Array<[Entity, number]>> {
   let entries = index === null ? null : await seedIndex(store, ns, index);
   if (entries !== null && (asOf === null || entries[0]?.[5] !== null)) {
@@ -1157,8 +1163,8 @@ async function scanSeeds(
       entries = await indexAt(store, ns, entries, asOf, valid, keep, queryTokens, exact);
       keep = null;
     }
-    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), asOf, k, favored);
-    return bestSeeds(found, k).map(([e, s]) => [
+    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), asOf, k, favored, ties);
+    return bestSeeds(found, k, null, ties).map(([e, s]) => [
       Object.fromEntries(
         Object.entries(e).map(([key, v]) => [key, v instanceof Date ? v : structuredClone(v)]),
       ) as Entity,
@@ -1195,10 +1201,10 @@ async function scanSeeds(
   }
   let best: Array<[Entity, number]> = [];
   for await (const [page, docs] of scored()) {
-    const found = await live(store, ns, seedScores(page, queryTokens, exact, stats!, docs), asOf, k, favored);
-    best = bestSeeds([...best, ...found], k, favored);
+    const found = await live(store, ns, seedScores(page, queryTokens, exact, stats!, docs), asOf, k, favored, ties);
+    best = bestSeeds([...best, ...found], k, favored, ties);
   }
-  return bestSeeds(best, k);
+  return bestSeeds(best, k, null, ties);
 }
 
 /**
@@ -1389,6 +1395,7 @@ function scanEntries(
  * @param asOf (AsOf | null): the time of the read, or null for now.
  * @param k (number): the maximum number of entities to keep.
  * @param favored (((e: Entity) => boolean) | null): keep the entities it accepts before the others, or null.
+ * @param ties (SeedTies): how to break ties before applying k.
  * @return (Array<[Entity, number]>): up to k pairs whose entity is not retired, best first.
  */
 export async function live(
@@ -1398,8 +1405,9 @@ export async function live(
   asOf: ops.AsOf | null,
   k: number,
   favored: ((e: Entity) => boolean) | null = null,
+  ties: SeedTies = "relevance",
 ): Promise<Array<[Entity, number]>> {
-  const ranked = bestSeeds(scored, scored.length, favored);
+  const ranked = bestSeeds(scored, scored.length, favored, ties);
   if (asOf !== null) return ranked.slice(0, k);
   return ops.liveRanked(store, ns, ranked, k, ([e]) => e.id);
 }
@@ -1514,6 +1522,7 @@ async function embed(embedder: Embedder, texts: string[]): Promise<number[][]> {
  * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
+ * @param ties (SeedTies): how to break ties before applying k.
  * @return (Array<[Entity, number]>): the entities with a positive similarity, with it.
  */
 async function embeddingSeeds(
@@ -1524,6 +1533,7 @@ async function embeddingSeeds(
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
   keep: ((e: Entity) => boolean) | null = null,
+  ties: SeedTies = "relevance",
 ): Promise<Array<[Entity, number]>> {
   const ns = graph.namespace;
   const { embeddings: cache } = graph.tiers;
@@ -1563,7 +1573,7 @@ async function embeddingSeeds(
     }
     await ops.storeEmbeddings(store, ns, new Map([...fresh].map(([eid, vector]) => [eid, [keys.get(eid)!, vector]])));
     for (const [eid, key] of missing) cache.put(ns, eid, key, found.get(eid)!, fresh.has(eid));
-    best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k))], k);
+    best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k, null, ties))], k, null, ties);
   }
   return best;
 }
@@ -1573,9 +1583,14 @@ async function embeddingSeeds(
  *
  * @param rankings (ReadonlyArray<ReadonlyArray<[Entity, number]>>): the rankings, each best first.
  * @param k (number): the maximum number of seeds to keep.
+ * @param ties (SeedTies): how to break ties before applying k.
  * @return (Array<[Entity, number]>): the fused seeds with their fused scores, best first.
  */
-function fuse(rankings: ReadonlyArray<ReadonlyArray<[Entity, number]>>, k: number): Array<[Entity, number]> {
+function fuse(
+  rankings: ReadonlyArray<ReadonlyArray<[Entity, number]>>,
+  k: number,
+  ties: SeedTies,
+): Array<[Entity, number]> {
   const entities = new Map<string, Entity>();
   const scores = new Map<string, number>();
   for (const ranking of rankings) {
@@ -1587,6 +1602,8 @@ function fuse(rankings: ReadonlyArray<ReadonlyArray<[Entity, number]>>, k: numbe
   return bestSeeds(
     [...scores].map(([eid, score]) => [entities.get(eid)!, score] as [Entity, number]),
     k,
+    null,
+    ties,
   );
 }
 
@@ -1602,7 +1619,7 @@ function fuse(rankings: ReadonlyArray<ReadonlyArray<[Entity, number]>>, k: numbe
  * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
- * @param code (boolean): also split the query's camelCase words, as search does.
+ * @param forSearch (boolean): split camelCase words and break score ties by id for search.
  * @param ranked (Map<string, Map<string, number>> | null): filled with the lexical score of each entity the BM25 ranking kept, under "words", and its embedder similarity, under "embedding", for seedParts.
  * @param lead (boolean): leave out the entities the lexical ranking matched only on a number standing alone in a property when it matched another on a word, as retrieve does.
  * @return ([Array<[Entity, number]>, string, Set<string>]): the entities with their scores, best first, the tier that ran, and the query tokens they were matched on.
@@ -1617,11 +1634,12 @@ async function seed(
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
   keep: ((e: Entity) => boolean) | null = null,
-  code = false,
+  forSearch = false,
   ranked: Map<string, Map<string, number>> | null = null,
   lead = false,
 ): Promise<[Array<[Entity, number]>, string, Set<string>]> {
-  let found = searchTokens(code ? codeWords(query) : query);
+  const ties = forSearch ? "id" : "relevance";
+  let found = searchTokens(forSearch ? codeWords(query) : query);
   const exact = shortTokens(query);
   let tier = "bm25";
   if (seeds !== "bm25" && graph.schema !== null) {
@@ -1629,7 +1647,7 @@ async function seed(
     tier = "synonyms";
   }
   const scan = (favored: ((e: Entity) => boolean) | null): Promise<Array<[Entity, number]>> =>
-    scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex, accentedRuns(query), favored);
+    scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex, accentedRuns(query), favored, ties);
   let scored = found.size || exact.size ? await scan(null) : [];
   if (lead && [...found].some((t) => LONE_NUMBER.test(t))) {
     const worded = (e: Entity): boolean => holdsWord(e, found, exact);
@@ -1639,9 +1657,9 @@ async function seed(
   }
   ranked?.set("words", new Map(scored.map(([e, score]) => [e.id, score])));
   if (seeds === "embeddings" && graph.tiers.embedder !== null) {
-    const embedded = await embeddingSeeds(graph, store, query, k, asOf, valid, keep);
+    const embedded = await embeddingSeeds(graph, store, query, k, asOf, valid, keep, ties);
     ranked?.set("embedding", new Map(embedded.map(([e, score]) => [e.id, score])));
-    scored = fuse([scored, embedded], k);
+    scored = fuse([scored, embedded], k, ties);
     tier = "embeddings";
   }
   return [scored, tier, found];
@@ -2587,9 +2605,9 @@ function tracesAt(traces: DecisionTrace[], asOf: ops.AsOf | null): DecisionTrace
  * @return (DecisionTrace[]): the decisions, by id.
  */
 async function decisionsAt(store: GraphPrimitives, ns: string, asOf: ops.AsOf | null): Promise<DecisionTrace[]> {
-  const ids: string[] = [];
-  for await (const rows of ops.scanNodes(store, ns, L_TRACE)) for (const row of rows) ids.push(row.id as string);
-  return tracesAt(await ops.getTraces(store, ns, ids), asOf);
+  const rows: Props[] = [];
+  for await (const page of ops.scanNodes(store, ns, L_TRACE)) rows.push(...page);
+  return tracesAt(await ops.decodeTraces(store, ns, rows), asOf);
 }
 
 /**

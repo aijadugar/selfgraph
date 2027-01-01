@@ -1114,7 +1114,9 @@ async def rename_relation_type(runner: GraphPrimitives, ns: str, old: str, new: 
         return result
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
-    await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    await _ops._repoint_steps(
+        runner, ns, tids, await move_relations(runner, ns, edges, {}, new), preserve_timestamp=True
+    )
     await _ops.clear_pending_tombstones(
         runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rid in changed}
     )

@@ -2880,6 +2880,19 @@ async def sqlite_files(ts_path, py_path):
     }
 
 
+def sqlite_waiting(path):
+    """Read the chunks of a SQLite file that its word index does not hold yet.
+
+    @param path (str): the database file.
+    @return (list[list[str]]): each chunk's namespace and id.
+    """
+    conn = sqlite3.connect(path)
+    try:
+        return [list(r) for r in conn.execute("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id")]
+    finally:
+        conn.close()
+
+
 async def sqlite_turns(path):
     """Take turns with the TypeScript SDK on one SQLite file: apply each step read from stdin, then answer.
 
@@ -2889,6 +2902,9 @@ async def sqlite_turns(path):
     async with SelfGraph(store=SQLiteStore(path), namespace="turns", extraction="off") as g:
         while line := await asyncio.to_thread(sys.stdin.readline):
             op, source, text, queries = json.loads(line)
+            if op == "waits":
+                print(json.dumps(sqlite_waiting(text)), flush=True)
+                continue
             if op == "write":
                 await g.insert.text(text, source_id=source, replace_source=True)
             elif op != "read":
@@ -3250,6 +3266,33 @@ async def unmerged_by_hand(graph):
         await g.entities.unmerge(merge.id)
         out.append([[r.from_entity, r.to_entity] for r in (await g.relations.list()).items])
     return out
+
+
+async def unmerged_decisions(graph):
+    """Unmerge two people who both have a decision, and compare the evidence each decision then has.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): the evidence the merge keeps, and each decision's evidence ids and sources after the unmerge.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unmerged_decisions")
+    names = ("Ann", "Anne")
+    for name in names:
+        await g.entities.create(name, "Person")
+
+    async def state(source, name):
+        pick = {"title": "Pick", "actor_entity": f"person:{name.lower()}", "rationale": source}
+        facts = {"entities": [{"type": "Person", "name": name}], "decisions": [pick]}
+        await g.insert.facts(facts, source_id=source)
+
+    for source, name in zip("ab", names, strict=True):
+        await state(source, name)
+    merge = (await g.entities.merge("person:ann", "person:anne")).merges[0]
+    await state("c", "Anne")
+    [kept] = (await g.entities.merges("person:ann")).items
+    await g.entities.unmerge(merge.id)
+    rows = await g.store.match_nodes(g.namespace, "Evidence")
+    found = sorted([r["target_id"], r["id"], r["source_id"]] for r in rows if r["target_id"].startswith("decision:"))
+    return [[[ev.source_id for ev in rw.evidence] for rw in kept.rewrites], found]
 
 
 async def merge_counts(graph):
@@ -5199,6 +5242,7 @@ async def write(graph):
     out["sources_check_quotes"] = await sources_check_quotes(graph)
     out["sources_erase"] = await sources_erase(graph)
     out["unmerged_by_hand"] = await unmerged_by_hand(graph)
+    out["unmerged_decisions"] = await unmerged_decisions(graph)
     out["merge_counts"] = await merge_counts(graph)
     out["merge_live_sources"] = await merge_live_sources(graph)
     out["merge_key_order"] = await merge_key_order(graph)
@@ -6416,6 +6460,41 @@ async def placeholders(graph):
     return to_jsonable(out)
 
 
+async def source_edits(graph):
+    """Edit and retire sources of an entity 18 sources state, and read its count and witness after each write.
+
+    @param graph (SelfGraph): an open graph.
+    @return (list): the stored count, and the count and evidence of each witness, after each write.
+    """
+
+    def save(i, text="about Acme.", names=("Acme",), **options):
+        facts = {"entities": [{"type": "Company", "name": name} for name in names]}
+        options = {"replace_source": True, **options}
+        return graph.insert.text(f"T{i} {text}", source_id=f"n{i}", facts=facts, **options)
+
+    for i in range(18):
+        await save(i)
+    out = []
+    for work in (
+        lambda: save(1, "edited."),
+        lambda: save(1),
+        lambda: save(2, "alone.", ("Globex",)),
+        lambda: save(2, "long ago.", event_time="2001-01-01"),
+        lambda: graph.sources.retire("n5"),
+        lambda: save(5),
+        lambda: save(8, "long ago.", replace_source=False, event_time="2001-01-01"),
+        lambda: save(8, "older.", ("Globex",), event_time="2001-01-01"),
+        lambda: save(2, "alone."),
+        lambda: graph.sources.retire("n6"),
+        lambda: graph.sources.retire("n7"),
+    ):
+        await work()
+        hub = await graph.entities.get("company:acme")
+        marks = await graph.store.match_nodes(graph.namespace, "SourceCountWitness")
+        out.append([hub.source_count, [[m["target_id"], m["count"], m["evidence"]] for m in marks]])
+    return out
+
+
 async def unmerge(graph):
     """Unmerge a merge with no source while another merge with a source shares the survivor's relation.
 
@@ -7619,6 +7698,13 @@ async def search_hits(graph):
     seeded = await g.retrieve("charge card", rerank="lexical", explain=True)
     out["explained_seeds"] = [[s.id, s.parts and s.parts.model_dump()] for s in seeded.seeds]
     out["rerank_scores"] = [[r.id, r.score, r.start_offset, r.metadata] for r in seeded.context_records]
+    for eid in ("place:b", "place:a"):
+        await g.entities.create("North depot", "Place", id=eid)
+    await g.relations.create("place:b", "KNOWS", "person:ann")
+    await g.maintenance.decay(dry_run=False)
+    for k in (1, 2):
+        result = await g.search("North depot", k=k, kinds=["entity"], seeds="bm25", rerank="off")
+        out[f"entity_tie_{k}"] = [[h.id, h.score] for h in result.hits]
     acc = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_acc")
     for i, body in enumerate(
         (
@@ -10264,6 +10350,8 @@ async def main():
             result = await supersede(graph)
         elif cmd == "unmerge":
             result = await unmerge(graph)
+        elif cmd == "source_edits":
+            result = await source_edits(graph)
         elif cmd == "code":
             result = await code_graph(graph)
         elif cmd == "code_remote":

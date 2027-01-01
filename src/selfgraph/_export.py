@@ -220,6 +220,15 @@ def _claim(options: list[str], taken: set[str]) -> str:
     return stem
 
 
+def _indented(text: str) -> str:
+    """Indent the lines after the first, so the whole text stays inside its list item.
+
+    @param text (str): the text.
+    @return (str): the text with two spaces before each later line that is not blank.
+    """
+    return re.sub(r"(?:\r\n|[\r\n])(?=([^\r\n]?))", lambda m: "\n  " if m[1] else "\n", text)
+
+
 def _props(properties: dict[str, Any]) -> str:
     """Format properties as one JSON object, or nothing when there are none.
 
@@ -293,7 +302,7 @@ def obsidian_vault(
             facts.append(("Alternatives", ", ".join(link(a) for a in d.alternative_entities)))
         facts += [(label, text) for label, text in (("Summary", d.summary), ("Rationale", d.rationale)) if text]
         if facts:
-            lines += ["", *(f"- {label}: {text}" for label, text in facts)]
+            lines += ["", *(f"- {label}: {_indented(text)}" for label, text in facts)]
         if d.steps:
             ordered = sorted(d.steps, key=lambda s: s.order)
             steps = [

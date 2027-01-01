@@ -10,7 +10,7 @@ import {
   type SelfGraph,
   ValidationError,
 } from "../src/index.js";
-import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const [ACME, ACME_W, ADA, GLOBEX] = ["company:acme", "company:acme-widgets", "person:ada", "company:globex"];
 const WORKS = { from_entity: ADA, type: "WORKS_AT", to_entity: ACME_W, evidence: [{ source_id: "s1", quote: "q" }] };
@@ -857,6 +857,85 @@ function suite(spec: StoreSpec) {
 
     expect((await g.decisions.get(decision.id))!.alternative_entities).toEqual(options);
   });
+
+  it("lets erase reach the decision an unmerge gives back (#2299)", async () => {
+    const cases: Array<[string, string[]]> = [
+      ["a ann, merge, b anne", ["person:ann"]],
+      ["a ann, b anne, merge", ["person:ann"]],
+      ["hand ann, merge, b anne", ["person:ann"]],
+      ["a ann, hand anne, merge, b anne", ["person:ann", "person:anne"]],
+      ["a ann, b anne, c anne, merge", ["person:ann", "person:anne"]],
+      ["a ann, merge, b anne, c anne", ["person:ann", "person:anne"]],
+      ["a ann, merge, b anne, hand anne", ["person:ann", "person:anne"]],
+    ];
+    for (const [steps, left] of cases) {
+      const g = open();
+      for (const name of ["Ann", "Anne"]) await g.entities.create(name, "Person");
+      let merge = "";
+      for (const step of steps.split(", ")) {
+        if (step === "merge") {
+          merge = (await g.entities.merge("person:ann", "person:anne")).merges[0]!.id;
+          continue;
+        }
+        const [who, name] = step.split(" ") as [string, string];
+        const entities = [{ type: "Person", name: name === "ann" ? "Ann" : "Anne" }];
+        const decisions = [{ title: "Pick", actor_entity: `person:${name}`, rationale: who }];
+        await g.insert.facts({ entities, decisions }, { source_id: who === "hand" ? null : who });
+      }
+      const actors = async () => (await g.decisions.list()).items.map((d) => d.actor_entity).sort();
+      await g.entities.unmerge(merge);
+      expect(await actors(), steps).toEqual(["person:ann", "person:anne"]);
+      await g.sources.erase("b");
+      expect(await actors(), steps).toEqual(left);
+    }
+  });
+
+  it.each(["merge", "unmerge"])(
+    "lets erase reach the decision after a %s cut off at any write (#2299)",
+    async (cutOff) => {
+      const picked = async (): Promise<SelfGraph> => {
+        const g = open();
+        for (const [source_id, name] of [
+          ["a", "Ann"],
+          ["b", "Anne"],
+        ] as const) {
+          const decisions = [{ title: "Pick", actor_entity: `person:${name.toLowerCase()}`, rationale: source_id }];
+          await g.insert.facts({ entities: [{ type: "Person", name }], decisions }, { source_id });
+        }
+        if (cutOff === "unmerge") await g.entities.merge("person:ann", "person:anne");
+        return g;
+      };
+      const undo = async (g: SelfGraph): Promise<void> => {
+        const [merge] = (await g.entities.merges("person:ann")).items;
+        if (merge!.reverted_at === null) await g.entities.unmerge(merge!.id);
+      };
+      const act = async (g: SelfGraph): Promise<void> => {
+        if (cutOff === "merge") await g.entities.merge("person:ann", "person:anne");
+        else await undo(g);
+      };
+      const actors = async (g: SelfGraph) => (await g.decisions.list()).items.map((d) => d.actor_entity).sort();
+      const left = async (g: SelfGraph) => {
+        await undo(g);
+        const before = await actors(g);
+        await g.sources.erase("b");
+        return [before, await actors(g)];
+      };
+      const whole = [["person:ann", "person:anne"], ["person:ann"]];
+      const clean = await picked();
+      const writes = await countStoreWrites(clean, null, () => act(clean));
+      expect(await left(clean)).toEqual(whole);
+      for (let cut = 0; cut < (spec.transactional ? 0 : writes.length); cut++) {
+        const g = await picked();
+        await countStoreWrites(g, cut, async () => {
+          await expect(act(g)).rejects.toThrow("connection lost");
+        });
+        await act(g).catch((error) => {
+          if (!(error instanceof NotFoundError)) throw error;
+        });
+        expect(await left(g), `cut at write ${cut}: ${writes[cut]}`).toEqual(whole);
+      }
+    },
+  );
 }
 
 await forEachStore("entities.merge", suite);

@@ -456,6 +456,9 @@ async def move_source(runner: GraphPrimitives, ns: str, old: str, new: str, dige
         return False
     source, target = _ops.finished(source), None if target is None else _ops.finished(target)
     evidence = await _version_evidence(runner, ns, old, source_id)
+    targets = _ops._dedup_list(row["target_id"] for row in evidence)
+    await _ops.lock_hubs(runner, ns, targets)
+    await _ops._drop_witnesses(runner, ns, targets)
     if target is None or target.get("replaced_by"):
         since = await _copy_version(runner, ns, source, target, new, target_id, evidence)
     else:
@@ -464,7 +467,6 @@ async def move_source(runner: GraphPrimitives, ns: str, old: str, new: str, dige
     history = _stored_json(source, "replacements_json", [], list)
     history.append({"at": since, "by": target_id, "known_at": since, "until": None})
     mark = {**source, "replaced_at": since, "replaced_by": target_id, "replacements_json": _dumps(history)}
-    targets = _ops._dedup_list(row["target_id"] for row in evidence)
     support = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", targets)
     live = await _ops._live_sources(runner, ns, support, {source_id: mark})
     await _ops._write_source_counts(runner, ns, {t: len(live.get(t, ())) for t in targets})
