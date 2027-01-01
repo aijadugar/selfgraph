@@ -2503,6 +2503,7 @@ class SelfGraph:
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
                 returned=returned,
+                unfinished=prior,
                 first=fresh and generated,
                 evidence_first=tracked,
             )

@@ -402,7 +402,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       this.db = new sqlite.DatabaseSync(this.path, { readOnly });
       this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);
       if (this.path !== ":memory:" && !readOnly) {
-        this.db.exec("PRAGMA page_size = 16384");
+        this.db.exec("PRAGMA page_size = 4096");
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
         this.checkpointEvery(32);

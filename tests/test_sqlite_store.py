@@ -326,13 +326,16 @@ def test_sqlite_store_cancelled_while_its_commit_is_queued_still_commits(tmp_pat
     gate = threading.Event()
 
     async def cancel_before_commit():
+        queued = asyncio.Event()
+
         async def write():
             async with store.transaction() as tx:
                 await tx.upsert_node("ns", "Entity", "x:y", {"id": "x:y", "ns": "ns"})
                 store._worker.submit(gate.wait)
+                queued.set()
 
         task = asyncio.create_task(write())
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(queued.wait(), 10)
         task.cancel()
         await asyncio.sleep(0.05)
         gate.set()
@@ -964,6 +967,12 @@ def test_many_entities_are_written_and_keyed_in_blocks(tmp_path):
     assert rows == {"entity_keys": 600, "entity_terms_v5": 600, "entity_terms_v5_dirty": 0}
     assert [m.entity.id for m in run(g.entities.find("Company 299", limit=1))] == ["company:company-299"]
     run(g.close())
+
+
+def test_a_new_file_has_small_pages_so_a_change_rewrites_little(tmp_path):
+    store = SQLiteStore(str(tmp_path / "new.sqlite"))
+    assert run(store._rows("PRAGMA page_size"))[0]["page_size"] == 4096
+    run(store.close())
 
 
 @pytest.mark.parametrize("page_size", [4096, 16384])

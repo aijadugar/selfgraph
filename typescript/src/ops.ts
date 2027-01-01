@@ -1160,7 +1160,16 @@ export interface StatedValues {
   moved?: boolean;
   /** What was stated for a preference by key, oldest first. */
   said?: Record<string, Statement[]>;
+  /** Every start stated of a relation, with when it was, oldest first (see statedStarts). */
+  starts?: StatedStart[];
+  /** When the source stopped stating a relation with its text unchanged, oldest first. */
+  dropped?: string[];
+  /** When the source stated a relation again after its current text dropped it, oldest first. */
+  returned?: string[];
 }
+
+/** One start stated of a relation, or null for a statement that gave none, and when it was stated. */
+export type StatedStart = [start: string | null, at: string];
 
 type Span = [begun: string | null, end: string] | null;
 
@@ -1244,7 +1253,15 @@ export function addValues(
   ]);
   const moved = held.moved || more.moved;
   const past = { earlier: Object.fromEntries(earlier), ended: Object.fromEntries(ended) };
-  const out = { ...held, ...more, properties, aliases, ...past, again, moved, said, since: undefined };
+  const starts = [
+    ...new Map([...(held.starts ?? []), ...(more.starts ?? [])].map((s) => [JSON.stringify(s), s])).values(),
+  ];
+  const times = {
+    starts: starts.sort((a, b) => comparePy(a[1], b[1])),
+    dropped: [...new Set([...(held.dropped ?? []), ...(more.dropped ?? [])])].sort(comparePy),
+    returned: [...new Set([...(held.returned ?? []), ...(more.returned ?? [])])].sort(comparePy),
+  };
+  const out = { ...held, ...more, properties, aliases, ...past, again, moved, said, ...times, since: undefined };
   return filledValues(out);
 }
 
@@ -1560,6 +1577,52 @@ export async function joinSaid(runner: GraphPrimitives, ns: string, rows: readon
 }
 
 /**
+ * The starts a source stated of a relation directly, oldest first.
+ *
+ * A record keeps them from its first dated or repeated statement on. One that kept none has a single statement with no
+ * start, made when it was recorded, unless a merge moved it there.
+ *
+ * @param row (Props): the stored evidence row.
+ * @return (StatedStart[]): the starts, each with when it was stated.
+ */
+export function statedStarts(row: Props): StatedStart[] {
+  const first: StatedStart[] =
+    row.created_at && evidenceVia(row)[0] === DIRECT ? [[null, row.created_at as string]] : [];
+  return evidenceValues(row).starts ?? first;
+}
+
+/**
+ * What a source states of a relation with one write, for its record: the start, and whether the source states it again.
+ *
+ * A start already stated is kept again only when the relation was written, or the source dropped it, since.
+ *
+ * @param prior (Props | undefined): the stored record, or undefined for a new one.
+ * @param start (Date | null): the start stated, or null for none.
+ * @param at (Date): the write's timestamp.
+ * @param anew (boolean): the record had no direct statement, or its source states the relation again after dropping it.
+ * @param returned (boolean): the source states it again after its current text dropped it.
+ * @param written (Date | undefined): when the relation was last written.
+ * @return (StatedValues): the starts and times to add, empty for a statement that adds nothing.
+ */
+function statingStart(
+  prior: Props | undefined,
+  start: Date | null,
+  at: Date,
+  anew: boolean,
+  returned: boolean,
+  written: Date | undefined,
+): StatedValues {
+  const back = returned ? { returned: [toIso(at)!] } : {};
+  const stating: StatedStart = [toIso(start), toIso(at)!];
+  if (prior === undefined) return { ...(start ? { starts: [stating] } : {}), ...back };
+  const said = statedStarts(prior);
+  const last = said.at(-1);
+  const since = [toIso(written) ?? "", evidenceValues(prior).dropped?.at(-1) ?? ""].sort(comparePy)[1]!;
+  if (!anew && !returned && last && last[0] === stating[0] && comparePy(last[1], since) >= 0) return {};
+  return { starts: [...said, stating], ...back };
+}
+
+/**
  * The property values and aliases a stored evidence row's statements gave its target.
  *
  * @param props (Props): the stored evidence row.
@@ -1777,6 +1840,10 @@ interface PlanOptions {
   at?: Date | null;
   /** The stored targets before the write. */
   current?: ReadonlyMap<string, Entity | Relation>;
+  /** The start stated of each relation, which its records keep with the time (see statedStarts). */
+  starts?: ReadonlyMap<string, Date | null>;
+  /** The ids the source states again after its current text dropped them. */
+  returned?: ReadonlySet<string>;
   /**
    * The properties of the stored entities and relation versions among the targets, placeholders left out, to record a
    * hand write from, or a function that reads them, called only when a target has no evidence.
@@ -1892,6 +1959,8 @@ async function planEvidence(
     storedProps = new Map(),
     at = null,
     current,
+    starts,
+    returned,
   }: PlanOptions = {},
 ): Promise<[NodeRow[], Map<string, number>]> {
   const pending: PendingEvidence = new Map();
@@ -1927,6 +1996,13 @@ async function planEvidence(
     const rows = [...pending].filter(([evid]) => !stored.has(evid)).map(([, [, ev]]) => ({ ...ev }));
     for (const [sv, props] of await evidenceVersions(runner, ns, rows)) if (props.replaced_by) replaced.add(sv);
   }
+  const stating = (evid: string, target: string, statements: ReadonlySet<string>, anew: boolean): StatedValues => {
+    const start = starts?.get(target);
+    if (start === undefined || !at || !statements.has(DIRECT) || isHand(pending.get(evid)![1])) return {};
+    const holds = current?.get(target);
+    const written = holds && "created_at" in holds ? holds.created_at : undefined;
+    return statingStart(stored.get(evid), start, at, anew, returned?.has(target) ?? false, written);
+  };
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
   const added = new Map<string, string[]>();
@@ -1951,6 +2027,8 @@ async function planEvidence(
         const again = Object.entries(given.again ?? {});
         given = { ...given, again: Object.fromEntries([...anew.map(([k]) => [k, taken] as const), ...again]) };
       }
+      if (given.starts) given = { ...given, starts: [...statedStarts(prior), ...given.starts] };
+      given = { ...given, ...stating(evid, target, statements, newVia.includes(DIRECT)) };
       const more = moving ? addValues(given, had) : addValues(had, given, taken);
       if (newVia.length || !deepEqual(more, had)) {
         const grown: Props = newVia.length ? { via: [...heldVia, ...newVia] } : {};
@@ -1961,7 +2039,8 @@ async function planEvidence(
     }
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
-    Object.assign(props, valuesProps(addValues({}, gave.get(evid) ?? {})));
+    const said = { ...gave.get(evid), ...stating(evid, target, statements, true) };
+    Object.assign(props, valuesProps(addValues({}, said)));
     Object.assign(props, made.get(evid));
     records.push([evid, props]);
     if (isHand(ev)) continue;
@@ -4427,7 +4506,8 @@ function statementsOf(evidence: Iterable<Props>): Map<string, Props[]> {
   const out = new Map<string, Props[]>();
   for (const { id, target_id, source_id, created_at, values_json } of [...evidence].sort(evidenceOrder)) {
     const kept = { id, target_id, source_id, created_at, values_json };
-    if (!Object.keys(evidenceValues(kept)).length) continue;
+    const { starts: _starts, dropped: _dropped, returned: _returned, ...values } = evidenceValues(kept);
+    if (!Object.keys(values).length) continue;
     out.set(target_id as string, [...(out.get(target_id as string) ?? []), kept]);
   }
   return out;
@@ -5049,14 +5129,20 @@ const bySource = (by: unknown): boolean => typeof by === "string" && by.startsWi
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param stored (Map<string, EdgeRow>): the stored edge rows keyed by relation id.
+ * @param resaved (readonly string[]): the ids retired along with one that is current again, which are listed too.
  * @return (Promise<Set<string>>): the relation ids retired along with a self-retired source version.
  */
-async function retiredWithSource(runner: Runner, ns: string, stored: Map<string, EdgeRow>): Promise<Set<string>> {
+async function retiredWithSource(
+  runner: Runner,
+  ns: string,
+  stored: Map<string, EdgeRow>,
+  resaved: readonly string[] = [],
+): Promise<Set<string>> {
   const retired = [...stored.entries()].filter(
     ([, edge]) => !edge.props.is_current && bySource(edge.props.invalidated_by),
   );
   const ids = dedupList(retired.map(([, edge]) => edge.props.invalidated_by as string));
-  if (ids.length === 0) return new Set();
+  if (ids.length === 0) return new Set(resaved);
   const rows = await nodesById(runner, ns, L_SOURCE_VERSION, ids);
   const marks = new Map<string, readonly [Date | null, Date | null]>();
   for (const [vid, row] of rows) {
@@ -5066,7 +5152,7 @@ async function retiredWithSource(runner: Runner, ns: string, stored: Map<string,
     const known = last?.by === vid ? fromIso(last.known_at) : null;
     marks.set(vid, [fromIso(row.replaced_at), known]);
   }
-  const matched = new Set<string>();
+  const matched = new Set(resaved);
   for (const [rid, edge] of retired) {
     const mark = marks.get(edge.props.invalidated_by as string);
     if (mark === undefined || mark[0] === null) continue;
@@ -5927,6 +6013,10 @@ export interface ContradictionOptions {
   values?: ReadonlyArray<readonly StatedValues[]>;
   /** The ids the source states again after its current text dropped them (see returnedTargets); one a rival retired comes back even when nothing about it changed, starting at the write when its stored start is before that retirement. */
   returned?: ReadonlySet<string>;
+  /** The ids the source already supports, which count as returned only to finish a stopped write. */
+  unfinished?: ReadonlySet<string>;
+  /** The ids retired along with a source version that is current again, which come back as they do when its text is saved again. */
+  resaved?: readonly string[];
   /** Each stored relation the caller is about to delete to the input id it moves to, or undefined when nothing replaces it. One counts toward max_count only when it joins a relation that was already current, so the endpoint keeps the place it held. */
   replaces?: ReadonlyMap<string, string | undefined>;
   /** The evidence moves from other relations (see planEvidence). */
@@ -6601,6 +6691,22 @@ async function correctedRelations(
 }
 
 /**
+ * The starts a relation write's evidence records keep, none when it moves or restores records that have their own.
+ *
+ * @param options (ContradictionOptions): the write's options.
+ * @param starts (ReadonlyMap<string, Date | null>): the start stated of each relation.
+ * @return (Pick<PlanOptions, "starts" | "returned">): the options for planEvidence.
+ */
+function statingOptions(
+  options: ContradictionOptions,
+  starts: ReadonlyMap<string, Date | null>,
+): Pick<PlanOptions, "starts" | "returned"> {
+  if (options.moving || options.values) return {};
+  const returned = [...(options.returned ?? [])].filter((id) => !options.unfinished?.has(id));
+  return { starts: new Map(starts), returned: new Set(returned) };
+}
+
+/**
  * Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
  *
  * Relations are read and written in batches; inputs that share an id are folded into one input first, so a
@@ -6665,6 +6771,7 @@ export async function upsertRelations(
   const drop = new Set(
     [...(options.replaces ?? [])].filter(([, to]) => !stored.get(to ?? "")?.props.is_current).map(([old]) => old),
   );
+  const starts = new Map(keyed.map((k) => [k.rid, k.rel.event_time ?? defaultEventTime ?? null] as const));
   const [planned, counts] = await planEvidence(
     runner,
     ns,
@@ -6678,6 +6785,7 @@ export async function upsertRelations(
       moving: options.moving,
       at: createdAt,
       current: new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge)])),
+      ...statingOptions(options, starts),
     },
   );
   const [tracker, existing] = await contradictionCheck(
@@ -6693,9 +6801,8 @@ export async function upsertRelations(
   const retires = new Map<string, readonly [string, Props]>();
   const out: Array<readonly [string, number, Relation]> = [];
   const moved = new Set<string>();
-  const starts = new Map(keyed.map((k) => [k.rid, k.rel.event_time ?? defaultEventTime ?? null] as const));
   for (const [rid, start] of await correctedRelations(runner, ns, stored, starts)) starts.set(rid, start);
-  const retiredWithSourceIds = await retiredWithSource(runner, ns, stored);
+  const retiredWithSourceIds = await retiredWithSource(runner, ns, stored, options.resaved);
   for (const { rid, rtype, rel } of keyed) {
     const named = starts.get(rid)!;
     let edge = current.get(rid);
@@ -11573,6 +11680,35 @@ function sourceBackfillMarks(
 }
 
 /**
+ * Note on the records a source version keeps of some relations that it no longer states them.
+ *
+ * Its text is the same, so neither the version nor the record tells it apart from one that still does.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rows (readonly Props[]): the evidence rows of the targets it no longer states.
+ * @param version (string): the source version.
+ * @param at (Date): the timestamp of the write.
+ * @return (Promise<void>): nothing.
+ */
+async function dropStatements(
+  runner: Runner,
+  ns: string,
+  rows: readonly Props[],
+  version: string,
+  at: Date,
+): Promise<void> {
+  const own = rows.filter(
+    (r) => r.source_version === version && (r.target_id as string).toLowerCase().startsWith("relation:"),
+  );
+  const changed = own.map((r): NodeRow => {
+    const values = addValues(evidenceValues(r), { dropped: [toIso(at)!] });
+    return [idOf(r), { ...r, ...valuesProps(values) }];
+  });
+  for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+}
+
+/**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate and, when the kept version was replaced before or is backfilled, of each of its
  * targets, as they are with the marks stored. The version marks are returned unwritten, for
@@ -11707,6 +11843,10 @@ async function supersedeSource(
     warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
+  if (restated && wasCurrent) {
+    const rows = unsure.flatMap((rid) => support.get(rid) ?? []);
+    await dropStatements(runner, ns, rows, by, known);
+  }
   if (keep !== null && historicalMarks !== null) {
     await endBackfill(runner, ns, sourceId, keep, head, rows, histories, at, known, revived, whole.counts);
   }

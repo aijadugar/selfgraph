@@ -61,7 +61,7 @@ under Unreleased here.
 - The first `code.index` of a folder takes about half the time on SQLite and Kuzu, and stores the same graph (#2136).
 - `search -`, `retrieve -`, and `query -` read the query from stdin instead of using `-` as the query (#2014).
 - `install claude` in a project fails with `invalid_argument` when a skill file is a symlink to another file, instead of writing through it and overwriting that file (#2146).
-- A new SQLite file uses 16 KB pages and a node table with row ids; existing files keep their layout (#2136).
+- A new SQLite file uses 4 KB pages and a node table with row ids; existing files keep their layout (#2136).
 - `CodeIndexState` is a reserved label, so it cannot be used as an entity type (#2137).
 
 ### Fixed

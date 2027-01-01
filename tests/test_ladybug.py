@@ -316,3 +316,69 @@ except StoreError as exc:
         f"store_locked could not open LadybugDB database {path!r}: another process (an MCP server or script) has "
         "this LadybugDB database open; LadybugDB allows one process at a time"
     )
+
+
+@needs_ladybug
+def test_a_ladybug_file_reopens_after_a_cancelled_write(tmp_path):
+    code = """
+import asyncio, gc, sys, threading
+from selfgraph import LadybugStore, SelfGraph
+
+async def check():
+    path = sys.argv[1]
+    held = []
+    async with SelfGraph(store=LadybugStore(path)) as graph:
+        await graph.entities.create("Ann", "Person")
+        loop = asyncio.get_running_loop()
+        interrupted = threading.Event()
+        run_in_executor = loop.run_in_executor
+
+        def record(executor, fn, *args):
+            work = run_in_executor(executor, fn, *args)
+            held.append(work)
+            return work
+
+        loop.run_in_executor = record
+        orig_commit = graph.store._commit
+
+        def cancelling(conn, writes):
+            orig_exec, orig_interrupt = conn.execute, conn.interrupt
+
+            def interrupt():
+                interrupted.set()
+                orig_interrupt()
+
+            def execute(query, parameters=None):
+                if type(query).__name__ == "PreparedStatement":
+                    loop.call_soon_threadsafe(task.cancel)
+                    interrupted.wait(5.0)
+                    raise RuntimeError("Interrupted.")
+                if query == "ROLLBACK":
+                    orig_exec(query, parameters=parameters)
+                    raise RuntimeError("No active transaction")
+                return orig_exec(query, parameters=parameters)
+
+            conn.interrupt, conn.execute = interrupt, execute
+            try:
+                orig_commit(conn, writes)
+            finally:
+                conn.interrupt, conn.execute = orig_interrupt, orig_exec
+
+        graph.store._commit = cancelling
+        q = "UNWIND range(0, $n) AS x WITH count(x) AS c WHERE c < 0 MERGE (z:N {pk: 'never'})"
+        task = asyncio.ensure_future(graph.store._execute("", writes=[(q, {"n": 1})]))
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    exc = held[-1].exception()
+    assert isinstance(exc, RuntimeError) and interrupted.is_set()
+    await LadybugStore(path).close()
+    assert not [o for o in gc.get_objects() if type(o).__name__ == "PreparedStatement"]
+    print("reopened")
+
+asyncio.run(check())
+"""
+    done = _child(code, str(tmp_path / "graph.lbug"), home=str(tmp_path))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "reopened"

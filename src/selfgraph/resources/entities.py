@@ -362,7 +362,8 @@ class Entities(Resource):
         """
         check_options("entities.unmerge", options, [])
         await self._c._ensure_ready()
-        return await self._c._write(resolution.unmerge, merge_id, self._c._caps())
+        mode = "supersede" if self._c._contradiction == "llm" else self._c._contradiction
+        return await self._c._write(resolution.unmerge, merge_id, self._c._caps(), mode)
 
     async def retype(self, id: str, type: str, *, dry_run: bool = False, **options: Unpack[_NoOptions]) -> RetypeResult:
         """Give one entity a new type and the id type:<name part>, keeping its relations and their history.

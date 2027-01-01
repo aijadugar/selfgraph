@@ -355,7 +355,7 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
     conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
-        conn.execute("PRAGMA page_size = 16384")
+        conn.execute("PRAGMA page_size = 4096")
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
         conn.execute("PRAGMA synchronous = NORMAL")
         _checkpoint_every(conn.execute, 32)

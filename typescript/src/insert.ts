@@ -1049,6 +1049,7 @@ export class Insert {
         caps,
         warnings: found,
         returned,
+        unfinished: prior,
         evidence_first: tracked,
         ...(via ? { via } : {}),
       });
