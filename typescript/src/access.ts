@@ -345,6 +345,10 @@ export class GraphAccess {
 
   /**
    * Wait up to 30 seconds for running reads and writes, then close the store unless another open SelfGraph uses it; every later call fails with StoreError.
+   *
+   * A call that starts while a shutdown is already running waits for that shutdown and receives its error if the
+   * shutdown fails; a call from inside the shutdown, from a write that shutdown still waits for, or after the
+   * shutdown finished returns at once.
    */
   async close(): Promise<void> {
     const existing = this.closing;
