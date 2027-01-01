@@ -846,7 +846,8 @@ class MergeRewrite(BaseModel):
     existed: bool = Field(default=False, description="True when the rewritten id was already stored before the merge.")
     dropped: bool = Field(default=False, description="True when the relation became a self-loop and was dropped.")
     evidence: list[Evidence] = Field(
-        default_factory=list, description="The evidence of a dropped relation, kept so unmerge restores it."
+        default_factory=list,
+        description="The evidence of a dropped relation, or of a decision that moved, kept so unmerge restores it.",
     )
     evidence_via: list[list[str]] = Field(
         default_factory=list,

@@ -1,5 +1,5 @@
 import pytest
-from helpers import cli, employment_graph, fresh_graph, mcp_session, run, works_at
+from helpers import cli, employment_graph, fresh_graph, instant, mcp_session, run, works_at
 
 from selfgraph import ConflictError, EvidenceInput, NotFoundError, SelfGraph, ValidationError
 from selfgraph.ids import decision_id, embedding_id, preference_id, relation_id
@@ -40,6 +40,57 @@ def test_rename_relation_type_keeps_versions_evidence_steps_and_retirements(caps
         run(srv.create_relation("person:ann", "KNOWS", "person:ann"))
         assert run(srv.maintenance_rename_type("knows", "MET", kind="relation", dry_run=False))["relations"] == 1
         assert run(srv.get_relation(relation_id("person:ann", "MET", "person:ann")))["type"] == "MET"
+
+
+def test_rename_relation_type_preserves_decision_update_window():
+    g = fresh_graph("rn")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.create("Acme", "Company"))
+    first = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    other = run(g.relations.create("person:ann", "KNOWS", "company:acme"))
+    decision = run(
+        g.decisions.create(
+            "Join",
+            actor_entity="person:ann",
+            outcome_entity="company:acme",
+            status="active",
+            steps=[first.id, other.id, first.id],
+        )
+    )
+    untouched = run(g.decisions.create("Consider", steps=[first.id]))
+    unaffected = run(g.decisions.create("Know", steps=[other.id]))
+    completed = run(g.decisions.update(decision.id, status="completed"))
+    cutoff = instant()
+    assert [t.id for t in run(g.diff(decision.created_at, cutoff)).decisions_updated] == [decision.id]
+
+    plan = run(g.maintenance.rename_type("WORKS_AT", "EMPLOYED_BY", kind="relation"))
+    assert plan.decisions == 2
+    assert run(g.decisions.get(decision.id)).updated_at == completed.updated_at
+    run(g.maintenance.rename_type("WORKS_AT", "EMPLOYED_BY", kind="relation", dry_run=False))
+
+    moved = relation_id("person:ann", "EMPLOYED_BY", "company:acme")
+    after = run(g.decisions.get(decision.id))
+    assert (after.created_at, after.updated_at, after.status, after.status_history) == (
+        decision.created_at,
+        completed.updated_at,
+        completed.status,
+        completed.status_history,
+    )
+    assert (after.actor_entity, after.outcome_entity) == (decision.actor_entity, decision.outcome_entity)
+    assert [(s.order, s.relation_id, s.from_entity, s.to_entity) for s in after.steps] == [
+        (i, rid, "person:ann", "company:acme") for i, rid in enumerate([moved, other.id, moved])
+    ]
+    untouched_after = run(g.decisions.get(untouched.id))
+    assert untouched_after.updated_at == untouched.created_at
+    assert [s.relation_id for s in untouched_after.steps] == [moved]
+    assert run(g.decisions.get(unaffected.id)).updated_at == unaffected.updated_at
+    earlier = run(g.diff(decision.created_at, cutoff))
+    assert [(t.id, t.updated_at) for t in earlier.decisions_updated] == [(decision.id, completed.updated_at)]
+    assert run(g.diff(cutoff)).decisions_updated == []
+
+    edited = run(g.decisions.update(decision.id, summary="Accepted"))
+    assert edited.updated_at > cutoff
+    assert [t.id for t in run(g.diff(cutoff)).decisions_updated] == [decision.id]
 
 
 @pytest.mark.parametrize("new", ["works at", "employed by"])

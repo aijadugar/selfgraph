@@ -5,6 +5,28 @@ import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "step-ids");
+  it.each([false, true])("reuses scanned decisions with deleteAfterScan=%s", async (deleteAfterScan) => {
+    const g = open();
+    const keep = await g.decisions.create("Approve invoice");
+    const other = await g.decisions.create("Reject invoice");
+    g.store.iterNodes = undefined;
+    const match = g.store.matchNodes.bind(g.store);
+    const decisionReadSizes: number[] = [];
+    vi.spyOn(g.store, "matchNodes").mockImplementation(async (ns, label, options) => {
+      const rows = await match(ns, label, options);
+      if (label === L_TRACE && rows.length) {
+        decisionReadSizes.push(rows.length);
+        if (deleteAfterScan && decisionReadSizes.length === 1) await g.decisions.delete(other.id);
+      }
+      return rows;
+    });
+    const result = await g.retrieve("invoice");
+    expect(decisionReadSizes).toEqual([2]);
+    const ids = result.subgraph.decisions.map((d) => d.id);
+    expect(ids).toContain(keep.id);
+    if (!deleteAfterScan) expect(ids).toContain(other.id);
+  });
+
   it("never stores an outcome as an alternative too", async () => {
     const g = open();
     await g.entities.create("Neo4j", "Company");

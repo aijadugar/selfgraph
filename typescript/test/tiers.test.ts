@@ -977,11 +977,17 @@ function suite(spec: StoreSpec): void {
       "_int8",
       "ARRAY",
       "tstzrange",
+      "map<string,int>",
+      "MAP(VARCHAR, DOUBLE)",
+      "struct<id: bigint, ok: boolean>",
+      "ROW(created_at timestamp)",
+      "Tuple(String, Int64)",
+      "List (Int64)",
     ];
     const schema = fromTables([{ name: "t", columns: types.map((type, i) => ({ name: `c${i}`, type })) }]);
     expect(schema.entities[0]!.properties.map((p) => p.type)).toEqual([
       ...Array(3).fill("integer"),
-      ...Array(7).fill("string"),
+      ...Array(13).fill("string"),
     ]);
   });
 }

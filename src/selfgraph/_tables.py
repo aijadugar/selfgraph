@@ -15,6 +15,10 @@ _WORD = re.compile(f"[{ALNUM_CLASS}]+")
 _QUOTED = re.compile(r"'[^']*'?")
 _TYPES = (
     (re.compile(r"^_|\[|array|range"), "string"),
+    (
+        re.compile(r"(?<![a-z0-9_])(?:list|map|multiset|nested|record|row|struct|tuple|union|variant)\s*[<(]"),
+        "string",
+    ),
     *(
         (re.compile(rf"(?<![a-z0-9_])(?:{names})(?![a-z0-9_])"), mapped)
         for names, mapped in (

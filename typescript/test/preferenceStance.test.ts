@@ -942,6 +942,142 @@ function suite(spec: StoreSpec) {
     expect(await said("2023-01-01", "2025-01-01")).toEqual(["prefers", "avoids"]);
   });
 
+  it("matches chronological order when a dated stance is restated out of order", async () => {
+    const entities = [
+      { type: "Team", name: "Core" },
+      { type: "Tool", name: "Slack" },
+    ];
+    const notes: Array<["preference" | "disinterest", number]> = [
+      ["preference", 2021],
+      ["disinterest", 2012],
+      ["disinterest", 2017],
+      ["preference", 2015],
+    ];
+    const orders = [
+      notes,
+      [...notes].sort((a, b) => a[1] - b[1]),
+      [
+        ["preference", 2021],
+        ["disinterest", 2012],
+        ["preference", 2015],
+        ["disinterest", 2017],
+      ] as Array<["preference" | "disinterest", number]>,
+    ];
+    for (const order of orders) {
+      const g = open();
+      await g.insert.facts({ entities });
+      for (const [stance, year] of order) {
+        const pref = { subject_entity: "team:core", key: "chat", value_entity: "tool:slack", stance };
+        const facts = { preferences: [{ ...pref, event_time: `${year}-01-01` }] };
+        await g.insert.facts(facts, { source_id: `note-${stance}-${year}` });
+      }
+      const at2018 = (await g.retrieve("what does Core think of Slack", { as_of: "2018-06-01" })).context;
+      expect(at2018).toContain("Core avoids Slack (chat)");
+      expect(at2018).not.toContain("Core prefers Slack (chat)");
+
+      const seen = [];
+      for (const year of [2013, 2016, 2018, 2022]) {
+        const context = (await g.retrieve("what does Core think of Slack", { as_of: `${year}-06-01` })).context;
+        seen.push(["prefers", "avoids"].filter((word) => context.includes(`Core ${word} Slack (chat)`)));
+      }
+      expect(seen).toEqual([["avoids"], ["prefers"], ["avoids"], ["prefers"]]);
+    }
+  });
+
+  it("preserves payloads, custom IDs, corrections, undated restatements, and source retirements", async () => {
+    const entities = [
+      { type: "Team", name: "Core" },
+      { type: "Tool", name: "Slack" },
+    ];
+    const [liked, avoided] = (["preference", "disinterest"] as const).map((s) =>
+      preferenceId("team:core", s, "chat", "tool:slack"),
+    ) as [string, string];
+    const notes: Array<["preference" | "disinterest", number]> = [
+      ["preference", 2021],
+      ["disinterest", 2012],
+      ["disinterest", 2017],
+      ["preference", 2015],
+    ];
+    const put = (
+      g: SelfGraph,
+      source_id: string,
+      stance: "preference" | "disinterest",
+      year?: number,
+      extra: { id?: string; strength?: number } = {},
+    ) => {
+      const pref = {
+        subject_entity: "team:core",
+        key: "chat",
+        value_entity: "tool:slack",
+        stance,
+        ...extra,
+        ...(year !== undefined ? { event_time: `${year}-01-01` } : {}),
+      };
+      return g.insert.facts({ preferences: [pref] }, { source_id });
+    };
+
+    const g1 = open();
+    await g1.insert.facts({ entities });
+    await put(g1, "p15", "preference", 2015, { strength: 0.2 });
+    await put(g1, "p21", "preference", 2021, { strength: 0.9 });
+    await put(g1, "d12", "disinterest", 2012);
+    await put(g1, "d17", "disinterest", 2017);
+    expect((await g1.preferences.get(liked, { as_of: "2016-06-01" }))!.strength).toBe(0.2);
+    expect((await g1.preferences.get(liked, { as_of: "2022-06-01" }))!.strength).toBe(0.9);
+
+    const g2 = open();
+    await g2.insert.facts({ entities });
+    for (const [id, years] of [
+      ["preference:a", [2012, 2017]],
+      ["preference:b", [2015, 2021]],
+    ] as const) {
+      for (const year of years) await put(g2, `${id}-${year}`, "preference", year, { id });
+    }
+    expect(new Set((await g2.preferences.list("team:core")).items.map((p) => p.id))).toEqual(
+      new Set(["preference:a", "preference:b"]),
+    );
+
+    const g3 = open();
+    await g3.insert.facts({ entities });
+    for (const [stance, year] of notes) await put(g3, `note-${stance}-${year}`, stance, year);
+    await g3.sources.retire("note-preference-2015");
+    await g3.sources.retire("note-preference-2021");
+    await put(g3, "note-disinterest-2014", "disinterest", 2014);
+    expect(await g3.preferences.get(liked)).toBeNull();
+
+    const g4 = open();
+    await g4.insert.facts({ entities });
+    for (const [stance, year] of notes) await put(g4, `note-${stance}-${year}`, stance, year);
+    await put(g4, "fresh-undated", "disinterest");
+    await put(g4, "note-preference-2014", "preference", 2014);
+    expect((await g4.preferences.list("team:core")).items.map((p) => p.id)).toEqual([avoided]);
+
+    const g5 = open();
+    await g5.insert.facts({ entities });
+    for (const [stance, year] of notes) await put(g5, `note-${stance}-${year}`, stance, year);
+    await g5.preferences.correct(liked, { event_time: "2023-01-01" });
+    await put(g5, "note-disinterest-2022", "disinterest", 2022);
+    const ctx2021 = (await g5.retrieve("what does Core think of Slack", { as_of: "2021-06-01" })).context;
+    expect(ctx2021).toContain("Core avoids Slack (chat)");
+    expect(ctx2021).not.toContain("Core prefers Slack (chat)");
+
+    const g6 = open();
+    await g6.insert.facts({ entities });
+    const dup: Array<["preference" | "disinterest", number, number]> = [
+      ["disinterest", 2018, 0.5],
+      ["disinterest", 2019, 0.1],
+      ["preference", 2013, 0.5],
+      ["preference", 2014, 0.5],
+    ];
+    for (const [i, [stance, year, strength]] of dup.entries()) {
+      await put(g6, `dup-${i}`, stance, year, { strength });
+    }
+    const listed = (await g6.preferences.list("team:core")).items;
+    expect(listed.map((p) => [p.stance, p.event_time?.getUTCFullYear(), p.strength])).toEqual([
+      ["disinterest", 2019, 0.1],
+    ]);
+  });
+
   it.each([1, 2])(
     "correct revision %i keeps the opposite stance retired from the preference start",
     async (revision) => {

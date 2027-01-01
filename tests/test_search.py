@@ -198,6 +198,21 @@ def test_search_ranks_entities_and_passages_with_code_aware_words():
     assert [h.kind for h in run(g.search("charge card", kinds=["passage"])).hits] == ["passage"]
 
 
+def test_search_breaks_bm25_ties_by_id_before_applying_k():
+    g = fresh_graph("search")
+    for eid in ("place:b", "place:a"):
+        run(g.entities.create("North depot", "Place", id=eid))
+    run(g.entities.create("Container", "Thing", id="thing:c"))
+    run(g.relations.create("place:b", "HOLDS", "thing:c"))
+    run(g.maintenance.decay(dry_run=False))
+
+    first, both = (run(g.search("North depot", k=k, kinds=["entity"], seeds="bm25", rerank="off")).hits for k in (1, 2))
+    assert [h.id for h in both] == ["place:a", "place:b"]
+    assert both[0].score == both[1].score
+    assert both[0].entity.relevance < both[1].entity.relevance
+    assert first == both[:1]
+
+
 def test_search_types_include_schema_subtypes():
     schema = {"entities": [{"name": "Person"}, {"name": "Manager", "parent": "Person"}, {"name": "Place"}]}
     g = fresh_graph("search", schema=schema)

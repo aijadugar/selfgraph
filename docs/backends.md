@@ -280,17 +280,23 @@ same ids and records as every other store.
   node table note each entity any writer adds, changes, or deletes, older
   releases included, and the next `check_answerable` updates their rows first.
   A read-only file with such notes pending reads every entity.
-- A word index (`passage_chunks_v2`, `passage_words_v2`, `passage_orders_v2`,
-  `passage_vocabulary_v2`) holds the word stems of each chunk, so `search` and
+- A word index (`passage_chunks_v3`, `passage_words_v3`, `passage_orders_v3`,
+  `passage_vocabulary_v3`, `passage_parts_v3`) holds the word stems of each chunk, so `search` and
   `retrieve` without `as_of` read only the words a question uses instead of
   every chunk. The ranking is the same as a full read. Each stem is kept as a
   salted number, not as a readable word. Triggers note each chunk any writer
-  adds, changes, or deletes, and the next `search` or `retrieve` indexes those
-  first, 500 chunks per transaction. Writes of the same process run between the
-  batches of the chunks that waited when the read began. They then wait for one
-  last turn, which adds the chunks written meanwhile. Another process can write
-  between any two batches. The first read after a large load, or on a file made
-  before the index existed, takes longer: about a minute for 25,000 chunks. A
+  adds, changes, or deletes. For every 125 chunks an open store has written, the
+  insert that completes them indexes 125 after its own commit, so it takes
+  longer than the others. A document of 1,000 chunks indexes its own, 125 per
+  transaction. If that fails, the insert is still saved; a cancel or a timeout
+  during it reaches the caller although the insert is saved. The index keeps
+  the words in parts of 1,024 consecutive chunks, so a load writes at the end
+  of it and not all over it. The next `search` or `retrieve` indexes
+  the chunks still waiting, 500 per transaction. Writes of the same process run
+  between the batches of the chunks that waited when the read began. They then
+  wait for one last turn, which adds the chunks written meanwhile. Another
+  process can write between any two batches. The first read of a file made
+  before the index existed takes longer: about a minute for 25,000 chunks. A
   read-only file without the index, or with such notes pending, reads every
   chunk. An open store keeps the list of a namespace's current chunks (their
   ids and digests, no text, for at most 40,000 chunks) and reads it again after

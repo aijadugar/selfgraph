@@ -463,7 +463,7 @@ export function checkLease(lease: { store: object; until: number } | undefined, 
  * @param store (AutoCommit): the store.
  * @return (boolean): true inside a write on the store or its server graph.
  */
-function joinsWrite(store: AutoCommit): boolean {
+export function joinsWrite(store: AutoCommit): boolean {
   const scope = store.writeScope();
   return (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
 }

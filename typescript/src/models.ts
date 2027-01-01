@@ -440,7 +440,7 @@ export interface MergeRewrite {
   existed: boolean;
   /** True when the relation became a self-loop and was dropped. */
   dropped: boolean;
-  /** The evidence of a dropped relation, kept so unmerge restores it. */
+  /** The evidence of a dropped relation, or of a decision that moved, kept so unmerge restores it. */
   evidence: Evidence[];
   /** For each evidence row, the merges that carried it; empty when all were direct. */
   evidence_via: string[][];

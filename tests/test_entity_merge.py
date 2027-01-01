@@ -906,3 +906,71 @@ def test_unmerge_brings_back_a_decision_alternative_the_merge_folded():
     run(g.entities.unmerge(merged.merges[0].id))
 
     assert run(g.decisions.get(decision.id)).alternative_entities == options
+
+
+def test_2299_erase_reaches_the_decision_an_unmerge_gives_back():
+    for steps, left in (
+        ("a ann, merge, b anne", ["ann"]),
+        ("a ann, b anne, merge", ["ann"]),
+        ("hand ann, merge, b anne", ["ann"]),
+        ("a ann, hand anne, merge, b anne", ["ann", "anne"]),
+        ("a ann, b anne, c anne, merge", ["ann", "anne"]),
+        ("a ann, merge, b anne, c anne", ["ann", "anne"]),
+        ("a ann, merge, b anne, hand anne", ["ann", "anne"]),
+    ):
+        g = fresh_graph("src")
+        for name in ("Ann", "Anne"):
+            run(g.entities.create(name, "Person"))
+        for step in steps.split(", "):
+            if step == "merge":
+                [merge] = run(g.entities.merge("person:ann", "person:anne")).merges
+                continue
+            who, name = step.split()
+            pick = {"title": "Pick", "actor_entity": f"person:{name}", "rationale": who}
+            facts = {"entities": [{"type": "Person", "name": name.title()}], "decisions": [pick]}
+            run(g.insert.facts(facts, source_id=None if who == "hand" else who))
+        run(g.entities.unmerge(merge.id))
+        assert sorted(d.actor_entity for d in run(g.decisions.list()).items) == ["person:ann", "person:anne"], steps
+        run(g.sources.erase("b"))
+        assert sorted(d.actor_entity for d in run(g.decisions.list()).items) == [f"person:{n}" for n in left], steps
+
+
+@pytest.mark.parametrize("cut_off", ["merge", "unmerge"])
+def test_2299_erase_reaches_the_decision_after_a_merge_or_unmerge_cut_off_at_any_write(monkeypatch, cut_off):
+    def picked():
+        g = fresh_graph("src")
+        for source, name in (("a", "Ann"), ("b", "Anne")):
+            pick = {"title": "Pick", "actor_entity": f"person:{name.lower()}", "rationale": source}
+            facts = {"entities": [{"type": "Person", "name": name}], "decisions": [pick]}
+            run(g.insert.facts(facts, source_id=source))
+        if cut_off == "unmerge":
+            run(g.entities.merge("person:ann", "person:anne"))
+        return g
+
+    def undo(g):
+        [merge] = run(g.entities.merges("person:ann")).items
+        if merge.reverted_at is None:
+            run(g.entities.unmerge(merge.id))
+
+    def act(g):
+        run(g.entities.merge("person:ann", "person:anne")) if cut_off == "merge" else undo(g)
+
+    def left(g):
+        undo(g)
+        before = sorted(d.actor_entity for d in run(g.decisions.list()).items)
+        run(g.sources.erase("b"))
+        return before, [d.actor_entity for d in run(g.decisions.list()).items]
+
+    whole = (["person:ann", "person:anne"], ["person:ann"])
+    g = picked()
+    with cut_store_write(g, monkeypatch) as writes:
+        act(g)
+    assert left(g) == whole
+    for cut in range(len(writes) if AUTO_COMMIT else 0):
+        g = picked()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            act(g)
+        with suppress(NotFoundError):
+            act(g)
+        assert left(g) == whole, f"cut at write {cut}: {writes[cut]}"
+        run(g.close())

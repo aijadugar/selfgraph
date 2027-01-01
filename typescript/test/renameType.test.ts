@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { decisionId, embeddingId, preferenceId, relationId } from "../src/ids.js";
 import { ConflictError, NotFoundError, SelfGraph } from "../src/index.js";
+import { epochMicros, now } from "../src/internal/time.js";
 import { ANN_AT_ACME, forEachStore, freshGraphs, SINGLE_EMPLOYER, tempKuzu, worksAt } from "./helpers.js";
 
 async function staffed(g: SelfGraph): Promise<string> {
@@ -99,6 +100,54 @@ await forEachStore("maintenance.renameType", (spec) => {
     await expect(apply).rejects.toThrow(ConflictError);
     await expect(g.maintenance.renameType("LIKES", "prefers", { kind: "relation" })).rejects.toThrow(/reserved/);
     await expect(g.maintenance.renameType("LIKES", "X", { kind: "edge" as never })).rejects.toThrow(/kind must be/);
+  });
+
+  it("preserves the decision update window when a relation type is renamed", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Acme", "Company");
+    const first = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const other = await g.relations.create("person:ann", "KNOWS", "company:acme");
+    const decision = await g.decisions.create("Join", {
+      actor_entity: "person:ann",
+      outcome_entity: "company:acme",
+      status: "active",
+      steps: [first.id, other.id, first.id],
+    });
+    const untouched = await g.decisions.create("Consider", { steps: [first.id] });
+    const unaffected = await g.decisions.create("Know", { steps: [other.id] });
+    const completed = await g.decisions.update(decision.id, { status: "completed" });
+    const cutoff = now();
+    expect((await g.diff(decision.created_at, cutoff)).decisions_updated.map((t) => t.id)).toEqual([decision.id]);
+
+    const plan = await g.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation" });
+    expect(plan.decisions).toBe(2);
+    expect(epochMicros((await g.decisions.get(decision.id))!.updated_at)).toBe(epochMicros(completed.updated_at));
+    await g.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
+
+    const moved = relationId("person:ann", "EMPLOYED_BY", "company:acme");
+    const after = (await g.decisions.get(decision.id))!;
+    expect(epochMicros(after.created_at)).toBe(epochMicros(decision.created_at));
+    expect(epochMicros(after.updated_at)).toBe(epochMicros(completed.updated_at));
+    expect(after.status).toBe(completed.status);
+    expect(after.status_history).toEqual(completed.status_history);
+    expect([after.actor_entity, after.outcome_entity]).toEqual([decision.actor_entity, decision.outcome_entity]);
+    expect(after.steps.map((s) => [s.order, s.relation_id, s.from_entity, s.to_entity])).toEqual(
+      [moved, other.id, moved].map((rid, i) => [i, rid, "person:ann", "company:acme"]),
+    );
+    const untouchedAfter = (await g.decisions.get(untouched.id))!;
+    expect(epochMicros(untouchedAfter.updated_at)).toBe(epochMicros(untouched.created_at));
+    expect(untouchedAfter.steps.map((s) => s.relation_id)).toEqual([moved]);
+    expect(epochMicros((await g.decisions.get(unaffected.id))!.updated_at)).toBe(epochMicros(unaffected.updated_at));
+    const earlier = await g.diff(decision.created_at, cutoff);
+    expect(earlier.decisions_updated.map((t) => [t.id, epochMicros(t.updated_at)])).toEqual([
+      [decision.id, epochMicros(completed.updated_at)],
+    ]);
+    expect((await g.diff(cutoff)).decisions_updated).toEqual([]);
+
+    const edited = await g.decisions.update(decision.id, { summary: "Accepted" });
+    expect(epochMicros(edited.updated_at)).toBeGreaterThan(epochMicros(cutoff));
+    expect((await g.diff(cutoff)).decisions_updated.map((t) => t.id)).toEqual([decision.id]);
   });
 
   it.each(["works at", "employed by"])("preserves relation history when renamed to %s", async (type) => {

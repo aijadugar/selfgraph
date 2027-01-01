@@ -529,6 +529,23 @@ function suite(spec: StoreSpec): void {
     expect((await g.search("charge card", { kinds: ["passage"] })).hits.map((h) => h.kind)).toEqual(["passage"]);
   });
 
+  it("search breaks BM25 ties by id before applying k", async () => {
+    const g = open();
+    for (const id of ["place:b", "place:a"]) await g.entities.create("North depot", "Place", { id });
+    await g.entities.create("Container", "Thing", { id: "thing:c" });
+    await g.relations.create("place:b", "HOLDS", "thing:c");
+    await g.maintenance.decay({ dry_run: false });
+
+    const search = async (k: number) =>
+      (await g.search("North depot", { k, kinds: ["entity"], seeds: "bm25", rerank: "off" })).hits;
+    const first = await search(1);
+    const both = await search(2);
+    expect(both.map((h) => h.id)).toEqual(["place:a", "place:b"]);
+    expect(both[0]!.score).toBe(both[1]!.score);
+    expect(both[0]!.entity!.relevance!).toBeLessThan(both[1]!.entity!.relevance!);
+    expect(first).toEqual(both.slice(0, 1));
+  });
+
   it("search types include schema subtypes", async () => {
     const g = open({
       schema: { entities: [{ name: "Person" }, { name: "Manager", parent: "Person" }, { name: "Place" }] },

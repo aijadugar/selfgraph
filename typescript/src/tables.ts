@@ -26,6 +26,7 @@ const TYPE_NAMES = [
 ] as const;
 const TYPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^_|\[|array|range/, "string"],
+  [/(?<![a-z0-9_])(?:list|map|multiset|nested|record|row|struct|tuple|union|variant)\s*[<(]/, "string"],
   ...TYPE_NAMES.map(([names, mapped]) => [new RegExp(`(?<![a-z0-9_])(?:${names})(?![a-z0-9_])`), mapped] as const),
 ];
 const WORD = new RegExp(`[${ALNUM_CLASS}]+`, "gu");

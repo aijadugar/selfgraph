@@ -1170,6 +1170,18 @@ def _seed_scores(
     return scored
 
 
+_SeedKey = Callable[[tuple[Entity, float]], tuple]
+
+
+def _search_rank(pair: tuple[Entity, float]) -> tuple[float, str]:
+    """Order search candidates by score then id, as for the final hits.
+
+    @param pair (tuple[Entity, float]): an entity and its seed score.
+    @return (tuple[float, str]): the sort key.
+    """
+    return -pair[1], pair[0].id
+
+
 def _seed_rank(pair: tuple[Entity, float]) -> tuple[float, float, str]:
     """Order seeds best first: higher score, then higher stored relevance, then lower id.
 
@@ -1217,6 +1229,7 @@ async def _scan_seeds(
     keep: Callable[[Entity], bool] | None = None,
     accented: set[str] | frozenset[str] = frozenset(),
     favored: Callable[[Entity], bool] | None = None,
+    key: _SeedKey = _seed_rank,
 ) -> list[tuple[Entity, float]]:
     """Rank every entity as a seed, as _select_seeds does, streaming id-ordered pages.
 
@@ -1230,11 +1243,12 @@ async def _scan_seeds(
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
     @param accented (set[str] | frozenset[str]): the query's accented runs as written, also sent to seed_candidates.
     @param favored (Callable[[Entity], bool] | None): keep the entities it accepts before the others, or None.
+    @param key (_SeedKey): the ranking to use before applying k.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
 
-    def rank(pair: tuple[Entity, float]) -> tuple[bool, float, float, str]:
-        return favored is not None and not favored(pair[0]), *_seed_rank(pair)
+    def rank(pair: tuple[Entity, float]) -> tuple:
+        return favored is not None and not favored(pair[0]), *key(pair)
 
     entries = await _seed_index(graph, ns)
     if entries is not None and (as_of is None or not entries or entries[0][5] is not None):
@@ -1242,7 +1256,7 @@ async def _scan_seeds(
             entries = await _index_at(graph, ns, entries, as_of, valid or [], keep, query_tokens, exact)
             keep = None
         found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), as_of, k, rank)
-        found.sort(key=_seed_rank)
+        found.sort(key=key)
         return [(e.model_copy(deep=True), s) for e, s in found]
     stats = None
     kept: tuple[list[tuple[Entity, tuple[str, list[str]]]], int] | None = ([], 0)
@@ -1276,7 +1290,7 @@ async def _scan_seeds(
     async for page, docs in scored():
         found = await _live(graph, ns, _seed_scores(page, query_tokens, exact, stats, docs), as_of, k, rank)
         best = heapq.nsmallest(k, [*best, *found], key=rank)
-    return sorted(best, key=_seed_rank)
+    return sorted(best, key=key)
 
 
 async def _seed_index(graph: SelfGraph, ns: str) -> list[_SeedDoc] | None:
@@ -1475,7 +1489,7 @@ async def _live(
     scored: list[tuple[Entity, float]],
     as_of: AsOf | None,
     k: int,
-    rank: Callable[[tuple[Entity, float]], tuple] = _seed_rank,
+    rank: _SeedKey = _seed_rank,
 ) -> list[tuple[Entity, float]]:
     """Keep the best k scored entities, judging retirement by removed sources only until k survive, unless at as_of.
 
@@ -1484,7 +1498,7 @@ async def _live(
     @param scored (list[tuple[Entity, float]]): entities with their scores.
     @param as_of (AsOf | None): the time of the read, or None for now.
     @param k (int): the maximum number of entities to keep.
-    @param rank (Callable[[tuple[Entity, float]], tuple]): the sort key, lower first.
+    @param rank (_SeedKey): the sort key, lower first.
     @return (list[tuple[Entity, float]]): up to k pairs whose entity is not retired, best first.
     """
     if as_of is not None:
@@ -1560,7 +1574,14 @@ async def _embed(embedder, texts: list[str]) -> list[list[float]]:
 
 
 async def _embedding_seeds(
-    graph: SelfGraph, ns: str, query: str, k: int, as_of: AsOf | None, valid: list[Preference] | None, keep=None
+    graph: SelfGraph,
+    ns: str,
+    query: str,
+    k: int,
+    as_of: AsOf | None,
+    valid: list[Preference] | None,
+    keep=None,
+    rank: _SeedKey = _seed_rank,
 ) -> list[tuple[Entity, float]]:
     """Rank every entity by the embedder's similarity between its text and the query, best first.
 
@@ -1573,6 +1594,7 @@ async def _embedding_seeds(
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @param rank (_SeedKey): the ranking to use before applying k.
     @return (list[tuple[Entity, float]]): the entities with a positive similarity, with it.
     """
     embedder, cache = graph._embedder, graph._embeddings
@@ -1601,16 +1623,17 @@ async def _embedding_seeds(
         await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], vector) for eid, vector in fresh.items()})
         for eid, key in missing.items():
             cache.put((ns, eid), key, found[eid], evict=eid in fresh)
-        live = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k)
-        best = heapq.nsmallest(k, [*best, *live], key=_seed_rank)
+        live = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of, k, rank)
+        best = heapq.nsmallest(k, [*best, *live], key=rank)
     return best
 
 
-def _fuse(rankings: list[list[tuple[Entity, float]]], k: int) -> list[tuple[Entity, float]]:
+def _fuse(rankings: list[list[tuple[Entity, float]]], k: int, key: _SeedKey = _seed_rank) -> list[tuple[Entity, float]]:
     """Merge seed rankings by reciprocal rank fusion, so an entity high in either list ranks high.
 
     @param rankings (list[list[tuple[Entity, float]]]): the rankings, each best first.
     @param k (int): the maximum number of seeds to keep.
+    @param key (_SeedKey): the ranking to use before applying k.
     @return (list[tuple[Entity, float]]): the fused seeds with their fused scores, best first.
     """
     entities: dict[str, Entity] = {}
@@ -1619,7 +1642,7 @@ def _fuse(rankings: list[list[tuple[Entity, float]]], k: int) -> list[tuple[Enti
         for rank, (entity, _) in enumerate(ranking):
             entities[entity.id] = entity
             scores[entity.id] = scores.get(entity.id, 0.0) + 1.0 / (_RRF_K + rank + 1)
-    return heapq.nsmallest(k, ((entities[eid], score) for eid, score in scores.items()), key=_seed_rank)
+    return heapq.nsmallest(k, ((entities[eid], score) for eid, score in scores.items()), key=key)
 
 
 async def _seed(
@@ -1631,7 +1654,7 @@ async def _seed(
     as_of: AsOf | None,
     valid: list[Preference] | None,
     keep: Callable[[Entity], bool] | None = None,
-    code: bool = False,
+    for_search: bool = False,
     ranked: dict[str, dict[str, float]] | None = None,
     lead: bool = False,
 ) -> tuple[list[tuple[Entity, float]], str, set[str]]:
@@ -1645,7 +1668,7 @@ async def _seed(
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
-    @param code (bool): also split the query's camelCase words, as search does.
+    @param for_search (bool): split camelCase words and break score ties by id for search.
     @param ranked (dict[str, dict[str, float]] | None): filled with the lexical score of each entity the BM25 ranking
         kept, under "words", and its embedder similarity, under "embedding", for _seed_parts.
     @param lead (bool): leave out the entities the lexical ranking matched only on a number standing alone in a
@@ -1653,11 +1676,12 @@ async def _seed(
     @return (tuple[list[tuple[Entity, float]], str, set[str]]): the entities with their scores, best first, the tier
         that ran, and the query tokens they were matched on.
     """
-    tokens, exact, tier = _search_tokens(_code_words(query) if code else query), _short_tokens(query), "bm25"
+    key = _search_rank if for_search else _seed_rank
+    tokens, exact, tier = _search_tokens(_code_words(query) if for_search else query), _short_tokens(query), "bm25"
     if seeds != "bm25" and graph.schema is not None:
         tokens, tier = expand_tokens(tokens, graph.schema, _tokens), "synonyms"
     scored = (
-        await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query))
+        await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query), key=key)
         if tokens or exact
         else []
     )
@@ -1668,16 +1692,16 @@ async def _seed(
 
         if len(scored) == k and not all(holds_word(e) for e, _ in scored):
             scored = await _scan_seeds(
-                graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query), holds_word
+                graph, ns, tokens, k, exact, as_of, valid, keep, _accented_runs(query), holds_word, key
             )
         scored = [pair for pair in scored if holds_word(pair[0])] or scored
     if ranked is not None:
         ranked["words"] = {e.id: score for e, score in scored}
     if seeds == "embeddings" and graph._embedder is not None:
-        embedded = await _embedding_seeds(graph, ns, query, k, as_of, valid, keep)
+        embedded = await _embedding_seeds(graph, ns, query, k, as_of, valid, keep, key)
         if ranked is not None:
             ranked["embedding"] = {e.id: score for e, score in embedded}
-        scored = _fuse([scored, embedded], k)
+        scored = _fuse([scored, embedded], k, key)
         tier = "embeddings"
     return scored, tier, tokens
 
@@ -2468,8 +2492,8 @@ async def _decisions_at(graph: SelfGraph, ns: str, as_of: AsOf | None) -> list[D
     @param as_of (AsOf | None): the time of the read, or None for now.
     @return (list[DecisionTrace]): the decisions, by id.
     """
-    ids = [row["id"] async for rows in _ops.scan_nodes(graph.store, ns, L_TRACE) for row in rows]
-    return _traces_at(await _ops.get_traces(graph.store, ns, ids), as_of)
+    rows = [row async for page in _ops.scan_nodes(graph.store, ns, L_TRACE) for row in page]
+    return _traces_at(await _ops.decode_traces(graph.store, ns, rows), as_of)
 
 
 def _decision_text(d: DecisionTrace) -> str:
@@ -4893,7 +4917,9 @@ async def search(
         sourced = None if source_ids is None else await _sourced(graph, ns, source_ids, as_of)
         keep = _keep(_type_keep(graph, types), sourced)
         ranked: dict[str, dict[str, float]] = {}
-        scored, tier, tokens = await _seed(graph, ns, query, k, seeds, asked, valid, keep, code=True, ranked=ranked)
+        scored, tier, tokens = await _seed(
+            graph, ns, query, k, seeds, asked, valid, keep, for_search=True, ranked=ranked
+        )
         for e, score in scored:
             folded, doc = _entity_doc(e)
             parts = _seed_parts(e, ranked, tokens, _short_tokens(query)) if explain else None

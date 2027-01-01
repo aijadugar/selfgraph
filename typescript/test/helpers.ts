@@ -145,7 +145,7 @@ export const STORE_SPECS: StoreSpec[] = [
     name: "kuzu",
     label: "ladybug",
     transactional: false,
-    make: () => new LadybugStore(LADYBUG_PATH, { buffer_pool_size: 256 << 20 }),
+    make: () => new LadybugStore(LADYBUG_PATH, { buffer_pool_size: 512 << 20 }),
   },
   {
     name: "sqlite",

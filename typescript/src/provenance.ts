@@ -497,13 +497,15 @@ export async function moveSource(
   if (!canMove(held, taken, sourceId, targetId)) return false;
   if (await holdsMore(runner, ns, old, sourceId, target)) return false;
   const evidence = await versionEvidence(runner, ns, old, sourceId);
+  const targets = ops.dedupList(evidence.map((row) => row.target_id as string));
+  await ops.lockHubs(runner, ns, targets);
+  await ops.dropWitnesses(runner, ns, targets);
   const since =
     target === null || target.replaced_by
       ? await copyVersion(runner, ns, source, target, next, targetId, evidence)
       : await makeCurrent(runner, ns, target, await copyEvidence(runner, ns, evidence, next, targetId));
   const history = [...replacements(source), { at: since, by: targetId, known_at: since, until: null }];
   const mark = { ...source, replaced_at: since, replaced_by: targetId, replacements_json: dumps(history) };
-  const targets = ops.dedupList(evidence.map((row) => row.target_id as string));
   const support = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets);
   const live = await ops.liveSources(runner, ns, support, new Map([[sourceId, mark]]));
   await ops.writeSourceCounts(runner, ns, new Map(targets.map((t) => [t, live.get(t)?.size ?? 0])));

@@ -410,6 +410,20 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
   missing or the count changed since, the write reads all the evidence and
   counts again. So an insert that names a much-mentioned entity costs the same
   as any other insert.
+- An edit, a retirement, and a text saved again work the same way for an entity
+  with 16 or more sources: the write reads only the evidence of the source that
+  changes, and stores the `SourceCountWitness` again as its last step. These
+  writes lock the entity first, so two of them that change it at once both
+  count.
+- These still read more with every source that states the same thing:
+  - an edit or a retirement of a source that gave the entity a property value,
+    and one of any source of an entity that holds an alias a source added;
+  - an edit or a retirement that touches a relation, preference, or decision
+    that many sources state, and a sync that moves a renamed source;
+  - `sources.erase`;
+  - the first write after the witness is missing or no longer matches, and one
+    that goes back to an earlier text that now names the entity for the first
+    time, which read all the evidence once.
 - Evidence from a [replaced or removed](inserting.md#replacing-a-source) source
   version stays listed but no longer counts in `source_count`, so a source that
   is removed, or replaced by text that no longer states the fact, stops

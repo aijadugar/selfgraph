@@ -858,6 +858,15 @@ def test_obsidian_vault_numbers_names_that_collide_after_the_cut():
     assert all(len(path.encode("utf-8")) <= 255 for path in notes)
 
 
+def test_obsidian_vault_keeps_a_multi_line_summary_in_its_list_item():
+    g = fresh_graph("vault-lines")
+    summary, rationale = "Faster\n\n# Risks\n- cost", "First\r\nSecond"
+    run(g.decisions.create("Move", summary=summary, rationale=rationale))
+    assert run(g.export_obsidian())["decisions/Move.md"].endswith(
+        "# Move\n\n- Summary: Faster\n\n  # Risks\n  - cost\n- Rationale: First\n  Second\n"
+    )
+
+
 def test_obsidian_vault_writes_a_note_per_entity_and_decision():
     g = fresh_graph("vault")
     run(
