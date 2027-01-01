@@ -326,13 +326,16 @@ def test_sqlite_store_cancelled_while_its_commit_is_queued_still_commits(tmp_pat
     gate = threading.Event()
 
     async def cancel_before_commit():
+        queued = asyncio.Event()
+
         async def write():
             async with store.transaction() as tx:
                 await tx.upsert_node("ns", "Entity", "x:y", {"id": "x:y", "ns": "ns"})
                 store._worker.submit(gate.wait)
+                queued.set()
 
         task = asyncio.create_task(write())
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(queued.wait(), 10)
         task.cancel()
         await asyncio.sleep(0.05)
         gate.set()

@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -486,6 +487,26 @@ def _kuzu_version(kuzu: ModuleType) -> object:
         return None
 
 
+def _clear_tracebacks(exc: BaseException | None) -> None:
+    """Clear frame references from an exception chain so a cancelled call releases its prepared statement.
+
+    @param exc (BaseException | None): the discarded exception, if any.
+    @return (None): nothing.
+    """
+    seen: set[int] = set()
+    stack = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if cur.__traceback__ is not None:
+            traceback.clear_frames(cur.__traceback__)
+            cur.__traceback__ = None
+        stack.append(cur.__cause__)
+        stack.append(cur.__context__)
+
+
 def _release_store(key: object) -> None:
     """Release one open-store reference, closing the cached database once the last store lets it go.
 
@@ -900,9 +921,11 @@ class KuzuStore(AutoCommitStore):
                 @param _t (Future[None]): the path-lock token to release.
                 @return (None): nothing.
                 """
-                if not done.cancelled():
-                    done.exception()
-                _t.set_result(None)
+                try:
+                    if not done.cancelled():
+                        _clear_tracebacks(done.exception())
+                finally:
+                    _t.set_result(None)
 
             work.add_done_callback(_release)
             raise

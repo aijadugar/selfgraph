@@ -296,7 +296,9 @@ absorbed id would fold them, so unmerging restores them too.
 - Puts a relation from before the merge back to its earlier revision, when only the merge
   wrote after it, nothing certified the merge's version, and nothing else backs it. A
   certification the merge ended comes back with it. One the merge made current again goes
-  back retired.
+  back retired, and what current sources stated of it since is then applied as if there had
+  been no merge: it comes back only if that would have brought it back, and `max_count` is
+  settled under the graph's `contradiction` mode.
 - Never brings back a fact a [replaced source](inserting.md#replacing-a-source) withdrew
   or [`relations.end`](resources.md#ending-a-relation) ended.
   One stated by hand after that stays current.
@@ -370,7 +372,7 @@ current, and each moved one gets a `contradiction` warning that names the other;
 the LLM judge does not run. Values that differ under one preference key get
 `preference_value_changed`. `off` keeps both with no warning. When an insert joins
 stored entities, conflicts between them stay current with the same warnings in
-every mode but `off`. Unmerge writes facts back with checks off in every mode.
+every mode but `off`. Unmerge writes the facts the merge moved back with checks off in every mode.
 
 - Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
 - Their types must be compatible as for a resolver merge: the same, or related

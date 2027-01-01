@@ -323,7 +323,10 @@ export class Entities extends Resource {
    * @return (UnmergeResult): the reverted record, the recreated entity, the survivor, and what moved back.
    */
   async unmerge(mergeId: string): Promise<UnmergeResult> {
-    return this.graph.write((tx, ns) => unmerge(tx, ns, mergeId, this.graph.caps()));
+    return this.graph.write((tx, ns) => {
+      const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
+      return unmerge(tx, ns, mergeId, caps, contradiction);
+    });
   }
 
   /**
