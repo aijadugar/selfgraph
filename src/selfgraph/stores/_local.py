@@ -860,7 +860,7 @@ class LocalHydraDBStore(HydraDBStore):
         @param setup (bool): create the folder's missing parts; False only reads a folder that has its token.
         """
         self.folder, self.start = folder, bool(start)
-        self._scope: dict[str, Any] = {"database": database, "tenant": tenant, "sub_tenant": sub_tenant}
+        self._database_options: dict[str, Any] = {"database": database, "tenant": tenant, "sub_tenant": sub_tenant}
         if setup or not os.path.exists(os.path.join(folder, "auth-token")):
             node_token(folder)
         if start == "volume":
@@ -879,7 +879,7 @@ class LocalHydraDBStore(HydraDBStore):
         super().__init__(
             f"bolt://127.0.0.1:{port}",
             auth=_read_token(self.folder),
-            **self._scope,
+            **self._database_options,
             encrypted=True,
             trusted_certificates=TrustCustomCAs(node_cert(self.folder)),
         )

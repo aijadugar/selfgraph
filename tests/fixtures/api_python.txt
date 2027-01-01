@@ -1252,6 +1252,7 @@ selfgraph.SQLiteStore: class(AutoCommitStore)
   .delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int
   .edge_versions(self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]) -> list[dict] | None
   .entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]
+  .evidence_sources(self, ns: str, ids: list[str], unlisted: list[str]) -> dict[str, set[str]]
   .get_current_edge(self, ns: str, id: str) -> dict | None
   .get_node(self, ns: str, label: str, id: str) -> dict | None
   .initialize(self) -> None
@@ -1266,6 +1267,7 @@ selfgraph.SQLiteStore: class(AutoCommitStore)
   .passage_orders(self, chunks: list[int]) -> dict[int, bytes]
   .read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]
   .read_snapshot(self)
+  .relation_counts(self, ns: str, ids: list[str], most: int) -> dict[str, int]
   .remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None
   .run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: object) -> CypherResult
   .transaction(self)

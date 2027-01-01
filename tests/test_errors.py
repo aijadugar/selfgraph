@@ -178,6 +178,165 @@ def test_falkordb_warns_once_when_it_cannot_read_the_resultset_size(monkeypatch,
     ]
 
 
+@pytest.fixture
+def lease_client(request):
+    def client():
+        store = HydraDBStore(CLOSED_PORT)
+        store._lease = AsyncMock(return_value=None)
+        store._set_lease = AsyncMock(return_value=True)
+        store._free_lease = AsyncMock()
+        store._fetch = AsyncMock()
+        request.addfinalizer(lambda: run(store.close()))
+        return store
+
+    return client
+
+
+_DRAIN_FAILURES = ("query_failed", "write_conflict", "no_reply")
+
+
+def _drain_error(kind):
+    return {
+        "query_failed": StoreError("boom", code="query_failed"),
+        "write_conflict": TransientError("lost", code="write_conflict"),
+        "no_reply": StoreError("the server sent no reply within 1 seconds", code="store_unreachable"),
+    }[kind]
+
+
+def test_a_joined_write_during_the_final_drain_reaches_hydradb(lease_client):
+    async def write(outcome):
+        store, sent_ids = lease_client(), []
+        mixed, kind = outcome.startswith("mixed_"), outcome.removeprefix("mixed_")
+        draining = asyncio.Event()
+
+        async def child():
+            async with store.transaction() as tx:
+                await draining.wait()
+                await tx.upsert_node("ns", "Source", "late", {"id": "late"})
+
+        async def send(_query, params=None):
+            sids = [row["sid"] for row in (params or {}).get("rows", ()) if "sid" in row]
+            sent_ids.extend(sids)
+            if mixed and sids == ["first"]:
+                raise _drain_error("query_failed")
+            first = not draining.is_set()
+            draining.set()
+            await task
+            if first and kind != "ok":
+                raise _drain_error(kind)
+
+        store._fetch.side_effect = send
+        try:
+            async with store.transaction() as tx:
+                await tx.upsert_node("ns", "Source", "first", {"id": "first"})
+                if mixed:
+                    await tx.upsert_node("ns", "Source", "second", {"id": "second"})
+                task = asyncio.create_task(child())
+        except StoreError as raised:
+            assert kind != "ok" and raised.code == _drain_error(kind).code
+        else:
+            assert kind == "ok"
+        await task
+        async with store.transaction():
+            pass
+        return sent_ids
+
+    for outcome in ("ok", *_DRAIN_FAILURES, "mixed_write_conflict", "mixed_no_reply"):
+        mixed, kind = outcome.startswith("mixed_"), outcome.removeprefix("mixed_")
+        expected = ["first", "second"] if mixed else ["first", "late"] if kind in ("ok", "query_failed") else ["first"]
+        assert run(asyncio.wait_for(write(outcome), 5)) == expected, outcome
+
+
+def test_only_terminal_read_drain_errors_stop_later_hydradb_writes(lease_client):
+    async def write(outcome):
+        store, sent_ids = lease_client(), []
+        draining, queued = asyncio.Event(), asyncio.Event()
+
+        async def send(_query, params=None):
+            first = not draining.is_set()
+            sent_ids.extend(row["sid"] for row in (params or {}).get("rows", ()) if "sid" in row)
+            if first:
+                draining.set()
+                await queued.wait()
+                raise _drain_error(outcome)
+
+        store._fetch.side_effect = send
+        with pytest.raises(StoreError) as raised:
+            async with store.transaction() as tx:
+                await tx.upsert_node("ns", "Source", "first", {"id": "first"})
+                reader = asyncio.create_task(store.node_exists("ns", "Source", "first"))
+                await draining.wait()
+                await tx.upsert_node("ns", "Source", "second", {"id": "second"})
+                queued.set()
+                with pytest.raises(StoreError):
+                    await reader
+        assert raised.value.code == _drain_error(outcome).code
+        return sent_ids
+
+    for outcome in _DRAIN_FAILURES:
+        sent = run(asyncio.wait_for(write(outcome), 5))
+        assert sent == (["first", "second"] if outcome == "query_failed" else ["first"]), outcome
+
+
+@pytest.mark.parametrize("case", ["same_client", "second_client", "queued_before_release"])
+def test_a_joined_hydradb_write_cannot_escape_its_lease(lease_client, case):
+    owner = lease_client()
+    client = owner if case == "same_client" else lease_client()
+    queued_before = case == "queued_before_release"
+
+    async def write():
+        joined, released = asyncio.Event(), asyncio.Event()
+
+        async def child():
+            async with client.transaction() as tx:
+                if queued_before:
+                    await tx.upsert_node("ns", "Source", "x", {"id": "x"})
+                joined.set()
+                await released.wait()
+                with pytest.raises(StoreError) as snap:
+                    async with client.read_snapshot() as reader:
+                        await reader.run_cypher("MATCH (n) RETURN n")
+                assert snap.value.code == "inconsistent_snapshot"
+                if not queued_before:
+                    await tx.upsert_node("ns", "Source", "x", {"id": "x"})
+
+        async def background():
+            await released.wait()
+            async with client.transaction() as tx:
+                await tx.upsert_node("ns", "Source", "fresh", {"id": "fresh"})
+
+        async with owner.transaction():
+            task = asyncio.create_task(child())
+            bg = asyncio.create_task(background())
+            await asyncio.wait_for(joined.wait(), 5)
+        if queued_before:
+            async with client.transaction():
+                pass
+        released.set()
+        with pytest.raises(TransientError) as raised:
+            await task
+        assert raised.value.code == "write_conflict"
+        await bg
+        client._fetch.assert_awaited_once()
+        assert client._set_lease.await_count == (2 if case in ("same_client", "queued_before_release") else 1)
+
+    run(write())
+
+
+def test_a_second_hydradb_client_stops_when_the_write_lease_expires(monkeypatch, lease_client):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 0)
+    first, second = lease_client(), lease_client()
+
+    async def write():
+        async with first.transaction(), second.transaction() as tx:
+            await tx.run_cypher("CREATE (:Late)")
+
+    with pytest.raises(TransientError) as caught:
+        run(write())
+    assert caught.value.code == "write_conflict"
+    second._fetch.assert_not_called()
+
+
 def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
     sent = []
 
@@ -186,10 +345,22 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
             sent.append(query)
             return types.SimpleNamespace(header=[], result_set=[])
 
-    async def write(store):
+    async def write(store, renewal):
         async with store.transaction():
             await store.run_cypher("CREATE (:First)")
             await asyncio.sleep(0.4)
+            second = _busy_falkordb(monkeypatch, Graph())
+
+            async def joined():
+                async with second.transaction() as tx:
+                    await tx.run_cypher("CREATE (:Joined)")
+
+            if renewal == 1:
+                await joined()
+            else:
+                with pytest.raises(TransientError) as lost:
+                    await joined()
+                assert lost.value.code == "write_conflict"
             await store.run_cypher("CREATE (:Late)")
 
     async def read(store):
@@ -208,12 +379,12 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
         store._db.connection = types.SimpleNamespace(execute_command=reply)
         sent.clear()
         if renewal == 1:
-            run(write(store))
+            run(write(store, renewal))
             run(read(store))
-            assert sent == ["CREATE (:First)", "CREATE (:Late)"]
+            assert sent == ["CREATE (:First)", "CREATE (:Joined)", "CREATE (:Late)"]
             continue
         with pytest.raises(TransientError) as caught:
-            run(write(store))
+            run(write(store, renewal))
         assert (caught.value.code, str(caught.value)) == (
             "write_conflict",
             "lost the write lease on FalkorDB graph selfgraph, so another writer may hold it; retry the write",

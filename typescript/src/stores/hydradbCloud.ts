@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -25,6 +24,7 @@ import {
   ENTITY_KEYS_DONE,
   graphProperties,
   LOOKUP_INDEXES,
+  withLease,
 } from "./cypherPrimitives.js";
 
 export const CLOUD_URI = "https://api.hydradb.com";
@@ -47,7 +47,6 @@ const ERROR_CODES: Record<number, ErrorCode> = {
   404: "database_not_found",
   413: "write_too_large",
 };
-const held = new AsyncLocalStorage<{ store: HydraDBCloudStore; until: number }>();
 
 export interface HydraDBCloudStoreOptions {
   api_key: string;
@@ -250,7 +249,7 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
 
   /** Fail when the write lease this store holds has expired or passed to another writer. */
   override requireLease(): void {
-    checkLease(held.getStore(), this, `HydraDB database ${this.target.database}`);
+    checkLease(this.writeScope(), `HydraDB database ${this.target.database}`);
   }
 
   /**
@@ -272,7 +271,7 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
       await sleep(pause);
       sent = performance.now();
     }
-    const state = { store: this, until: sent + WRITE_LEASE_MS };
+    const state = { until: sent + WRITE_LEASE_MS };
     let renewing = false;
     const renew = setInterval(() => {
       if (renewing || !state.until) return;
@@ -292,7 +291,7 @@ export class HydraDBCloudStore extends autoCommit(CypherPrimitives) implements G
     }, WRITE_LEASE_MS / 3);
     renew.unref();
     try {
-      return await held.run(state, fn);
+      return await withLease(this.writeScope(), state, fn);
     } finally {
       clearInterval(renew);
       await this.send(this.encode(LEASE_FREE, lease)).catch(() => undefined);

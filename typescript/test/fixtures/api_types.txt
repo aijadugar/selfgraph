@@ -477,6 +477,8 @@ type src/index.ts GraphPrimitives
   .seedCandidates?: ((ns: string, terms: readonly string[]) => Promise<Props[]>) | undefined
   .answerCandidates?: ((ns: string, keys: string[], every: boolean) => Promise<Props[]>) | undefined
   .passageIndex?: ((ns: string, words: readonly string[]) => Promise<PassageIndex | null>) | undefined
+  .evidenceSources?: ((ns: string, ids: readonly string[], unlisted: readonly string[]) => Promise<Map<string, Set<string>>>) | undefined
+  .relationCounts?: ((ns: string, ids: readonly string[], most: number) => Promise<Map<string, number>>) | undefined
   .passageOrders?: ((chunks: readonly number[]) => Promise<Map<number, Uint32Array<ArrayBufferLike>>>) | undefined
   .passageHolders?: ((ns: string, names: readonly string[][], most: number) => Promise<Set<number>[]>) | undefined
   .answerVocabulary?: ((ns: string) => Promise<AnswerVocabulary>) | undefined

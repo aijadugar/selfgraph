@@ -225,6 +225,27 @@ def test_precheck_leaves_out_a_vitest_test_with_only_a_blank_line_added_after_it
     assert load_precheck()._changed_ts_tests([("M", path)], "HEAD") == {path: ["new"]}
 
 
+@pytest.mark.parametrize("call", ["it.each([", "test.each([", "it.each<[string, () => number]>(["])
+def test_precheck_names_the_vitest_test_whose_multi_line_table_changed(repo, monkeypatch, call):
+    path = "typescript/test/a.test.ts"
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    source = (
+        'it("above", () => {\n  text.match(/`/);\n  run(`\nit.each([\n  1,\n])("quoted %s", () => {});\n`);\n  check(1);\n});\n'
+        f'{call}\n  [":)", size(1), /\\(/], // :(\n  ["b", size(2)],\n] as const)("sizes %s", (a, b) => {{\n}});\n'
+        'describe.each([\n  "x",\n])("suite %s", () => {\n  setup(1);\n  it("below", () => {\n  });\n});\n'
+    )
+    (repo / path).write_text(source)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "old tests")
+    monkeypatch.setenv("PRECHECK_REPO", str(repo))
+    (repo / path).write_text(source.replace("size(2)", "size(3)"))
+    assert load_precheck()._changed_ts_tests([("M", path)], "HEAD") == {path: ["sizes %s"]}
+    (repo / path).write_text(source.replace("check(1)", "check(2)"))
+    assert load_precheck()._changed_ts_tests([("M", path)], "HEAD") == {path: ["above"]}
+    (repo / path).write_text(source.replace("setup(1)", "setup(2)"))
+    assert load_precheck()._changed_ts_tests([("M", path)], "HEAD") == {}
+
+
 def test_precheck_judges_each_vitest_file_and_title_on_its_own_run(monkeypatch, tmp_path):
     precheck = load_precheck()
     repo, base = tmp_path / "repo", tmp_path / "base"

@@ -492,6 +492,17 @@ def test_spacy_model_hint_names_the_running_python(monkeypatch, platform, python
     assert "run " + hint.format("-m spacy download en_core_web_sm") in warning.message
 
 
+def test_a_name_a_text_repeats_is_turned_into_an_id_once(monkeypatch):
+    folded, real = [], _ids._fold_name
+    monkeypatch.setattr(_ids, "_fold_name", lambda name: folded.append(name) or real(name))
+    for times in (2, 40):
+        name = f"Repeated Times{times}"
+        folded.clear()
+        g = fresh_graph("repeats", extraction="regex")
+        run(g.insert.text(f"{name} met Bob Jones. " * times))
+        assert folded.count(name) == 1
+
+
 def test_basic_extraction_is_logged_once_per_graph_but_warned_on_every_insert(caplog):
     g = fresh_graph("logged-once", extraction="regex")
     results = [run(g.insert.text(f"Acme acquired Globex in 北京 {i}.")) for i in range(3)]

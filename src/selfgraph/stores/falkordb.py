@@ -8,7 +8,6 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
 from typing import Any
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
@@ -34,6 +33,7 @@ from ._cypher import (
     check_lease,
     check_read_timeout,
     graph_properties,
+    with_lease,
     within,
 )
 
@@ -53,7 +53,6 @@ _WRITE_LEASE_MS = 10_000
 _WRITE_WAIT = 5.0
 _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
 _RENEW = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0"
-_HELD: ContextVar[tuple[FalkorDBStore, dict[str, float]] | None] = ContextVar("falkordb_lease", default=None)
 
 _log = logging.getLogger(__name__)
 
@@ -230,7 +229,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
 
         @return (None): nothing; raises TransientError with code write_conflict.
         """
-        check_lease(_HELD.get(), self, f"FalkorDB graph {self._graph_name}")
+        check_lease(self._scope(), f"FalkorDB graph {self._graph_name}")
 
     @asynccontextmanager
     async def _hold_writers(self) -> AsyncIterator[None]:
@@ -250,14 +249,13 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
                 )
             await asyncio.sleep(0.02)
         state = {"until": sent + _WRITE_LEASE_MS / 1000}
-        held = _HELD.set((self, state))
         done = asyncio.Event()
         renew = asyncio.create_task(self._renew_lease(key, token, state, done))
         try:
-            yield
+            with with_lease(self._scope(), state):
+                yield
         finally:
             done.set()
-            _HELD.reset(held)
             await self._release_writers(key, token, renew)
 
     async def _release_writers(self, key: str, token: str, renew: asyncio.Task[None]) -> None:

@@ -981,6 +981,8 @@ const KEPT: Evidence = evidenceOf({ source_id: "", source_version: ":kept" });
 /** The record of a hand update to a preference or decision that only sources state. */
 export const EDITED: Evidence = evidenceOf({ source_id: "", source_version: ":edited" });
 
+export const UNLISTED: readonly string[] = [HAND, ENDED, KEPT, EDITED].map((record) => record.source_version);
+
 /**
  * Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
  * relations.end ended what the hand write stated, which keeps the relation only until that end, KEPT for an

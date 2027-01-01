@@ -37,10 +37,12 @@ from ._cypher import (
     bolt_failure,
     check_read_timeout,
     count_of,
+    lease_for,
     query_error,
     records_to_result,
     require_keys,
     where_after,
+    with_lease,
     within,
 )
 from ._docrows import docs, edge_row, first_doc, merged_current_edge, parse_doc
@@ -56,7 +58,7 @@ _PROP_IN_KEYS = 512
 _PROP_IN_BATCH = 170
 _PARALLEL = 32
 _SEEK_CHUNK = 32
-_QUEUING: ContextVar[HydraDBStore | None] = ContextVar("selfgraph_hydradb_queuing", default=None)
+_QUEUES: ContextVar[tuple[_WriteQueue, ...]] = ContextVar("selfgraph_hydradb_queues", default=())
 _SCALARS = (str, int, float, bool)
 _MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 _MAX_WRITE_BYTES = _MAX_MESSAGE_BYTES - 64 * 1024
@@ -520,6 +522,26 @@ _LEASE_ID = _sk("", "selfgraph:write-lock")
 _INIT_ID = _sk("", "selfgraph:init")
 
 
+def _stops_drain(exc: BaseException | None) -> bool:
+    """Whether a drain failure must stop further queued writes from being sent.
+
+    @param exc (BaseException | None): the failure to inspect.
+    @return (bool): True for a read timeout or a lost write lease.
+    """
+    return exc is not None and (NO_REPLY in str(exc) or (isinstance(exc, StoreError) and exc.code == "write_conflict"))
+
+
+class _WriteQueue:
+    def __init__(self, store: HydraDBStore) -> None:
+        self.store: HydraDBStore | None = store
+        self.queued: list[tuple[str, dict, frozenset[int], frozenset[int]]] = []
+        self.dirty: set[int] = set()
+        self.retiring: set[int] = set()
+        self.pending_nodes: set[tuple[str, int]] = set()
+        self.failure: BaseException | None = None
+        self.draining = asyncio.Lock()
+
+
 class HydraDBStore(AutoCommitStore):
     isolates_processes = True
     parallel_reads = 4
@@ -557,16 +579,8 @@ class HydraDBStore(AutoCommitStore):
         self._uri = uri
         self._has_auth = credentials is not None
         self._database = database or "default"
-        self._queued: list[tuple[str, dict, frozenset[int], frozenset[int]]] = []
-        self._dirty: set[int] = set()
-        self._retiring: set[int] = set()
-        self._pending_nodes: set[tuple[str, int]] = set()
         self._keyed: dict[tuple[str, str], bool] = {}
-        self._failure: BaseException | None = None
-        self._draining = asyncio.Lock()
         self._lease_seen: tuple[tuple[int, str], float] | None = None
-        self._lease_lost = False
-        self._lease_until: float | None = None
         self._fence = 0
 
     def _session(self):
@@ -610,16 +624,24 @@ class HydraDBStore(AutoCommitStore):
         await self._drain_for(reads)
         return await self._exec(query, params)
 
+    def _queue(self) -> _WriteQueue | None:
+        """Find this client's queue in the current transaction, skipping completed writes.
+
+        @return (_WriteQueue | None): the active queue, if any.
+        """
+        return next((queue for queue in reversed(_QUEUES.get()) if queue.store is self), None)
+
     async def _drain_for(self, reads: Iterable[int] | None) -> None:
         """Run the queued writes a statement can see, when this task's write transaction queued them.
 
         @param reads (Iterable[int] | None): the only ids the statement reads, or None for every id.
         @return (None): nothing.
         """
-        if _QUEUING.get() is self and (
-            self._draining.locked() or (self._queued and (reads is None or not self._dirty.isdisjoint(reads)))
+        queue = self._queue()
+        if queue is not None and (
+            queue.draining.locked() or (queue.queued and (reads is None or not queue.dirty.isdisjoint(reads)))
         ):
-            await self._drain()
+            await self._drain(queue)
 
     async def run_cypher(
         self,
@@ -668,8 +690,8 @@ class HydraDBStore(AutoCommitStore):
 
         @return (None): nothing; raises TransientError with code write_conflict.
         """
-        expired = self._lease_until is not None and asyncio.get_running_loop().time() >= self._lease_until
-        if self._lease_lost or expired:
+        state = lease_for(self._scope())
+        if state is not None and (state.get("closed") or asyncio.get_running_loop().time() >= state["until"]):
             raise TransientError(
                 f"HydraDB database {self._database} write lease was taken over by another writer",
                 code="write_conflict",
@@ -725,37 +747,45 @@ class HydraDBStore(AutoCommitStore):
         @param current (bool): the write holds a current version, so it runs after the retirements queued before it.
         @return (None): nothing.
         """
-        if _QUEUING.get() is not self:
+        queue = self._queue()
+        if queue is None:
             await self._exec(query, params)
             return
+        self._require_lease()
         writes = frozenset(writes)
-        before = (w for _, _, w, _ in self._queued) if after_all else ()
-        self._queued.append((query, params, writes, frozenset(needs).union(self._retiring if current else (), *before)))
+        before = (w for _, _, w, _ in queue.queued) if after_all else ()
+        queue.queued.append((query, params, writes, frozenset(needs).union(queue.retiring if current else (), *before)))
         if retires:
-            self._retiring.update(writes)
-        self._dirty.update(writes, marks)
+            queue.retiring.update(writes)
+        queue.dirty.update(writes, marks)
 
-    def _take_queued(self) -> list[tuple[str, dict, frozenset[int], frozenset[int]]]:
+    def _take_queued(self, queue: _WriteQueue) -> list[tuple[str, dict, frozenset[int], frozenset[int]]]:
         """Empty the write queue and what reads track about it.
 
+        @param queue (_WriteQueue): the queue of this transaction.
         @return (list[tuple[str, dict, frozenset[int], frozenset[int]]]): the queued writes.
         """
-        queued, self._queued = self._queued, []
-        self._dirty.clear()
-        self._retiring.clear()
-        self._pending_nodes.clear()
+        queued, queue.queued = queue.queued, []
+        queue.dirty.clear()
+        queue.retiring.clear()
+        queue.pending_nodes.clear()
         return queued
 
-    async def _drain(self) -> None:
+    async def _drain(self, queue: _WriteQueue) -> None:
         """Run the queued writes in waves, up to _PARALLEL writes at a time, one wave after another.
 
         A failure is also kept for the transaction to raise, so it is never lost to a caller that drops it.
 
-        @return (None): nothing; raises the first error of the first wave that fails, skipping later waves, or its read
-            timeout when it has one, since that write may have landed and must not be retried.
+        @param queue (_WriteQueue): the queue of this transaction.
+        @return (None): nothing; stops at the first failing batch. Raise a no-reply timeout first, then a write
+            conflict, otherwise the first error in the batch.
         """
-        async with self._draining:
-            queued = self._take_queued()
+        async with queue.draining:
+            if _stops_drain(queue.failure):
+                self._take_queued(queue)
+                assert queue.failure is not None
+                raise queue.failure
+            queued = self._take_queued(queue)
             waves: list[tuple[list[tuple[str, dict]], set[int], set[int]]] = []
             for query, params, writes, needs in queued:
                 after = max(
@@ -772,8 +802,12 @@ class HydraDBStore(AutoCommitStore):
                     results = await asyncio.gather(*(self._exec(q, p) for q, p in batch), return_exceptions=True)
                     failures = [res for res in results if isinstance(res, BaseException)]
                     if failures:
-                        failure = next((exc for exc in failures if NO_REPLY in str(exc)), failures[0])
-                        self._failure = self._failure or failure
+                        failure = next(
+                            (exc for exc in failures if NO_REPLY in str(exc)),
+                            next((exc for exc in failures if _stops_drain(exc)), failures[0]),
+                        )
+                        if queue.failure is None or (_stops_drain(failure) and not _stops_drain(queue.failure)):
+                            queue.failure = failure
                         raise failure
 
     async def _lease(self) -> dict | None:
@@ -859,7 +893,6 @@ class HydraDBStore(AutoCommitStore):
         """
         token, loop = secrets.token_hex(16), asyncio.get_running_loop()
         deadline, since = loop.time() + _WRITE_WAIT, None
-        self._lease_lost = False
         while True:
             started = loop.time()
             try:
@@ -878,17 +911,16 @@ class HydraDBStore(AutoCommitStore):
                 )
             await asyncio.sleep(0.02)
         self._lease_seen = None
-        self._lease_until = started + _WRITE_LEASE_MS / 1000
+        state = {"until": started + _WRITE_LEASE_MS / 1000}
         done = asyncio.Event()
-        renew = asyncio.create_task(self._renew_lease(token, done))
+        renew = asyncio.create_task(self._renew_lease(token, done, state))
         try:
-            yield
+            with with_lease(self._scope(), state):
+                yield
         finally:
             done.set()
             with suppress(Exception):
                 await asyncio.wait_for(self._release_writers(renew), _WRITE_LEASE_MS / 1000)
-            self._lease_lost = False
-            self._lease_until = None
 
     async def _release_writers(self, renew: asyncio.Task[None]) -> None:
         """Wait for the last renewal and free the lease; the caller gives up after a lease term, when it is dead anyway.
@@ -900,11 +932,12 @@ class HydraDBStore(AutoCommitStore):
             await renew
         await self._free_lease()
 
-    async def _renew_lease(self, token: str, done: asyncio.Event) -> None:
+    async def _renew_lease(self, token: str, done: asyncio.Event, state: dict[str, float]) -> None:
         """Bump the write lease's fence while this write runs, so waiters see its holder is alive.
 
         @param token (str): this write's token.
         @param done (asyncio.Event): set when the write finishes.
+        @param state (dict[str, float]): lease deadline shared by clients of this database.
         @return (None): nothing; returns once done is set, or once the lease was lost, which stops later writes.
         """
         while True:
@@ -914,9 +947,26 @@ class HydraDBStore(AutoCommitStore):
             started = asyncio.get_running_loop().time()
             with suppress(StoreError):
                 if not await self._pass_lease(token, token):
-                    self._lease_lost = True
+                    state["until"] = 0
                     return
-                self._lease_until = started + _WRITE_LEASE_MS / 1000
+                state["until"] = started + _WRITE_LEASE_MS / 1000
+
+    async def _drain_all(self, queue: _WriteQueue) -> None:
+        """Drain queued writes until empty, then detach the queue with no await in between.
+
+        @param queue (_WriteQueue): the queue of this transaction.
+        @return (None): nothing; stops immediately on read timeout or lease loss, leaving other errors on queue.failure.
+        """
+        try:
+            while queue.queued or queue.draining.locked():
+                try:
+                    await self._drain(queue)
+                except Exception as exc:
+                    if _stops_drain(exc):
+                        self._take_queued(queue)
+                        raise
+        finally:
+            queue.store = None
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[HydraDBStore]:
@@ -924,25 +974,25 @@ class HydraDBStore(AutoCommitStore):
 
         @return (AsyncIterator[HydraDBStore]): this store, held until the write and its queued writes finish.
         """
-        if _QUEUING.get() is self:
-            yield self
-            return
         async with super().transaction() as tx:
-            token = _QUEUING.set(self)
+            if self._queue() is not None:
+                yield tx
+                return
+            queue = _WriteQueue(self)
+            token = _QUEUES.set((*_QUEUES.get(), queue))
             try:
                 yield tx
             except StoreError as exc:
                 if NO_REPLY in str(exc):
-                    self._take_queued()
+                    self._take_queued(queue)
                 raise
             finally:
                 try:
-                    await self._drain()
+                    await self._drain_all(queue)
                 finally:
-                    _QUEUING.reset(token)
-                    failure, self._failure = self._failure, None
-            if failure is not None:
-                raise failure
+                    _QUEUES.reset(token)
+            if queue.failure is not None:
+                raise queue.failure
 
     async def _server_agent(self) -> Any:
         """Read once and return the name and version the server reports.
@@ -1160,8 +1210,8 @@ class HydraDBStore(AutoCommitStore):
                     marks,
                     after_all=after_all,
                 )
-            if _QUEUING.get() is self:
-                self._pending_nodes.update((name, i) for name in labels for i in ids)
+            if (queue := self._queue()) is not None:
+                queue.pending_nodes.update((name, i) for name in labels for i in ids)
 
     async def entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]:
         """Read the entities sharing a match key with some keys, through the key index instead of a scan.
@@ -1460,7 +1510,8 @@ class HydraDBStore(AutoCommitStore):
     async def create_edge(
         self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict
     ) -> bool:
-        pending = self._pending_nodes
+        queue = self._queue()
+        pending = queue.pending_nodes if queue is not None else set()
         ends = {
             k: iid
             for k, label, iid in (("f", from_label, _sk(ns, from_id)), ("t", to_label, _sk(ns, to_id)))

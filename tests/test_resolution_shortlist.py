@@ -128,6 +128,17 @@ def test_833_fuzzy_resolution_scores_only_a_shortlist(monkeypatch):
     assert len(calls) < 20
 
 
+def test_a_resolver_that_scores_no_names_indexes_none(monkeypatch):
+    indexed, real = [], _resolution._surface
+    monkeypatch.setattr(_resolution, "_surface", lambda name: indexed.append(name) or real(name))
+    g = fresh_graph("unscored")
+    people = {"entities": [{"type": "Person", "name": f"{_word(i)} Unscored"} for i in range(20)]}
+    run(g.insert.facts(people, resolver="default"))
+    assert indexed == []
+    run(g.insert.facts(people | {"entities": [{"type": "Person", "name": "Quentin Unscored"}]}, resolver="fuzzy"))
+    assert "Quentin Unscored" in indexed
+
+
 def test_833_shortlist_holds_every_name_a_similarity_floor_reaches():
     from selfgraph.resolution import _Offers
 

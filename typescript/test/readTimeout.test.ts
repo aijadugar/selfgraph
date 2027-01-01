@@ -11,6 +11,7 @@ import {
   ValidationError,
 } from "../src/index.js";
 import { openDriver } from "../src/stores/bolt.js";
+import { leaseFor } from "../src/stores/cypherPrimitives.js";
 
 const never = (): Promise<never> => new Promise<never>(() => undefined);
 
@@ -219,8 +220,7 @@ describe("HydraDB read timeout", () => {
       let lease: { fence: number; holder: string } | null = null;
       const internal = store as unknown as {
         driver: { close: () => Promise<void> };
-        queued: unknown[];
-        leaseUntil: number | null;
+        queue(): unknown;
       };
       await internal.driver.close();
       const answer = (rows: { fence: number; holder: string }[]) => {
@@ -254,11 +254,9 @@ describe("HydraDB read timeout", () => {
         false,
         1,
       ]);
-      expect([(lease as unknown as { holder: string }).holder === "", internal.queued, internal.leaseUntil]).toEqual([
-        renews,
-        [],
-        null,
-      ]);
+      expect((lease as unknown as { holder: string }).holder === "").toBe(renews);
+      expect(internal.queue()).toBeUndefined();
+      expect(leaseFor(store.writeScope())).toBeUndefined();
       await store.close();
     }, 10_000);
   }

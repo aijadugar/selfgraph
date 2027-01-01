@@ -51,6 +51,8 @@ import {
 import {
   AutoCommitStore,
   checkReadTimeout,
+  closeLease,
+  leaseFor,
   noReply,
   quoteLabel,
   READ_TIMEOUT,
@@ -60,6 +62,7 @@ import {
   toCount,
   whereAfter,
   within,
+  withLease,
 } from "./cypherPrimitives.js";
 import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 import { type PlanOps, renderPlan } from "./plans.js";
@@ -71,7 +74,7 @@ const PROP_IN_KEYS = 512;
 const PROP_IN_BATCH = 170;
 const PARALLEL = 32;
 const SEEK_CHUNK = 32;
-const queuing = new AsyncLocalStorage<object>();
+const queues = new AsyncLocalStorage<readonly WriteQueue[]>();
 const HANDSHAKE_PAUSE_MS = 25;
 const HANDSHAKE_MAX_PAUSE_MS = 1_000;
 const MIN_VERSION = [0, 6, 0] as const;
@@ -597,6 +600,25 @@ interface QueuedWrite {
   needs: ReadonlySet<bigint>;
 }
 
+/**
+ * Whether a drain failure must stop further queued writes from being sent.
+ * @param exc (unknown): the failure to inspect.
+ * @return (boolean): true for a read timeout or a lost write lease.
+ */
+const stopsDrain = (exc: unknown): boolean =>
+  exc !== null && (noReply(exc) || (exc instanceof StoreError && exc.code === "write_conflict"));
+
+class WriteQueue {
+  queued: QueuedWrite[] = [];
+  readonly dirty = new Set<bigint>();
+  readonly retiring = new Set<bigint>();
+  readonly pendingNodes = new Set<string>();
+  failure: unknown = null;
+  draining: Promise<void> | null = null;
+
+  constructor(public store: HydraDBStore | undefined) {}
+}
+
 const overlap = (a: ReadonlySet<bigint>, b: ReadonlySet<bigint>): boolean => [...a].some((x) => b.has(x));
 
 const LEASE_ID = surrogateKey("", "selfgraph:write-lock");
@@ -747,17 +769,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   protected uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
-  private queued: QueuedWrite[] = [];
-  private readonly dirty = new Set<bigint>();
-  private readonly retiring = new Set<bigint>();
-  private readonly pendingNodes = new Set<string>();
   private readonly keyed = new Map<string, boolean>();
-  private failure: unknown = null;
-  private draining: Promise<void> | null = null;
   private readonly leaseMs = WRITE_LEASE_MS;
   private leaseSeen: { fence: number; holder: string; since: number } | null = null;
-  private leaseLost = false;
-  private leaseUntil: number | null = null;
 
   /**
    * A store for HydraDB over Bolt, using integer surrogate keys and auto-commit writes.
@@ -855,13 +869,23 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Find this client's queue in the current transaction, skipping completed writes.
+   * @return (WriteQueue | undefined): the active queue, if any.
+   */
+  private queue(): WriteQueue | undefined {
+    return queues.getStore()?.findLast((queue) => queue.store === this);
+  }
+
+  /**
    * Run the queued writes a statement can see, when this task's write transaction queued them.
    *
    * @param reads (Iterable<bigint> | null): the only ids the statement reads, or null for every id.
    */
   private async drainFor(reads: Iterable<bigint> | null): Promise<void> {
-    const visible = reads === null || [...reads].some((id) => this.dirty.has(id));
-    if (queuing.getStore() === this && (this.draining || (this.queued.length && visible))) await this.drain();
+    const queue = this.queue();
+    if (!queue) return;
+    const visible = reads === null || [...reads].some((id) => queue.dirty.has(id));
+    if (queue.draining || (queue.queued.length && visible)) await this.drain(queue);
   }
 
   /**
@@ -903,29 +927,32 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     retires = false,
     current = false,
   ): Promise<void> {
-    if (queuing.getStore() !== this) {
+    const queue = this.queue();
+    if (!queue) {
       await this.exec(query, params);
       return;
     }
+    this.requireLease();
     const item = { query, params, writes: new Set(writes), needs: new Set(needs) };
-    if (afterAll) for (const queued of this.queued) for (const id of queued.writes) item.needs.add(id);
-    if (current) for (const id of this.retiring) item.needs.add(id);
-    this.queued.push(item);
-    if (retires) for (const id of item.writes) this.retiring.add(id);
-    for (const id of [...item.writes, ...marks]) this.dirty.add(id);
+    if (afterAll) for (const queued of queue.queued) for (const id of queued.writes) item.needs.add(id);
+    if (current) for (const id of queue.retiring) item.needs.add(id);
+    queue.queued.push(item);
+    if (retires) for (const id of item.writes) queue.retiring.add(id);
+    for (const id of [...item.writes, ...marks]) queue.dirty.add(id);
   }
 
   /**
    * Empty the write queue and what reads track about it.
    *
+   * @param queue (WriteQueue): the queue of this transaction.
    * @return (QueuedWrite[]): the queued writes.
    */
-  private takeQueued(): QueuedWrite[] {
-    const queued = this.queued;
-    this.queued = [];
-    this.dirty.clear();
-    this.retiring.clear();
-    this.pendingNodes.clear();
+  private takeQueued(queue: WriteQueue): QueuedWrite[] {
+    const queued = queue.queued;
+    queue.queued = [];
+    queue.dirty.clear();
+    queue.retiring.clear();
+    queue.pendingNodes.clear();
     return queued;
   }
 
@@ -934,27 +961,58 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    *
    * A failure is also kept for the transaction to throw, so it is never lost to a caller that drops it.
    *
-   * @return (void): nothing; throws the first error of the first wave that fails, skipping later waves, or its read timeout when it has one, since that write may have landed and must not be retried.
+   * @param queue (WriteQueue): the queue of this transaction.
+   * @return (void): nothing; stops at the first failing batch. Throw a no-reply timeout first, then a write conflict, otherwise the first error in the batch.
    */
-  private async drain(): Promise<void> {
-    while (this.draining) await this.draining;
-    if (!this.queued.length) return;
-    const run = this.runWaves(this.takeQueued());
-    this.draining = run
-      .catch(() => undefined)
-      .finally(() => {
-        this.draining = null;
-      });
-    await run;
+  private async drain(queue: WriteQueue): Promise<void> {
+    while (queue.draining) await queue.draining;
+    if (stopsDrain(queue.failure)) {
+      this.takeQueued(queue);
+      throw queue.failure;
+    }
+    if (!queue.queued.length) return;
+    const run = this.runWaves(queue, this.takeQueued(queue));
+    const done = run.catch(() => undefined);
+    queue.draining = done;
+    try {
+      await run;
+    } finally {
+      if (queue.draining === done) queue.draining = null;
+    }
+  }
+
+  /**
+   * Drain pending writes and detach the queue before yielding control.
+   *
+   * @param queue (WriteQueue): the queue of this transaction.
+   * @return (Promise<void>): stops on timeout or lease loss. The transaction reports other errors from queue.failure.
+   */
+  private async drainAll(queue: WriteQueue): Promise<void> {
+    try {
+      while (queue.queued.length || queue.draining) {
+        try {
+          await this.drain(queue);
+        } catch (exc) {
+          if (stopsDrain(exc)) {
+            this.takeQueued(queue);
+            throw exc;
+          }
+        }
+      }
+    } finally {
+      queue.store = undefined;
+      closeLease(this.writeScope());
+    }
   }
 
   /**
    * Group queued writes into waves, each after every wave it conflicts with, and run them.
    *
+   * @param queue (WriteQueue): the queue of this transaction.
    * @param queued (readonly QueuedWrite[]): the writes, in the order queued.
    * @return (void): nothing; throws the first failure.
    */
-  private async runWaves(queued: readonly QueuedWrite[]): Promise<void> {
+  private async runWaves(queue: WriteQueue, queued: readonly QueuedWrite[]): Promise<void> {
     const waves: { statements: QueuedWrite[]; writes: Set<bigint>; needs: Set<bigint> }[] = [];
     for (const item of queued) {
       let after = -1;
@@ -973,8 +1031,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         const results = await Promise.allSettled(batch.map((s) => this.exec(s.query, s.params)));
         const failures = results.flatMap((res) => (res.status === "rejected" ? [res.reason] : []));
         if (!failures.length) continue;
-        const failure = failures.find(noReply) ?? failures[0];
-        this.failure ??= failure;
+        const failure = failures.find(noReply) ?? failures.find(stopsDrain) ?? failures[0];
+        if (queue.failure === null || (stopsDrain(failure) && !stopsDrain(queue.failure))) queue.failure = failure;
         throw failure;
       }
     }
@@ -1074,14 +1132,14 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const deadline = performance.now() + WRITE_WAIT_MS;
     let since: number | null = null;
     let fence: number;
-    this.leaseLost = false;
+    const state = { until: 0 };
     for (;;) {
       const started = performance.now();
       try {
         const lease = await this.lease();
         fence = (lease?.fence ?? 0) + 1;
         if (this.leaseFree(lease, performance.now()) && (await this.setLease(fence, token))) {
-          this.leaseUntil = started + this.leaseMs;
+          state.until = started + this.leaseMs;
           break;
         }
       } catch (exc) {
@@ -1102,25 +1160,23 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const renew = setInterval(() => {
       renewing = renewing
         .then(async () => {
-          if (this.leaseLost || !held) return;
+          if (!state.until || !held) return;
           const started = performance.now();
           const kept = await this.passLease(token, token);
           if (!held) return;
-          if (kept === null) this.leaseLost = true;
-          else [fence, this.leaseUntil] = [kept, started + this.leaseMs];
+          if (kept === null) state.until = 0;
+          else [fence, state.until] = [kept, started + this.leaseMs];
         })
         .catch(() => undefined);
     }, this.leaseMs / 3);
     renew.unref();
     try {
-      return await fn();
+      return await withLease(this.writeScope(), state, fn);
     } finally {
       clearInterval(renew);
       const release = renewing.then(() => (held ? this.freeLease(fence) : undefined));
       await within(release, this.leaseMs / 1000, maskUri(this.uri.getSecretValue())).catch(() => undefined);
       held = false;
-      this.leaseLost = false;
-      this.leaseUntil = null;
     }
   }
 
@@ -1131,28 +1187,23 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (T): the result of fn.
    */
   override async transaction<T>(fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
-    if (queuing.getStore() === this) return fn(this);
-    return super.transaction((tx) =>
-      queuing.run(this, async () => {
-        let failure: unknown = null;
+    return super.transaction((tx) => {
+      if (this.queue()) return fn(tx);
+      const queue = new WriteQueue(this);
+      return queues.run([...(queues.getStore() ?? []), queue], async () => {
         let result: T;
         try {
           result = await fn(tx);
         } catch (exc) {
-          if (noReply(exc)) this.takeQueued();
+          if (noReply(exc)) this.takeQueued(queue);
           throw exc;
         } finally {
-          try {
-            await this.drain();
-          } finally {
-            failure = this.failure;
-            this.failure = null;
-          }
+          await this.drainAll(queue);
         }
-        if (failure !== null) throw failure;
+        if (queue.failure !== null) throw queue.failure;
         return result;
-      }),
-    );
+      });
+    });
   }
 
   /**
@@ -1166,8 +1217,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   /** Fail when the write lease this store holds has expired or passed to another writer. */
   override requireLease(): void {
-    const expired = this.leaseUntil !== null && performance.now() >= this.leaseUntil;
-    if (!this.leaseLost && !expired) return;
+    const state = leaseFor(this.writeScope());
+    if (!state || (!state.closed && performance.now() < state.until)) return;
     throw new TransientError(`HydraDB database ${this.database} write lease was taken over by another writer`, {
       code: "write_conflict",
     });
@@ -1491,8 +1542,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
           afterAll,
         );
       }
-      if (queuing.getStore() === this) {
-        for (const name of labels) for (const id of ids) this.pendingNodes.add(`${name}\x00${id}`);
+      const queue = this.queue();
+      if (queue) {
+        for (const name of labels) for (const id of ids) queue.pendingNodes.add(`${name}\x00${id}`);
       }
     }
   }
@@ -1834,7 +1886,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       ["f", fromLabel, surrogateKey(ns, fromId)],
       ["t", toLabel, surrogateKey(ns, toId)],
     ] as const) {
-      if (!this.pendingNodes.has(`${label}\x00${iid}`)) ends[k] = iid;
+      if (!this.queue()?.pendingNodes.has(`${label}\x00${iid}`)) ends[k] = iid;
     }
     if (Object.keys(ends).length) {
       const pattern = Object.keys(ends).map((k) => nodes[k]);

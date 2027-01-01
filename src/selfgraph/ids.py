@@ -436,6 +436,29 @@ def normalize_text(value: str) -> str:
     return unicodedata.normalize("NFC", value)
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
+
+
+def _memo(fn: _F) -> _F:
+    """Cache a pure id function on plain string arguments, calling it directly for any other argument.
+
+    @param fn (_F): the pure function to cache; a raised error is never cached.
+    @return (_F): the cached function with the same signature.
+    """
+    cached = lru_cache(maxsize=1 << 16)(fn)
+
+    @wraps(fn)
+    def call(*args: object, **kwargs: object) -> object:
+        for arg in (*args, *kwargs.values()) if kwargs else args:
+            if type(arg) is not str:
+                return fn(*args, **kwargs)
+        return cached(*args, **kwargs)
+
+    return cast(_F, call)
+
+
+@_memo
 def clean_name(value: str) -> str:
     """Drop the invisible characters that never change how a name reads, then NFC-normalize and strip it.
 
@@ -490,6 +513,7 @@ def slug(text: str) -> str:
     return normalize_text(_WS.sub("-", lower(text.strip())))
 
 
+@_memo
 def _is_org_type(type: str) -> bool:
     """Report whether an entity type gets organisation-style name canonicalisation.
 
@@ -534,6 +558,7 @@ def _cut_legal_spa(name: str) -> str:
     return name[: match.start()] if match and _ALNUM.search(name[: match.start()]) else name
 
 
+@_memo
 def _canonical_name(type: str, name: str) -> str:
     """Canonicalise an entity name so cross-document surface variants collapse.
 
@@ -562,28 +587,6 @@ def _canonical_name(type: str, name: str) -> str:
         while len(words) > 1 and words[-1] in _ENTITY_SUFFIXES:
             words = words[:-1]
     return "-".join(words) if words else _name_slug(name)
-
-
-_F = TypeVar("_F", bound=Callable[..., Any])
-_T = TypeVar("_T")
-
-
-def _memo(fn: _F) -> _F:
-    """Cache a pure id function on plain string arguments, calling it directly for any other argument.
-
-    @param fn (_F): the pure function to cache; a raised error is never cached.
-    @return (_F): the cached function with the same signature.
-    """
-    cached = lru_cache(maxsize=1 << 16)(fn)
-
-    @wraps(fn)
-    def call(*args: object, **kwargs: object) -> object:
-        for arg in (*args, *kwargs.values()) if kwargs else args:
-            if type(arg) is not str:
-                return fn(*args, **kwargs)
-        return cached(*args, **kwargs)
-
-    return cast(_F, call)
 
 
 def _reject_type_colon(type: str) -> None:

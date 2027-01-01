@@ -1458,12 +1458,14 @@ def _shortlist_floor(resolver: EntityResolver) -> float | None:
 
 
 class _Offers:
-    def __init__(self, key: Callable[[str], str]) -> None:
+    def __init__(self, key: Callable[[str], str], similar: bool = True) -> None:
         """Index the stored and batch entities a candidate may merge into, by type, match key, word, and character.
 
         @param key (Callable[[str], str]): the batch's cached entity type key.
+        @param similar (bool): False leaves out the word and character indexes, for a resolver that scores no names.
         """
         self._key = key
+        self._similar_names = similar
         self.entities: dict[str, Entity] = {}
         self._types: dict[str, str] = {}
         self._pooled: set[str] = set()
@@ -1493,6 +1495,8 @@ class _Offers:
             if pooled:
                 self._pooled.add(ent.id)
             self._by_type.setdefault(self._types[ent.id], []).append(ent.id)
+        if not self._similar_names:
+            return
         tkey = self._types[ent.id]
         for surface in (ent.name, *ent.aliases):
             if (ent.id, surface) in self._counts:
@@ -1698,11 +1702,11 @@ async def plan_resolution(
     async for rows in candidates():
         for ent in map(decode_entity, filter(keep, rows)):
             pool[ent.id] = ent
-    offers = _Offers(key)
+    floor = _shortlist_floor(resolver)
+    offers = _Offers(key, similar=floor != math.inf)
     for ent in pool.values():
         await _ops.take_turn()
         offers.add(ent, pooled=True)
-    floor = _shortlist_floor(resolver)
 
     within = bool(getattr(resolver, "within_batch", True))
     linking = isinstance(resolver, DefaultResolver) and resolver.fuzzy

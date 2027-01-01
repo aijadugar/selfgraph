@@ -195,6 +195,7 @@ def _is_plain_type(type: str) -> bool:
     return type.isascii() and type.isalnum() and lower(type) not in _RESERVED_LABELS
 
 
+@_ids._memo
 def _validate_entity_identity(eid: str, type: str, name: str) -> None:
     """Validate an entity's type, name, and resolved id before writing.
 
@@ -546,6 +547,8 @@ def _require_json_mapping(
     """
     if value is None:
         return None
+    if type(value) is dict and not value:
+        return {}
     _require_mapping(name, value, safe_ints=safe_ints)
     if any(not key.strip() for key in value):
         raise ValidationError(f"{name} keys cannot be empty or whitespace")
@@ -1306,6 +1309,9 @@ def _add_values(held: Mapping[str, Any], more: Mapping[str, Any], at: str | None
     @param at (str | None): when the source stated the values added, if the target took them then.
     @return (dict[str, Any]): properties, aliases, earlier, ended, again, moved, and said, each left out when empty.
     """
+    if not held and more.keys() <= {"properties", "aliases"}:
+        only = {"properties": dict(more.get("properties", {})), "aliases": _dedup_list(more.get("aliases", []))}
+        return {k: v for k, v in only.items() if v}
     kept, last, again = held.get("properties", {}), held.get("again", {}), more.get("again", {})
     won = {
         k: v for k, v in more.get("properties", {}).items() if k not in kept or again.get(k) != "" or last.get(k) == ""
@@ -1818,7 +1824,7 @@ def _add_hand_writes(
         is newer, and when relations.end ended it.
     """
     made: dict[str, dict[str, Any]] = {}
-    backed = {t for t, ev, statements in pending.values() if ev != HAND or list(statements) != [DIRECT]}
+    backed = {t for t, ev, statements in pending.values() if ev.source_id or ev != HAND or list(statements) != [DIRECT]}
     for target in sorted(unbacked & {t for t, *_ in pending.values()}):
         if target not in backed:
             del pending[_hand_id(target)]
@@ -1950,7 +1956,7 @@ async def _plan_evidence(
     counts: dict[str, int] = {}
     added: dict[str, list[str]] = {}
     for evid, (target, ev, statements) in pending.items():
-        hand = ev in (HAND, ENDED, KEPT, EDITED)
+        hand = not ev.source_id and ev in (HAND, ENDED, KEPT, EDITED)
         if hand and target not in new_targets:
             counts.setdefault(target, unread.get(target, 0) + len(sources_of.get(target, ())))
         if evid in stored:
