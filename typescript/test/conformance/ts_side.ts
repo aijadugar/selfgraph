@@ -52,7 +52,7 @@ import {
   RelationOut,
   StepOut,
 } from "../../src/extraction/extractor.js";
-import { blocks, references } from "../../src/extraction/links.js";
+import { notes } from "../../src/extraction/links.js";
 import { DEFAULT_PROMPTS, render as renderPrompt } from "../../src/extraction/prompts.js";
 import type {
   DuplicateEntitiesOptions,
@@ -6234,6 +6234,17 @@ async function syncMoved(g: SelfGraph): Promise<unknown[]> {
   return out;
 }
 
+/** Resolve invalid notes. @param files (Record): notes by path. @return (string): the validation message. */
+function wikiError(files: Record<string, string>): string {
+  try {
+    notes(new Map(Object.entries(files)), null, null);
+    return "accepted";
+  } catch (err) {
+    if (!(err instanceof ValidationError)) throw err;
+    return err.message;
+  }
+}
+
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   const storedErrors: unknown[] = [];
@@ -7165,11 +7176,20 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.retrieval_named_type = namedContexts;
   out.vault_names = await vaultNames(graph);
-  const vault: Record<string, string> = JSON.parse(
-    readFileSync(new URL("../../../tests/fixtures/wiki_links.json", import.meta.url), "utf8"),
+  const vault = JSON.parse(readFileSync(new URL("../../../tests/fixtures/wiki_links.json", import.meta.url), "utf8"));
+  vault["Prefixes.md"] = `${"> ".repeat(50_000)}\n\n${"- ".repeat(50_000)}item\n\nSee [[A1]].`;
+  vault["Oversize.md"] = `[[Cart]] [[${"x".repeat(1100)}]] [[A2]]`;
+  const parsedNotes = notes(new Map(Object.entries<string>(vault)), null, null);
+  out.wiki_metadata = Object.fromEntries(
+    Array.from(parsedNotes, ([path, n]) => [path, [n.id, n.type, n.aliases, n.tags]]),
   );
-  out.wiki_refs = Object.fromEntries(
-    Object.entries(vault).map(([path, text]) => [path, references(blocks(text.split("\n"), 0, false), text)]),
+  out.wiki_errors = [
+    wikiError({ "two/a.md": "# Two", "one/a.md": "# One", "c.md": "[[b]] [[a]]" }),
+    wikiError({ "sub-a.md": "# First", "sub/a.md": "# Second" }),
+  ];
+  out.wiki_refs = Object.fromEntries(Array.from(parsedNotes, ([path, note]) => [path, note.refs]));
+  out.wiki_warnings = Array.from(parsedNotes.values()).flatMap((note) =>
+    note.warnings.map((w) => [w.code, w.source_id]),
   );
   out.export_facts = await exportRoundTrip(graph);
   out.snapshot = await snapshotCase(graph);

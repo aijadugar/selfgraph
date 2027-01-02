@@ -186,7 +186,7 @@ export function toOssie(raw: Schema | ParsedSchema): Obj {
  * @param text (string): the name.
  * @return (string): the file name without extension, or "" when nothing usable is left.
  */
-function stem(text: string): string {
+export function stem(text: string): string {
   let cleaned = text.replace(UNSAFE, "-");
   for (let trimmed = pyStrip(pyStrip(cleaned), "."); trimmed !== cleaned; trimmed = pyStrip(pyStrip(cleaned), ".")) {
     cleaned = trimmed;

@@ -877,6 +877,18 @@ A failed extraction call is also logged at WARNING on the `selfgraph` logger.
 A relation or decision step used a reserved type, so it was dropped. Use another
 relation type.
 
+#### `front_matter_ignored`
+
+Use one type, a matching `type:name` ID and nonempty aliases and tags.
+
+#### `heading_ignored`
+
+Use a visible heading without control characters to set the note name.
+
+#### `wiki_link_ignored`
+
+Use a visible wiki link target without control characters.
+
 #### `prompts_ignored`
 
 `instructions` and `prompts` were ignored, because extraction ran without an

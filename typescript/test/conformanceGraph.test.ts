@@ -108,23 +108,46 @@ function expectSharedResults(ops: unknown, store: string): void {
   ]);
   const refs = (ops as { wiki_refs: Record<string, [string, string, string, number][]> }).wiki_refs;
   const targets = (file: string) => refs[file]!.map(([, target]) => target);
-  expect(targets("a/Meeting.md")).toEqual(["AI", "UX"]);
+  expect(targets("a/Meeting.md")).toEqual(["note:ai", "note:ux"]);
   expect(refs["a/Meeting.md"]!.map(([, , , start]) => start)).toEqual([0, 134]);
-  expect(refs["Span.md"]).toEqual([["LINKS_TO", "T", "See `one\ntwo\nthree` and [[T]].", 0]]);
-  expect(targets("Comments.md")).toEqual(["A1", "A2", "A3"]);
-  expect(targets("Nested.md")).toEqual(["A1", "A2", "A3"]);
+  expect(targets("Raw.md")).toEqual(["note:a1", "note:a2", "note:a3"]);
+  expect(targets("Percent.md")).toEqual(["note:a1"]);
+  expect(targets("PercentBlock.md")).toEqual(["note:a1", "note:a2"]);
+  expect(refs["Prefixes.md"]).toEqual([["LINKS_TO", "note:a1", "See [[A1]].", 200_008]]);
+  expect(refs["Span.md"]).toEqual([["LINKS_TO", "note:t", "See `one\ntwo\nthree` and [[T]].", 0]]);
+  expect(targets("Comments.md")).toEqual(["note:a1", "note:a2", "note:a3"]);
+  expect(targets("Nested.md")).toEqual(["note:a1", "note:a2", "note:a3"]);
   for (const file of ["Blocks.md", "Closers.md", "Markup.md", "Containers.md", "Scope.md", "Depth.md"]) {
-    expect(targets(file), file).toEqual(["A1", "A2", "A3", "A4"]);
+    expect(targets(file), file).toEqual(["note:a1", "note:a2", "note:a3", "note:a4"]);
   }
-  expect(targets("Cells.md")).toEqual(["A1", "A2", "A3", "A4", "A5"]);
-  expect(targets("Continuation.md")).toEqual(["A1", "A2", "A3", "A4", "A5", "A6"]);
-  expect(refs["Continuation.md"]![0]).toEqual(["USES", "A1", "- USES\n  <!--\n  - old\n  -->\n  [[A1]]", 0]);
-  expect(refs["Cells.md"]![1]).toEqual(["LINKS_TO", "A2", "Run `a\nb` - SEE [[A2]]", 38]);
-  for (const file of ["Indented.md", "Foot.md"]) expect(targets(file), file).toEqual(["A1", "A2"]);
-  expect(refs["Foot.md"]![1]).toEqual(["LINKS_TO", "A2", "See \\\\[[A2]].", 39]);
+  expect(targets("Cells.md")).toEqual(["note:a1", "note:a2", "note:a3", "note:a4", "note:a5"]);
+  expect(targets("Continuation.md")).toEqual(["note:a1", "note:a2", "note:a3", "note:a4", "note:a5", "note:a6"]);
+  expect(refs["Continuation.md"]![0]).toEqual(["USES", "note:a1", "- USES\n  <!--\n  - old\n  -->\n  [[A1]]", 0]);
+  expect(refs["Cells.md"]![1]).toEqual(["LINKS_TO", "note:a2", "Run `a\nb` - SEE [[A2]]", 38]);
+  for (const file of ["Indented.md", "Foot.md"]) expect(targets(file), file).toEqual(["note:a1", "note:a2"]);
+  expect(refs["Foot.md"]![1]).toEqual(["LINKS_TO", "note:a2", "See \\\\[[A2]].", 39]);
   expect(refs["Label.md"]!.map(([kind]) => kind)).toEqual(["USES", "LINKS_TO"]);
-  expect(refs["CRLF.md"]).toEqual([["LINKS_TO", "Real", "See [[Real]].", 22]]);
-  expect(refs["Quoted.md"]).toEqual([["LINKS_TO", "Real", "See [[Real]].", 109]]);
+  expect((ops as { wiki_metadata: unknown }).wiki_metadata).toMatchObject({
+    "Windows.md": ["service:kept", "Service", ["Cart"], ["backend"]],
+    "Unicode.md": ["note:k", "Note", ["Foo\u2029- Bar"], ["a\u2028- b"]],
+    "ByteOrder.md": ["note:bom", "Note", ["\ufeff#x"], ["\ufefftag"]],
+  });
+  expect((ops as { wiki_errors: unknown }).wiki_errors).toEqual([
+    "ambiguous wiki link [[a]] in c.md (matches one/a.md, two/a.md), use a path",
+    "sub/a.md: conflicting note ID note:sub-a with sub-a.md. Set a unique id: in the front matter of one file.",
+  ]);
+  expect(refs["decisions/Unicode.md"]).toEqual([]);
+  expect(targets("Unicode.md")).toEqual(["note:shared-id"]);
+  expect(refs["Windows.md"]).toEqual([["LINKS_TO", "note:a1", "See [[A1]].", 98]]);
+  expect(targets("WinExport.md")).toEqual(["note:a1"]);
+  expect(targets("Oversize.md")).toEqual(["service:kept", "note:a2"]);
+  expect(refs["CRLF.md"]).toEqual([["LINKS_TO", "note:real", "See [[Real]].", 22]]);
+  expect(refs["Quoted.md"]).toEqual([["LINKS_TO", "note:real", "See [[Real]].", 109]]);
+  expect(refs["Ana.md"]!.map(([type, target]) => [type, target])).toEqual([["OWNS", "note:a-meeting"]]);
+  const warnings = (ops as { wiki_warnings: string[][] }).wiki_warnings;
+  const warned = (code: string) => warnings.filter(([c]) => c === code).map(([, source]) => source);
+  expect(warned("heading_ignored")).toEqual(["Ana.md", "Acme.md"]);
+  expect(warned("wiki_link_ignored")).toEqual(["Ana.md", "Ana.md", "Oversize.md"]);
   const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
     .retrieval_plural_seeds;
   expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(
