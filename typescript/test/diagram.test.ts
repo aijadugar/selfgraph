@@ -113,6 +113,18 @@ interface Drawn {
   onclick?: () => void;
 }
 
+const samplePath = (d: string, steps = 64): [number, number][] => {
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = d.match(/-?\d+(?:\.\d+)?/g)!.map(Number);
+  return Array.from({ length: steps + 1 }, (_, i) => {
+    const t = i / steps;
+    const u = 1 - t;
+    return [
+      u ** 3 * x0 + 3 * u ** 2 * t * x1 + 3 * u * t ** 2 * x2 + t ** 3 * x3,
+      u ** 3 * y0 + 3 * u ** 2 * t * y1 + 3 * u * t ** 2 * y2 + t ** 3 * y3,
+    ];
+  });
+};
+
 const draw = (html: string): Drawn[] => {
   const drawn: Drawn[] = [];
   const element = (tag: string) => {
@@ -274,31 +286,35 @@ describe("diagram labels", () => {
     expect(opened).toEqual(["relation:1", "relation:2", "relation:3", "relation:4"]);
   });
 
-  it("fits the viewBox width to the self-relation loops", () => {
-    const n = 60;
-    const drawn = draw(
-      graphHtml({
-        entities: [entity("thing:ann", "Ann")],
-        relations: Array.from({ length: n }, (_, i) =>
-          relation(`relation:loop-${i}`, "thing:ann", `LOOP_${i}`, "thing:ann"),
-        ),
-        preferences: [],
-        decisions: [],
-      }),
-    );
-    const loops = drawn.filter((node) => node.tag === "path" && node.attrs["marker-end"]);
-    expect(loops.length).toBe(n);
-    const view = drawn.find((node) => node.tag === "root" && node.attrs.viewBox)!.attrs.viewBox as string;
-    const [vx, , vw] = view.split(" ").map(Number);
-    const outermost = loops[loops.length - 1]!.attrs.d as string;
-    const coords = outermost
-      .split(/[\s,]+/)
-      .filter((s) => !Number.isNaN(Number(s)))
-      .map(Number);
-    const loopMinX = Math.min(...coords.filter((_, i) => i % 2 === 0));
-    const loopMaxX = Math.max(...coords.filter((_, i) => i % 2 === 0));
-    expect(vx).toBeLessThanOrEqual(loopMinX);
-    expect(vx + vw).toBeGreaterThanOrEqual(loopMaxX);
+  it("fits the viewBox to the drawn self-relation loops and keeps its width through 12 loops", () => {
+    for (const n of [1, 10, 12, 13, 23, 60]) {
+      const drawn = draw(
+        graphHtml({
+          entities: [entity("thing:ann", "Ann")],
+          relations: Array.from({ length: n }, (_, i) =>
+            relation(`relation:loop-${i}`, "thing:ann", `LOOP_${i}`, "thing:ann"),
+          ),
+          preferences: [],
+          decisions: [],
+        }),
+      );
+      const loops = drawn.filter((node) => node.tag === "path" && node.attrs["marker-end"]);
+      expect(loops.length).toBe(n);
+      const view = drawn.find((node) => node.tag === "root" && node.attrs.viewBox)!.attrs.viewBox as string;
+      const [vx, vy, vw, vh] = view.split(" ").map(Number);
+      if (n <= 12) {
+        expect([vx, vw]).toEqual([0, 400]);
+      }
+      for (const loop of loops) {
+        const points = samplePath(loop.attrs.d as string);
+        const xs = points.map(([x]) => x);
+        const ys = points.map(([, y]) => y);
+        expect(Math.min(...xs)).toBeGreaterThanOrEqual(vx);
+        expect(Math.max(...xs)).toBeLessThanOrEqual(vx + vw);
+        expect(Math.min(...ys)).toBeGreaterThanOrEqual(vy);
+        expect(Math.max(...ys)).toBeLessThanOrEqual(vy + vh);
+      }
+    }
   });
 
   it("escapes every less-than sign in the embedded JSON", () => {
