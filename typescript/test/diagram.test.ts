@@ -274,6 +274,33 @@ describe("diagram labels", () => {
     expect(opened).toEqual(["relation:1", "relation:2", "relation:3", "relation:4"]);
   });
 
+  it("fits the viewBox width to the self-relation loops", () => {
+    const n = 60;
+    const drawn = draw(
+      graphHtml({
+        entities: [entity("thing:ann", "Ann")],
+        relations: Array.from({ length: n }, (_, i) =>
+          relation(`relation:loop-${i}`, "thing:ann", `LOOP_${i}`, "thing:ann"),
+        ),
+        preferences: [],
+        decisions: [],
+      }),
+    );
+    const loops = drawn.filter((node) => node.tag === "path" && node.attrs["marker-end"]);
+    expect(loops.length).toBe(n);
+    const view = drawn.find((node) => node.tag === "root" && node.attrs.viewBox)!.attrs.viewBox as string;
+    const [vx, , vw] = view.split(" ").map(Number);
+    const outermost = loops[loops.length - 1]!.attrs.d as string;
+    const coords = outermost
+      .split(/[\s,]+/)
+      .filter((s) => !Number.isNaN(Number(s)))
+      .map(Number);
+    const loopMinX = Math.min(...coords.filter((_, i) => i % 2 === 0));
+    const loopMaxX = Math.max(...coords.filter((_, i) => i % 2 === 0));
+    expect(vx).toBeLessThanOrEqual(loopMinX);
+    expect(vx + vw).toBeGreaterThanOrEqual(loopMaxX);
+  });
+
   it("escapes every less-than sign in the embedded JSON", () => {
     const html = graphHtml({
       entities: [entity("thing:a", "see <!--<script> tag")],
