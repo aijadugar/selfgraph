@@ -353,6 +353,11 @@ def test_html_view_gives_each_self_relation_of_an_entity_its_own_loop():
     assert "cy=80+24*nth" in html and "y1-69-18*nth" in html
 
 
+def test_html_viewbox_width_grows_with_self_relation_loops():
+    html = graph_html({})
+    assert "Math.max(80,34+16*(loops.get(id)||0))" in html
+
+
 def test_historical_view_drops_evidence_its_context_records_do_not_cite(tmp_path):
     import time
 
