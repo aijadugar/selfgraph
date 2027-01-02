@@ -353,9 +353,28 @@ def test_html_view_gives_each_self_relation_of_an_entity_its_own_loop():
     assert "cy=80+24*nth" in html and "y1-69-18*nth" in html
 
 
-def test_html_viewbox_width_grows_with_self_relation_loops():
+def test_html_viewbox_width_fits_the_drawn_self_relation_curve_and_keeps_its_width_through_12_loops():
     html = graph_html({})
-    assert "Math.max(80,34+16*(loops.get(id)||0))" in html
+    assert "cx=50+16*nth,cy=80+24*nth" in html
+    assert "${x1-cx} ${y1-cy} ${x1+cx} ${y1-cy}" in html
+    assert "Math.max(80,20+5*(loops.get(id)||0))" in html
+    x1, y1 = 120, 100
+    for n in (1, 10, 12, 13, 23, 60, 200):
+        padding = max(80, 20 + 5 * n)
+        min_x, max_x = min(0, x1 - padding), max(400, x1 + padding)
+        min_y, max_y = min(0, y1 - 62 - 18 * n), max(260, y1 + 80)
+        if n <= 12:
+            assert (min_x, max_x) == (0, 400)
+        for nth in range(n):
+            cx, cy = 50 + 16 * nth, 80 + 24 * nth
+            points = [(x1 - 12, y1 - 21), (x1 - cx, y1 - cy), (x1 + cx, y1 - cy), (x1 + 12, y1 - 21)]
+            for step in range(65):
+                t = step / 64
+                u = 1 - t
+                x = sum(w * p[0] for w, p in zip((u**3, 3 * u**2 * t, 3 * u * t**2, t**3), points, strict=True))
+                y = sum(w * p[1] for w, p in zip((u**3, 3 * u**2 * t, 3 * u * t**2, t**3), points, strict=True))
+                assert min_x <= x <= max_x
+                assert min_y <= y <= max_y
 
 
 def test_historical_view_drops_evidence_its_context_records_do_not_cite(tmp_path):
